@@ -85,6 +85,8 @@ def request_started(provider: str, model: str, method: str, url: str, config: di
     debug = debug_enabled(config)
     stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     request_id = str((config or {}).get("_request_id") or uuid.uuid4().hex[:12])
+    if isinstance(config, dict):
+        config["_request_id"] = request_id
     print(f"[AINotePro] LLM request start id={request_id} provider={provider} model={model} method={method} "
           f"url={safe_url(url)} started_at={stamp}")
     if debug:
@@ -106,7 +108,8 @@ def request_http_returned(started: float, response: Any, debug: bool) -> float:
 
 
 def request_finished(provider: str, model: str, url: str, response: Any, started: float,
-                     http_elapsed: float, content: str, data: Any, debug: bool) -> None:
+                     http_elapsed: float, content: str, data: Any, debug: bool,
+                     *, config: dict | None = None, reasoning: str = "", finish: str = "unknown") -> None:
     total = time.perf_counter() - started
     processing = max(0.0, total - http_elapsed)
     usage = data.get("usage") if isinstance(data, dict) else None
@@ -126,6 +129,12 @@ def request_finished(provider: str, model: str, url: str, response: Any, started
           f"chars={len(content)}{usage_text}")
     if debug:
         print(f"[AINotePro] LLM debug response-processed processing_ms={processing * 1000:.1f}")
+        key = str((config or {}).get("api_key") or "")
+        redact = lambda value: value.replace(key, "<redacted-api-key>") if key else value
+        request_id = str((config or {}).get("_request_id") or "N/A")
+        if reasoning:
+            print(f"[AINotePro] LLM debug id={request_id} reasoning={redact(reasoning)}")
+        print(f"[AINotePro] LLM debug id={request_id} answer={redact(content)} finish={finish} usage={usage or 'N/A'}")
 
 
 class ProviderRequestError(RuntimeError):

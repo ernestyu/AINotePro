@@ -39,7 +39,7 @@ class OllamaTextProvider(TextProvider):
                                       {k: data[k] for k in ("prompt_eval_count", "eval_count") if k in data} or None,
                                       str((config or {}).get("_request_id", "")), str(message.get("thinking") or ""))
             if not result.protocol_complete: raise ValueError("Streaming protocol ended without done")
-            request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug)
+            request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish)
             return result
         except Exception as exc:
             raise request_failed("ollama", model, url, started, exc, debug, response, vision=vision) from None
@@ -59,7 +59,7 @@ class OllamaTextProvider(TextProvider):
                 data = response.json() or {}; first = (data.get("choices") or [{}])[0]; message = first.get("message") or {}
                 result = TextResponse(str(message.get("content") or ""), True, _finish(first.get("finish_reason")), data.get("usage"), str((config or {}).get("_request_id", "")))
             if not result.protocol_complete: raise ValueError("Streaming protocol ended without [DONE]")
-            request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug)
+            request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish)
             return result
         except Exception as exc:
             raise request_failed("ollama", model, url, started, exc, debug, response, vision=True) from None

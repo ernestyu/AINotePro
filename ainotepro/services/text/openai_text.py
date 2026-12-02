@@ -85,7 +85,7 @@ class OpenAITextProvider(TextProvider):
                                       str(message.get("reasoning_content") or message.get("reasoning") or ""))
             if not result.protocol_complete:
                 raise ValueError("Streaming protocol ended without [DONE]")
-            request_finished(self.name, model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug)
+            request_finished(self.name, model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish)
             return result
         except Exception as exc:
             raise request_failed(self.name, model, url, started, exc, debug, response, vision=vision) from None
