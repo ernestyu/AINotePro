@@ -7,7 +7,7 @@ from ...core.endpoint_urls import legacy_chat_endpoint, local_chat_endpoint, mod
 from ...provider_presets import NO_MODELS_ENDPOINT_PROVIDERS
 from ..base import TextProvider, TextResponse, clean_html_output, remove_think_tags
 from ._diagnostics import ProviderRequestError, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
-from ._protocol import parse_sse
+from ._protocol import parse_sse, _finish
 
 
 class OpenAITextProvider(TextProvider):
@@ -78,7 +78,7 @@ class OpenAITextProvider(TextProvider):
                     raise ValueError("No choices returned from API")
                 first = choices[0]
                 message = first.get("message") if isinstance(first.get("message"), dict) else {}
-                finish = {"stop": "normal", "length": "output_limit"}.get(first.get("finish_reason"), "other" if first.get("finish_reason") else "unknown")
+                finish = _finish(first.get("finish_reason"))
                 result = TextResponse(str(message.get("content") or ""), True, finish,
                                       data.get("usage") if isinstance(data.get("usage"), dict) else None,
                                       str((config or {}).get("_request_id", "")),

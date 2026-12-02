@@ -5,7 +5,7 @@ import requests
 
 from ..base import TextProvider, TextResponse, clean_html_output, remove_think_tags
 from ._diagnostics import ProviderRequestError, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
-from ._protocol import parse_ndjson, parse_sse
+from ._protocol import parse_ndjson, parse_sse, _finish
 
 
 class OllamaTextProvider(TextProvider):
@@ -35,7 +35,7 @@ class OllamaTextProvider(TextProvider):
             else:
                 data = response.json() or {}; message = data.get("message") or {}
                 result = TextResponse(str(message.get("content") or ""), bool(data.get("done", True)),
-                                      {"stop": "normal", "length": "output_limit"}.get(data.get("done_reason"), "unknown"),
+                                      _finish(data.get("done_reason")),
                                       {k: data[k] for k in ("prompt_eval_count", "eval_count") if k in data} or None,
                                       str((config or {}).get("_request_id", "")), str(message.get("thinking") or ""))
             if not result.protocol_complete: raise ValueError("Streaming protocol ended without done")
@@ -57,7 +57,7 @@ class OllamaTextProvider(TextProvider):
                 result = parse_sse(response.iter_content(chunk_size=4096), str((config or {}).get("_request_id", "")))
             else:
                 data = response.json() or {}; first = (data.get("choices") or [{}])[0]; message = first.get("message") or {}
-                result = TextResponse(str(message.get("content") or ""), True, {"stop": "normal", "length": "output_limit"}.get(first.get("finish_reason"), "unknown"), data.get("usage"), str((config or {}).get("_request_id", "")))
+                result = TextResponse(str(message.get("content") or ""), True, _finish(first.get("finish_reason")), data.get("usage"), str((config or {}).get("_request_id", "")))
             if not result.protocol_complete: raise ValueError("Streaming protocol ended without [DONE]")
             request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug)
             return result

@@ -332,6 +332,7 @@ class ConfigManager:
             changed = proposed != existing or service.get("provider") != provider_name
             existing.update(saved_cfg)
             if service_type == "text" and previous_identity != self._schema_endpoint_identity(provider_name, existing):
+                service["schema_generation"] = int(service.get("schema_generation", 0)) + 1
                 # Endpoint saves invalidate every model of this Provider.  The
                 # revision survives only as an explicit inactive record.
                 for value in service.setdefault("schema_models", {}).values():
@@ -375,12 +376,19 @@ class ConfigManager:
         self._replace_raw(update)
         return key
 
-    def confirm_schema_model_state(self, provider_name, provider_cfg, model, expected_identity):
+    def schema_generation(self):
+        with _CONFIG_LOCK:
+            raw = self._read_raw() or {}
+            return int(raw.get("text", {}).get("schema_generation", 0))
+
+    def confirm_schema_model_state(self, provider_name, provider_cfg, model, expected_identity, expected_generation):
         """Atomically enable only if the tested endpoint is still current."""
         if self._schema_endpoint_identity(provider_name, provider_cfg) != expected_identity:
             raise RuntimeError("Schema capability check is stale")
         def update(raw):
             text = raw.setdefault("text", {})
+            if int(text.get("schema_generation", 0)) != expected_generation:
+                raise RuntimeError("Schema capability check is stale")
             current = text.get(provider_name, {})
             if self._schema_endpoint_identity(provider_name, current) != expected_identity:
                 raise RuntimeError("Schema capability check is stale")

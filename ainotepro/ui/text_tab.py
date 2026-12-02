@@ -482,6 +482,9 @@ class GenerationWorker(QObject):
                     break
                 cfg = {k: v for k, v in base_cfg.items() if k != "instruction"}
                 cfg["_request_gate"] = self.gate
+                started = {"value": False}
+                cfg["_request_register"] = lambda: started.__setitem__("value", True)
+                vision_error = False
                 try:
                     if ocr:
                         image_ref, prompt = payload
@@ -498,11 +501,19 @@ class GenerationWorker(QObject):
                     if response is not None and (not response.protocol_complete or response.finish == "other"):
                         raise ValueError("incomplete structured response")
                 except Exception as exc:
+                    # A gate rejection represents an unstarted note, not a
+                    # failed generation and must not consume progress.
+                    if getattr(exc, "category", "") == "cancelled" and not started["value"]:
+                        break
+                    vision_error = getattr(exc, "category", "") == "vision-unsupported"
                     result = f"[Error] {exc}"
                 # A cancel after this request started may not discard it.
                 completed += 1
                 self.resultReady.emit((nid, dst, result))
                 self.progressUpdated.emit(completed)
+                if vision_error:
+                    self.gate.set()
+                    break
                 if self.gate.is_set():
                     break
             self.finished.emit("Generation cancelled." if self.gate.is_set() else "Generation complete.")
@@ -1814,6 +1825,7 @@ class TextTab(QWidget):
         self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(False); self.json_schema_checkbox.blockSignals(False)
         self.json_schema_checkbox.setEnabled(False); self._schema_check_serial += 1; serial = self._schema_check_serial
         identity = self.cfg._schema_endpoint_identity(provider_key, cfg)
+        generation = self.cfg.schema_generation()
         token = "schema_test_" + uuid.uuid4().hex
         schema = {"type": "object", "properties": {"value": {"type": "string", "enum": [token]}}, "required": ["value"], "additionalProperties": False}
         def check():
@@ -1836,7 +1848,7 @@ class TextTab(QWidget):
             try:
                 latest = self._current_provider_config()
                 if latest.get("model") != model: return
-                self.cfg.confirm_schema_model_state(provider_key, latest, model, identity)
+                self.cfg.confirm_schema_model_state(provider_key, latest, model, identity, generation)
                 self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(True); self.json_schema_checkbox.blockSignals(False)
             except Exception:
                 showWarning("JSON Schema passed but could not be saved.")
