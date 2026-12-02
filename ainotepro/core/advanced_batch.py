@@ -93,6 +93,23 @@ def compile_batch_prompt(parsed, requests: Sequence[AdvancedRequest]) -> str:
     )
 
 
+def compile_schema_batch_prompt(parsed, requests: Sequence[AdvancedRequest]) -> str:
+    """Batch prompt for the Schema array contract (not the legacy JSONL one)."""
+    records = [
+        {"note_id": str(request.snapshot.note_id),
+         "instruction": compile_batch_instruction(parsed, request.snapshot.input_values)}
+        for request in requests
+    ]
+    destinations = [name for name, _tokens in parsed[1]]
+    return (
+        "Process each independent note in this JSON data. Return only one JSON "
+        "object with a records array. Each record must contain its supplied note_id "
+        "and fields containing exactly these target names: "
+        + json.dumps(destinations, ensure_ascii=False)
+        + ". Notes as JSON data:\n" + json.dumps(records, ensure_ascii=False)
+    )
+
+
 def schema_for_fields(destinations: Sequence[str], pending_ids: Sequence[int] | None = None) -> dict:
     """Return the exact dynamic model schema for Advanced single/batch requests."""
     fields = {name: {"type": "string"} for name in destinations}
@@ -337,10 +354,7 @@ def generate_batches(
                 active_config["json_schema"] = schema_for_fields(
                     destinations, call_ids if batch_size > 1 else None)
                 if batch_size > 1:
-                    prompt = (compile_batch_instruction(parsed, pending)
-                              + "\nReturn only one JSON object with a records array. Each record must contain "
-                              + "note_id and fields for exactly these target names: "
-                              + json.dumps(destinations, ensure_ascii=False) + ".")
+                    prompt = compile_schema_batch_prompt(parsed, pending)
             if not callable(getattr(provider, "generate_response", None)):
                 dispatch = getattr(cancel_event, "try_start", None)
                 if callable(dispatch):

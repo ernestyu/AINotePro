@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from ainotepro.core.advanced_batch import (
     BatchRequestGate, MAX_LINE_BYTES, MAX_RESPONSE_BYTES, compile_batch_instruction,
-    compile_batch_prompt, generate_batches, parse_batch_response,
+    compile_batch_prompt, compile_schema_batch_prompt, generate_batches, parse_batch_response,
 )
 from ainotepro.core.advanced_text import (
     AdvancedRequest, build_snapshot, compile_prompt, validate_prompt,
@@ -75,6 +75,19 @@ class AdvancedBatchTests(unittest.TestCase):
         self.assertIn("sentence 2", prompt)
         self.assertNotIn("Return only one JSON object", compile_batch_instruction(
             PARSED, requests[0].snapshot.input_values))
+
+    def test_schema_batch_prompt_uses_each_pending_request(self):
+        requests = requests_for(2)
+        prompt = compile_schema_batch_prompt(PARSED, requests)
+        self.assertIn('"note_id": "1"', prompt)
+        self.assertIn('"note_id": "2"', prompt)
+        self.assertIn("sentence 1", prompt)
+        self.assertIn("sentence 2", prompt)
+        provider = Provider(['{"records":[{"note_id":"1","fields":{"Out":"one"}},{"note_id":"2","fields":{"Out":"two"}}]}'])
+        result = generate_batches(requests, PARSED, 3, provider,
+                                  {"json_schema_enabled": True}, threading.Event())
+        self.assertEqual(result.accepted_count, 2)
+        self.assertEqual(result.request_count, 1)
 
     def test_batch_size_larger_than_note_count_and_tail_batches(self):
         for count, batch_size in ((1, 10), (5, 10), (9, 10), (10, 10),
