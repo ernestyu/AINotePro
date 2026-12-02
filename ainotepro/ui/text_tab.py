@@ -489,7 +489,7 @@ class GenerationWorker(QObject):
                 cfg["_request_gate"] = self.gate
                 started = {"value": False}
                 cfg["_request_register"] = lambda: started.__setitem__("value", True)
-                vision_error = False
+                fatal_request_error = False
                 try:
                     if ocr:
                         image_ref, prompt = payload
@@ -508,25 +508,25 @@ class GenerationWorker(QObject):
                     # failed generation and must not consume progress.
                     if getattr(exc, "category", "") == "cancelled" and not started["value"]:
                         break
-                    vision_error = getattr(exc, "category", "") in {"vision-unsupported", "schema-unsupported"}
-                    result = f"[Error] {exc}"
+                    fatal_request_error = getattr(exc, "category", "") in {"vision-unsupported", "schema-unsupported", "auth", "invalid-model-or-endpoint"}
+                    detail = getattr(exc, "safe_summary", None)
+                    result = f"[Error] {detail}" if isinstance(detail, str) else "[Error] Generation failed; see terminal diagnostics."
                 # A cancel after this request started may not discard it.
                 completed += 1
                 self.resultReady.emit((nid, dst, result))
                 self.progressUpdated.emit(completed)
-                if vision_error:
+                if fatal_request_error:
                     terminal_error = True
                     break
                 if self.gate.is_set():
                     break
             self.finished.emit("Generation cancelled." if self.gate.is_set() else
-                               "Generation stopped after an unsupported request." if terminal_error else
+                               "Generation stopped after a non-retryable request error." if terminal_error else
                                "Generation complete.")
 
-        except Exception as e:
-            import traceback
-            print("[AINotePro] Unhandled error in worker thread:", traceback.format_exc())
-            self.finished.emit(f"An error occurred: {e}")
+        except Exception:
+            print("[AINotePro] Unhandled error in text generation worker.")
+            self.finished.emit("An error occurred in the generation worker.")
 
 
 
@@ -553,6 +553,7 @@ class TextTab(QWidget):
         self._prompt_digest = ""
         self._is_updating_prompt_combo = False
         self._generation_update_count = 0
+        self._generation_run_id = 0
         self._generation_active = False
         self._generation_success_count = 0
         self._generation_failure_count = 0
@@ -589,6 +590,7 @@ class TextTab(QWidget):
 
         # Anki can close or temporarily replace the collection independently
         # of this dialog. The hooks hold only a weak reference to the tab.
+        self._collection_hooks_available = False
         try:
             from aqt import gui_hooks
             tab_ref = weakref.ref(self)
@@ -602,7 +604,10 @@ class TextTab(QWidget):
                 if hook is not None:
                     hook.append(stop_for_collection)
                     self._collection_lifecycle_hooks.append((hook, stop_for_collection))
+                else:
+                    print(f"[AINotePro] Collection lifecycle hook unavailable: {name}.")
             hooks = self._collection_lifecycle_hooks
+            self._collection_hooks_available = len(hooks) == 2
             def remove_hooks(*_args):
                 for hook, callback in hooks:
                     try:
@@ -1810,14 +1815,14 @@ class TextTab(QWidget):
         pv = provider_key or self._active_provider or self._service_map()
         if not pv:
             return True
-        config = self._current_provider_config(provider_key=pv)
-        config.pop("provider_key", None)
         try:
+            config = self._current_provider_config(provider_key=pv)
+            config.pop("provider_key", None)
             if self.cfg.set_provider_config("text", pv, config):
                 print(f"[AINotePro] Saved settings for Text/{pv}")
             return True
-        except Exception as exc:
-            showWarning(f"Could not save Text provider settings: {exc}")
+        except Exception:
+            showWarning("Could not save Text provider settings.")
             return False
 
     def _model_selection_changed(self, *_):
@@ -1825,6 +1830,9 @@ class TextTab(QWidget):
             return True
         new_model = self.model_combo.currentText().strip()
         if self._active_model != new_model:
+            self._stop_schema_probe()
+            if getattr(self, "_schema_probe_active", False):
+                self._set_provider_controls_busy(False)
             self._schema_check_serial += 1
             self._schema_probe_active = False
             self.json_schema_checkbox.setEnabled(True)
@@ -1838,7 +1846,15 @@ class TextTab(QWidget):
             self.reasoning_combo.setCurrentIndex(index if index >= 0 else self.reasoning_combo.findData("default"))
         finally:
             self._loading_provider = False
-        state, _key = self.cfg.schema_model_state(self._service_map(), self._current_provider_config(), new_model)
+        try:
+            state, _key = self.cfg.schema_model_state(self._service_map(), self._current_provider_config(), new_model)
+        except Exception:
+            self._schema_config_unavailable = True
+            self.json_schema_checkbox.blockSignals(True)
+            self.json_schema_checkbox.setChecked(False)
+            self.json_schema_checkbox.blockSignals(False)
+            showWarning("Could not read the saved JSON Schema setting.")
+            return False
         self.json_schema_checkbox.blockSignals(True)
         self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
         self.json_schema_checkbox.blockSignals(False)
@@ -1851,23 +1867,44 @@ class TextTab(QWidget):
     def _json_schema_toggled(self, enabled: bool) -> None:
         if self._loading_provider:
             return
-        cfg = self._current_provider_config(); provider_key = self._service_map(); model = cfg.get("model", "")
+        try:
+            cfg = self._current_provider_config(); provider_key = self._service_map(); model = cfg.get("model", "")
+        except Exception:
+            self._schema_config_unavailable = True
+            self.json_schema_checkbox.blockSignals(True)
+            self.json_schema_checkbox.setChecked(False)
+            self.json_schema_checkbox.blockSignals(False)
+            showWarning("Could not read the saved JSON Schema setting.")
+            return
         if not enabled:
             try:
                 self.cfg.set_schema_model_state(provider_key, cfg, model, enabled=False, verified=False)
             except Exception:
+                try:
+                    state, _ = self.cfg.schema_model_state(provider_key, cfg, model)
+                    checked = bool(state.get("enabled") and state.get("verified"))
+                except Exception:
+                    self._schema_config_unavailable = True
+                    checked = False
                 self.json_schema_checkbox.blockSignals(True)
-                self.json_schema_checkbox.setChecked(True)
+                self.json_schema_checkbox.setChecked(checked)
                 self.json_schema_checkbox.blockSignals(False)
                 showWarning("Could not save JSON Schema setting.")
             return
         self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(False); self.json_schema_checkbox.blockSignals(False)
         self.json_schema_checkbox.setEnabled(False); self._schema_check_serial += 1; serial = self._schema_check_serial
-        identity = self.cfg._schema_endpoint_identity(provider_key, cfg)
-        generation = self.cfg.schema_generation()
+        try:
+            identity = self.cfg._schema_endpoint_identity(provider_key, cfg)
+            generation = self.cfg.schema_generation()
+        except Exception:
+            self._schema_config_unavailable = True
+            self.json_schema_checkbox.setEnabled(True)
+            showWarning("Could not read the saved JSON Schema setting.")
+            return
         self._schema_probe_gate = BatchRequestGate()
         probe_gate = self._schema_probe_gate
         self._schema_probe_active = True
+        self._set_provider_controls_busy(True)
         token = "schema_test_" + uuid.uuid4().hex
         schema = {"type": "object", "properties": {"value": {"type": "string", "enum": [token]}}, "required": ["value"], "additionalProperties": False}
         def check():
@@ -1904,11 +1941,11 @@ class TextTab(QWidget):
                 showWarning("JSON Schema passed but could not be saved.")
             finally:
                 self._schema_probe_active = False
-                self.json_schema_checkbox.setEnabled(True)
+                self._set_provider_controls_busy(False)
         def failed(_message):
             if serial == self._schema_check_serial and not self._advanced_closing:
                 self._schema_probe_active = False
-                self.json_schema_checkbox.setEnabled(True); showWarning("JSON Schema capability check failed; it remains Off.")
+                self._set_provider_controls_busy(False); showWarning("JSON Schema response failed constraint validation; it remains Off.")
         task.finished_ok.connect(okay); task.failed.connect(failed); task.start()
 
     def _populate_provider_cfg(self, *_):
@@ -1917,6 +1954,9 @@ class TextTab(QWidget):
         pv = self._service_map()
         previous = self._active_provider
         if previous is not None and previous != pv:
+            self._stop_schema_probe()
+            if getattr(self, "_schema_probe_active", False):
+                self._set_provider_controls_busy(False)
             self._schema_check_serial += 1
             self._schema_probe_active = False
             self.json_schema_checkbox.setEnabled(True)
@@ -2009,10 +2049,33 @@ class TextTab(QWidget):
 
     def _endpoint_edited(self) -> None:
         if not self._loading_provider:
+            self._stop_schema_probe()
+            if getattr(self, "_schema_probe_active", False):
+                self._set_provider_controls_busy(False)
             self._schema_check_serial += 1
             self._schema_probe_active = False
             self.json_schema_checkbox.setEnabled(True)
-            self._save_current_provider_config()
+            saved = self._save_current_provider_config()
+            pv = self._service_map()
+            try:
+                cfg = self.cfg.get_provider_config("text", pv, latest=True)
+                state, _ = self.cfg.schema_model_state(pv, cfg, self.model_combo.currentText().strip())
+            except Exception:
+                self._schema_config_unavailable = True
+                self.json_schema_checkbox.blockSignals(True)
+                self.json_schema_checkbox.setChecked(False)
+                self.json_schema_checkbox.blockSignals(False)
+                showWarning("Could not read the saved Text provider settings; JSON Schema remains Off.")
+                return
+            self._schema_config_unavailable = False
+            if not saved:
+                endpoint = (cfg.get("base_url") if pv == "ollama" else cfg.get("chat_endpoint") or cfg.get("base_url")) or ""
+                if pv in {"llama_cpp", "vllm", "ollama"}:
+                    endpoint = self._local_server_address(endpoint)
+                self.base_url_edit.setText(endpoint)
+            self.json_schema_checkbox.blockSignals(True)
+            self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
+            self.json_schema_checkbox.blockSignals(False)
         self._apply_provider_capabilities()
 
     def _apply_provider_capabilities(self, provider_key: Optional[str] = None) -> None:
@@ -2045,7 +2108,8 @@ class TextTab(QWidget):
 
     def _refresh_models(self) -> None:
         # Commit a manually entered model before replacing the combo's items.
-        self._model_selection_changed()
+        if not self._model_selection_changed():
+            return
         st = "text"; pv = self._service_map()
         cfg = self._current_provider_config()
         if not pv:
@@ -2080,7 +2144,8 @@ class TextTab(QWidget):
 
     def _test_model(self) -> None:
         # Test the exact request settings, including the reasoning override.
-        self._model_selection_changed()
+        if not self._model_selection_changed():
+            return
         cfg = self._current_provider_config()
         if not self._service_map():
             showWarning("Select a provider before checking."); return
@@ -2099,6 +2164,15 @@ class TextTab(QWidget):
 
     # Public slot called by parent dialog
     def on_generate_text(self) -> None:
+        if self._advanced_closing:
+            showWarning("This window is no longer connected to an active collection.")
+            return
+        if getattr(self, "_schema_config_unavailable", False):
+            showWarning("Saved provider settings are unavailable; resolve the Endpoint before generating.")
+            return
+        if not self._collection_hooks_available:
+            showWarning("Collection lifecycle protection is unavailable; text generation cannot safely write results.")
+            return
         if self._generation_active:
             showWarning("Text generation is already running; wait for its current request to finish.")
             return
@@ -2130,8 +2204,14 @@ class TextTab(QWidget):
             return
 
         # Save the chosen model even if Generate is the first action after selection.
-        self._model_selection_changed()
-        request_cfg = self._current_provider_config()
+        if not self._model_selection_changed():
+            return
+        try:
+            request_cfg = self._current_provider_config()
+        except Exception:
+            self._schema_config_unavailable = True
+            showWarning("Could not read the saved JSON Schema setting.")
+            return
         if request_cfg.get("json_schema_enabled"):
             request_cfg["json_schema"] = {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"], "additionalProperties": False}
             prompt_tpl += "\nReturn only a JSON object with exactly one string field named content."
@@ -2149,6 +2229,7 @@ class TextTab(QWidget):
             for nid in note_ids:
                 note = mw.col.get_note(nid)
                 if src not in note:
+                    preparation_failures.append(f"Note {nid}: source field is missing")
                     continue
                 src_text = (note[src] or "").strip()
                 image_ref, image_error = self._extract_image_reference(src_text)
@@ -2163,14 +2244,17 @@ class TextTab(QWidget):
             for nid in note_ids:
                 note = mw.col.get_note(nid)
                 if src not in note:
+                    preparation_failures.append(f"Note {nid}: source field is missing")
                     continue
                 user_text = (note[src] or "").strip()
                 if user_text:
                     items.append((nid, user_text))
+                else:
+                    preparation_failures.append(f"Note {nid}: source field is empty")
 
         if not items:
             detail = "\n".join(preparation_failures[:8])
-            showWarning("No valid source text or image to process." + ("\n\n" + detail if detail else ""))
+            showWarning(f"No valid source text or image to process. Skipped/failed: {len(preparation_failures)}." + ("\n\n" + detail if detail else ""))
             return
 
         # Run generation in a background thread with a progress dialog for all providers
@@ -2180,6 +2264,9 @@ class TextTab(QWidget):
         progress.setValue(0)
 
         # Setup worker and thread for all providers
+        self._generation_run_id += 1
+        run_id = self._generation_run_id
+        settled = False
         self.thread = QThread()
         params = {
             "items": items,
@@ -2204,7 +2291,10 @@ class TextTab(QWidget):
         self.worker.finished.connect(self.worker.deleteLater)
         self.thread.finished.connect(self.thread.deleteLater)
         self.worker.progressUpdated.connect(progress.setValue)
-        self.worker.resultReady.connect(self._apply_generated_text_result)
+        def apply_result(payload):
+            if run_id == self._generation_run_id and not settled and not self._advanced_closing:
+                self._apply_generated_text_result(payload)
+        self.worker.resultReady.connect(apply_result)
         self._generation_gate = params["gate"]
         def cancel_easy():
             params["gate"].set()
@@ -2214,15 +2304,19 @@ class TextTab(QWidget):
         create_undo_checkpoint("AINotePro text generation")
 
         def on_finish(message):
-            self._generation_active = False
+            nonlocal settled
+            if settled or run_id != self._generation_run_id:
+                return
+            settled = True
             if self._advanced_closing:
+                self._generation_active = False
                 return
             progress.setValue(len(items))
             try:
                 mw.reset()
             except Exception:
                 pass
-            summary = f"{message} Updated {self._generation_update_count} notes."
+            summary = f"{message} Selected {len(note_ids)} notes; updated {self._generation_update_count}."
             if self._generation_failure_count:
                 summary += f"\n\nSkipped/failed: {self._generation_failure_count}"
                 if self._generation_failures:
@@ -2233,12 +2327,12 @@ class TextTab(QWidget):
             print(f"[AINotePro] Text batch complete provider={pv} successful_writes={self._generation_update_count} "
                   f"failed={self._generation_failure_count} not_sent={unsent} "
                   f"total_ms={(time.perf_counter() - batch_started) * 1000:.1f}")
+            self._generation_active = False
+            self._set_provider_controls_busy(False)
             showInfo(summary)
 
         self.worker.finished.connect(on_finish)
         self._set_provider_controls_busy(True)
-        self.thread.finished.connect(lambda: setattr(self, "_generation_update_count", 0))
-        self.thread.finished.connect(lambda: None if self._advanced_closing else self._set_provider_controls_busy(False))
 
         # Start the thread
         self._generation_update_count = 0
@@ -2317,7 +2411,12 @@ class TextTab(QWidget):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
-        request_cfg = self._current_provider_config()
+        try:
+            request_cfg = self._current_provider_config()
+        except Exception:
+            self._schema_config_unavailable = True
+            showWarning("Could not read the saved JSON Schema setting.")
+            return
         if (not self._service_map()
                 or not self._valid_endpoint(request_cfg.get("chat_endpoint") or request_cfg.get("base_url", ""), required=True)
                 or not request_cfg["model"]):
@@ -2369,12 +2468,25 @@ class TextTab(QWidget):
 
     def _cancel_advanced(self) -> None:
         self._advanced_cancel.set()
+        progress = getattr(self, "_advanced_progress", None)
+        if progress is not None and not self._advanced_closing:
+            if self._advanced_phase == "GENERATING":
+                progress.setLabelText("Stopping subsequent requests; waiting for the current request to finish…")
+            else:
+                progress.setLabelText("Requests stopped; safely committing validated results…")
+            progress.show()
+
+    def _stop_schema_probe(self) -> None:
+        gate = getattr(self, "_schema_probe_gate", None)
+        if gate is not None:
+            gate.set()
 
     def _abandon_advanced_task(self, *_args) -> None:
         """Detach callbacks before Qt can destroy this tab or its parent."""
         self._advanced_closing = True
         self._advanced_cancel.set()
         self._advanced_write_safety.set()
+        self._stop_schema_probe()
         gate = getattr(self, "_generation_gate", None)
         if gate is not None:
             gate.set()
@@ -2395,7 +2507,7 @@ class TextTab(QWidget):
         self._advanced_phase = "FINALIZING"
         if self._advanced_closing or not self.isVisible():
             self._advanced_write_safety.set()
-        if not self._advanced_cancel.is_set():
+        if not self._advanced_closing:
             self._advanced_progress.setLabelText("Committing validated results…")
         coordinator = AdvancedCommitCoordinator(
             run_id, batch_result, self._advanced_ledger,
@@ -2493,15 +2605,7 @@ class TextTab(QWidget):
         """Cancel Advanced callbacks immediately before this tab is destroyed."""
         if not confirmed and not self.can_close():
             return False
-        self._advanced_closing = True
-        self._advanced_cancel.set()
-        self._advanced_write_safety.set()
-        probe_gate = getattr(self, "_schema_probe_gate", None)
-        if probe_gate is not None:
-            probe_gate.set()
-        gate = getattr(self, "_generation_gate", None)
-        if gate is not None:
-            gate.set()
+        self._abandon_advanced_task()
         return True
 
     # Helpers
@@ -2529,7 +2633,9 @@ class TextTab(QWidget):
         nid, dst, result = payload
         self._generation_result_count = getattr(self, "_generation_result_count", 0) + 1
         try:
-            if self._advanced_closing or mw.col is not getattr(self, "_generation_collection", mw.col):
+            if (self._advanced_closing or mw.col is None
+                    or (hasattr(mw.col, "db") and mw.col.db is None)
+                    or mw.col is not getattr(self, "_generation_collection", mw.col)):
                 self._generation_failure_count += 1
                 self._generation_failures.append(f"Note {nid}: collection changed; result was not written")
                 return

@@ -20,6 +20,7 @@ class TextResponse:
     usage: dict | None = None
     request_id: str = ""
     reasoning: str = ""
+    finish_reason: str | None = None
 
 
 class TextProvider(ABC):

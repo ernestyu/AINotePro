@@ -8,7 +8,7 @@ import tempfile
 import threading
 import hashlib
 import copy
-from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+from urllib.parse import urlsplit, urlunsplit, unquote_plus
 
 from .audio_profiles import migrate_audio, validate_audio, new_profile_id, profile_name_key
 from ..core.prompt_bundle import make_bundle, merge_bundles, parse_bundle
@@ -250,11 +250,18 @@ class ConfigManager:
     def get_all(self):
         return copy.deepcopy(self.config)
 
-    def get_provider_config(self, service_type, provider_name):
+    def get_provider_config(self, service_type, provider_name, *, latest=False):
         # An existing provider object is legacy when it has no explicit
         # endpoint.  Do not let the in-memory defaults turn displayed URLs into
         # an accidental migration on the next save.
-        raw_service = self._raw_config.get(service_type, {})
+        if latest:
+            with _CONFIG_LOCK:
+                raw = self._read_raw()
+            if raw is None:
+                raise ValueError("Configuration file disappeared")
+        else:
+            raw = self._raw_config
+        raw_service = raw.get(service_type, {})
         raw_value = raw_service.get(provider_name) if isinstance(raw_service, dict) else None
         if isinstance(raw_value, dict):
             defaults = copy.deepcopy(_get_default_config().get(service_type, {}).get(provider_name, {}))
@@ -263,10 +270,11 @@ class ConfigManager:
                     defaults.pop(endpoint, None)
             result = _deep_merge_dicts(defaults, copy.deepcopy(raw_value))
         else:
-            result = copy.deepcopy(self.config.get(service_type, {}).get(provider_name, {}))
+            source = _get_default_config() if latest else self.config
+            result = copy.deepcopy(source.get(service_type, {}).get(provider_name, {}))
         if service_type == "text":
             result["provider_key"] = str(provider_name)
-            result["debug_logging"] = bool(self._raw_config.get("text", {}).get("debug_logging", False))
+            result["debug_logging"] = bool(raw.get("text", {}).get("debug_logging", False))
         return result
 
     def set_active_provider(self, service_type, provider_name):
@@ -368,20 +376,34 @@ class ConfigManager:
     @staticmethod
     def _schema_endpoint_identity(provider_name, cfg):
         cfg = cfg or {}
-        raw = str(cfg.get("chat_endpoint") or cfg.get("base_url") or "").strip()
+        # Ollama routes through base_url even if a legacy chat_endpoint is
+        # still present in the persisted provider configuration.
+        raw = str((cfg.get("base_url") if provider_name == "ollama" else
+                   cfg.get("chat_endpoint") or cfg.get("base_url")) or "").strip()
         try:
-            if provider_name in {"ollama", "llama_cpp", "vllm"}:
+            if provider_name == "ollama":
+                raw = raw.rstrip("/")
+                for suffix in ("/api/chat", "/api/tags", "/v1/chat/completions"):
+                    if raw.endswith(suffix):
+                        raw = raw[:-len(suffix)].rstrip("/")
+                        break
+            elif provider_name in {"llama_cpp", "vllm"}:
                 raw = normalize_local_server_address(raw)
             elif not cfg.get("chat_endpoint"):
                 raw = legacy_chat_endpoint(raw)
             parsed = urlsplit(raw)
             # Userinfo is never part of an identity or persisted schema key.
             host = parsed.hostname or ""
+            if ":" in host:
+                host = "[" + host + "]"
             authority = host + (f":{parsed.port}" if parsed.port else "")
             sensitive = {"key", "api_key", "apikey", "token", "access_token", "authorization", "password", "secret"}
-            query = urlencode([(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-                               if k.lower() not in sensitive])
-            identity = urlunsplit((parsed.scheme.lower(), authority, parsed.path.rstrip("/"), query, ""))
+            # Preserve the literal non-credential query: servers may route
+            # differently for flags, blank values or encoded delimiters.
+            query = "&".join(part for part in parsed.query.split("&")
+                             if unquote_plus(part.partition("=")[0]).lower() not in sensitive)
+            path = parsed.path.rstrip("/") if provider_name in {"llama_cpp", "vllm"} else parsed.path
+            identity = urlunsplit((parsed.scheme.lower(), authority, path, query, ""))
             # Keep routing identity without persisting endpoint or credentials.
             return hashlib.sha256(identity.encode("utf-8")).hexdigest()
         except ValueError:

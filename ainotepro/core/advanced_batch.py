@@ -147,6 +147,81 @@ def _unique_schema_object(value):
     return result
 
 
+def _is_incomplete_json_prefix(text):
+    """Recognize an unfinished JSON value without accepting observed bad syntax."""
+    class Incomplete(Exception):
+        pass
+    class Invalid(Exception):
+        pass
+    n = len(text)
+    def ws(i):
+        while i < n and text[i] in " \t\r\n": i += 1
+        return i
+    def need(i, char):
+        if i == n: raise Incomplete()
+        if text[i] != char: raise Invalid()
+        return i + 1
+    def string(i):
+        i = need(i, '"')
+        while True:
+            if i == n: raise Incomplete()
+            c = text[i]; i += 1
+            if c == '"': return i
+            if ord(c) < 32: raise Invalid()
+            if c != "\\": continue
+            if i == n: raise Incomplete()
+            c = text[i]; i += 1
+            if c == "u":
+                for _ in range(4):
+                    if i == n: raise Incomplete()
+                    if text[i] not in "0123456789abcdefABCDEF": raise Invalid()
+                    i += 1
+            elif c not in '"\\/bfnrt': raise Invalid()
+    def value(i, depth=0):
+        if depth > 200: raise Invalid()
+        i = ws(i)
+        if i == n: raise Incomplete()
+        c = text[i]
+        if c == '"': return string(i)
+        if c in "[{":
+            obj = c == "{"; end = "}" if obj else "]"; i = ws(i + 1)
+            if i == n: raise Incomplete()
+            if text[i] == end: return i + 1
+            while True:
+                if obj:
+                    i = ws(string(i)); i = ws(need(i, ":"))
+                i = ws(value(i, depth + 1))
+                if i == n: raise Incomplete()
+                if text[i] == end: return i + 1
+                i = ws(need(i, ","))
+                if i == n: raise Incomplete()
+        if c in "tfn":
+            literal = {"t": "true", "f": "false", "n": "null"}[c]
+            remaining = text[i:i + len(literal)]
+            if not literal.startswith(remaining): raise Invalid()
+            if len(remaining) < len(literal): raise Incomplete()
+            return i + len(literal)
+        if c == "-" or c.isascii() and c.isdigit():
+            match = re.match(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?', text[i:])
+            if not match:
+                if text[i:] == "-": raise Incomplete()
+                raise Invalid()
+            j = i + match.end()
+            if j < n and text[j] in ".eE":
+                tail = text[j:]
+                if re.fullmatch(r'(?:\.|[eE][+-]?)', tail): raise Incomplete()
+                raise Invalid()
+            return j
+        raise Invalid()
+    try:
+        value(0)
+    except Incomplete:
+        return True
+    except (Invalid, RecursionError):
+        pass
+    return False
+
+
 def parse_schema_batch_response(response: str, pending_ids: Sequence[int], destinations: Sequence[str], *, output_limit=False) -> dict[int, dict[str, str]]:
     """Strict complete-document parser. Truncated recovery accepts only a prefix.
 
@@ -160,12 +235,19 @@ def parse_schema_batch_response(response: str, pending_ids: Sequence[int], desti
         return {}
     if len(raw_bytes) > MAX_RESPONSE_BYTES:
         return {}
-    marker = re.match(r'\s*\{\s*"records"\s*:\s*\[', response)
+    marker = re.match(r'[ \t\r\n]*\{[ \t\r\n]*', response)
     if marker is None:
         return {}
     decoder = json.JSONDecoder(object_pairs_hook=_schema_pairs,
                                parse_constant=lambda _v: _InvalidConstant())
-    pos = marker.end(); records = []; closed = False; after_comma = False
+    try:
+        key, pos = decoder.raw_decode(response, marker.end())
+    except (ValueError, RecursionError):
+        return {}
+    if key != "records": return {}
+    marker = re.match(r'[ \t\r\n]*:[ \t\r\n]*\[', response[pos:])
+    if marker is None: return {}
+    pos += marker.end(); records = []; closed = False; after_comma = False
     try:
         while True:
             while pos < len(response) and response[pos] in " \t\r\n": pos += 1
@@ -179,8 +261,7 @@ def parse_schema_batch_response(response: str, pending_ids: Sequence[int], desti
             try:
                 value, pos = decoder.raw_decode(response, pos)
             except json.JSONDecodeError as exc:
-                incomplete = (exc.pos >= len(response) or
-                              exc.msg.startswith("Unterminated string"))
+                incomplete = _is_incomplete_json_prefix(response[start:])
                 if not output_limit or not incomplete:
                     return {}
                 break
@@ -195,10 +276,10 @@ def parse_schema_batch_response(response: str, pending_ids: Sequence[int], desti
             if response[pos] != ",": return {}
             pos += 1; after_comma = True
         if closed:
-            suffix = response[pos:].strip()
+            suffix = response[pos:].strip(" \t\r\n")
             if suffix != "}":
                 if not (output_limit and not suffix): return {}
-    except (RecursionError, OverflowError, UnicodeError):
+    except (RecursionError, OverflowError, UnicodeError, ValueError):
         return {}
     allowed = {str(note_id): note_id for note_id in pending_ids}; required = set(destinations)
     occurrences: dict[int, int] = {}; candidates: dict[int, dict[str, str]] = {}
@@ -295,7 +376,7 @@ def parse_batch_response(response: str, pending_ids: Sequence[int],
 def _safe_error(exc: Exception) -> tuple[str, str]:
     category = getattr(exc, "category", "unknown")
     if category not in {"context-or-output-limit", "auth", "schema-unsupported",
-                        "invalid-model-or-endpoint", "retryable", "unknown"}:
+                        "invalid-model-or-endpoint", "retryable", "connect-timeout", "read-timeout", "network-error", "unknown"}:
         category = "unknown"
     detail = getattr(exc, "safe_summary", None)
     if not isinstance(detail, str) or len(detail) > 240:
@@ -340,6 +421,7 @@ def generate_batches(
         no_progress = 0
         first_call = True
         attempts_in_batch = 0
+        pending_retry_log = None
         while True:
             if cancel_event.is_set():
                 stop_reason = "cancelled"
@@ -363,7 +445,10 @@ def generate_batches(
                 break
 
             def register_request():
-                nonlocal first_call, offset, requests_sent, retries, attempts_in_batch
+                nonlocal first_call, offset, requests_sent, retries, attempts_in_batch, pending_retry_log
+                if pending_retry_log is not None:
+                    print(pending_retry_log + " retry=yes")
+                    pending_retry_log = None
                 if first_call:
                     current_ids[:] = [item.snapshot.note_id for item in planned]
                     current_pending[:] = current_ids
@@ -382,10 +467,15 @@ def generate_batches(
             active_config["_request_gate"] = cancel_event
             active_config["_request_register"] = register_request
             if active_config.get("json_schema_enabled"):
-                active_config["json_schema"] = schema_for_fields(
-                    destinations, call_ids if batch_size > 1 else None)
-                if batch_size > 1:
-                    prompt = compile_schema_batch_prompt(parsed, pending)
+                try:
+                    active_config["json_schema"] = schema_for_fields(
+                        destinations, call_ids if batch_size > 1 else None)
+                    if batch_size > 1:
+                        prompt = compile_schema_batch_prompt(parsed, pending)
+                except Exception:
+                    stop_reason = "worker-failed"
+                    safe_error = "Advanced batch schema compilation failed."
+                    break
             if not callable(getattr(provider, "generate_response", None)):
                 dispatch = getattr(cancel_event, "try_start", None)
                 if callable(dispatch):
@@ -442,9 +532,13 @@ def generate_batches(
             if request_id:
                 retry = bool(not cancel_event.is_set() and current_pending and
                              (valid_new or no_progress + 1 < 3))
-                print(f"[AINotePro] LLM validation id={request_id} requested={len(call_ids)} "
-                      f"validated={len(valid_new)} pending={len(current_pending)} "
-                      f"retry={'yes' if retry else 'no'} reason={failure_category or ('partial' if current_pending else 'complete')}")
+                diagnostic = (f"[AINotePro] LLM validation id={request_id} requested={len(call_ids)} "
+                              f"validated={len(valid_new)} pending={len(current_pending)} "
+                              f"reason={failure_category or ('partial' if current_pending else 'complete')}")
+                if retry:
+                    pending_retry_log = diagnostic
+                else:
+                    print(diagnostic + " retry=no")
             # Cancel never discards the response already fully parsed and
             # validated; it only stops retries and future HTTP attempts.
             if cancel_event.is_set():
@@ -467,6 +561,8 @@ def generate_batches(
                 current_requested = set()
                 current_pending = []
                 break
+        if pending_retry_log is not None:
+            print(pending_retry_log + " retry=no")
         if stop_reason != "complete":
             break
 

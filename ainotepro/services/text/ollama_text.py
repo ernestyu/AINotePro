@@ -26,30 +26,38 @@ class OllamaTextProvider(TextProvider):
         if not start_gate(config):
             raise ProviderRequestError("cancelled", None, "", "Generation was cancelled before request start.")
         model = body["model"]; started, debug = request_started("ollama", model, "POST", url, config, body)
-        log = StreamLog(config.get("_request_id", ""), config.get("_log_secrets", ()), started) if debug else None
+        log = StreamLog(config.get("_request_id", ""), config.get("_log_secrets", ()), started, streaming=bool(body.get("stream", True))) if debug else None
         response = None
         try:
             streaming = bool(body.get("stream", True))
             response = requests.post(url, json=body, stream=streaming, timeout=(15, 300 if streaming else 900))
-            elapsed = request_http_returned(started, response, debug); response.raise_for_status()
+            elapsed = request_http_returned(started, response, debug, config.get("_request_id", "N/A")); response.raise_for_status()
             if streaming and hasattr(response, "iter_content"):
                 result = parse_ndjson(response.iter_content(chunk_size=1), str((config or {}).get("_request_id", "")), log.feed if log else None, log.event if log else None)
             else:
-                data = response.json() or {}; message = data.get("message") or {}
+                data = response.json()
+                if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
+                    raise ValueError("Invalid Ollama response")
+                message = data["message"]
+                if not isinstance(message.get("content"), str):
+                    raise ValueError("Invalid Ollama response content")
                 result = TextResponse(str(message.get("content") or ""), bool(data.get("done", True)),
                                       _finish(data.get("done_reason")),
                                       {k: data[k] for k in ("prompt_eval_count", "eval_count") if k in data} or None,
-                                      str((config or {}).get("_request_id", "")), str(message.get("thinking") or ""))
+                                      str((config or {}).get("_request_id", "")), str(message.get("thinking") or ""),
+                                      data.get("done_reason") if isinstance(data.get("done_reason"), str) else None)
                 if log:
                     log.feed("reasoning", result.reasoning)
                     log.feed("answer", result.content)
             if not result.protocol_complete: raise ValueError("Streaming protocol ended without done")
-            request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish)
+            if log:
+                log.close(); log = None
+            request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish, finish_reason=result.finish_reason)
             return result
         except Exception as exc:
             raise request_failed("ollama", model, url, started, exc, debug, response, vision=vision,
                                  inspect_response=response is not None and getattr(response, "status_code", 200) >= 400, log=log,
-                                 request_id=config.get("_request_id", "")) from None
+                                 request_id=config.get("_request_id", ""), secrets=config.get("_log_secrets", ())) from None
         finally:
             if log: log.close()
             close = getattr(response, "close", None) if response is not None else None
@@ -59,23 +67,34 @@ class OllamaTextProvider(TextProvider):
         # The historical visual fallback is an OpenAI wire protocol, not NDJSON.
         if not start_gate(config): raise ProviderRequestError("cancelled", None, "", "Generation was cancelled before request start.")
         model = body["model"]; started, debug = request_started("ollama", model, "POST", url, config, body); response = None
-        log = StreamLog(config.get("_request_id", ""), config.get("_log_secrets", ()), started) if debug else None
+        log = StreamLog(config.get("_request_id", ""), config.get("_log_secrets", ()), started, streaming=bool(body.get("stream", True))) if debug else None
         try:
             streaming = bool(body.get("stream", True))
-            response = requests.post(url, json=body, stream=streaming, timeout=(15, 300 if streaming else 900)); elapsed = request_http_returned(started, response, debug); response.raise_for_status()
+            response = requests.post(url, json=body, stream=streaming, timeout=(15, 300 if streaming else 900)); elapsed = request_http_returned(started, response, debug, config.get("_request_id", "N/A")); response.raise_for_status()
             if streaming and hasattr(response, "iter_content"):
                 result = parse_sse(response.iter_content(chunk_size=1), str((config or {}).get("_request_id", "")), log.feed if log else None, log.event if log else None)
             else:
-                data = response.json() or {}; first = (data.get("choices") or [{}])[0]; message = first.get("message") or {}
-                result = TextResponse(str(message.get("content") or ""), True, _finish(first.get("finish_reason")), data.get("usage"), str((config or {}).get("_request_id", "")))
-                if log: log.feed("answer", result.content)
+                data = response.json()
+                choices = data.get("choices") if isinstance(data, dict) else None
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict):
+                    raise ValueError("Invalid OpenAI-compatible response")
+                first = choices[0]; message = first["message"]
+                finish = _finish(first.get("finish_reason")); content = message.get("content")
+                if not isinstance(content, str) and not (content is None and finish == "other"):
+                    raise ValueError("Invalid OpenAI-compatible response content")
+                result = TextResponse(content or "", True, finish, data.get("usage") if isinstance(data.get("usage"), dict) else None, str((config or {}).get("_request_id", "")), str(message.get("reasoning_content") or message.get("reasoning") or ""), first.get("finish_reason") if isinstance(first.get("finish_reason"), str) else None)
+                if log:
+                    log.feed("reasoning", result.reasoning)
+                    log.feed("answer", result.content)
             if not result.protocol_complete: raise ValueError("Streaming protocol ended without [DONE]")
-            request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish)
+            if log:
+                log.close(); log = None
+            request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish, finish_reason=result.finish_reason)
             return result
         except Exception as exc:
             raise request_failed("ollama", model, url, started, exc, debug, response, vision=True,
                                  inspect_response=response is not None and getattr(response, "status_code", 200) >= 400, log=log,
-                                 request_id=config.get("_request_id", "")) from None
+                                 request_id=config.get("_request_id", ""), secrets=config.get("_log_secrets", ())) from None
         finally:
             if log: log.close()
             close = getattr(response, "close", None) if response is not None else None
@@ -99,7 +118,10 @@ class OllamaTextProvider(TextProvider):
         return call(url, fallback, config, **kwargs)
 
     def generate(self, prompt: str, config: Dict) -> str:
-        value = remove_think_tags(self.generate_response(prompt, config).content)
+        response = self.generate_response(prompt, config)
+        if not response.protocol_complete or response.finish == "other":
+            raise ProviderRequestError("protocol-error", None, "", "Response ended abnormally.")
+        value = remove_think_tags(response.content)
         return value if (config or {}).get("preserve_output") else clean_html_output(value)
 
     def generate_image_response(self, image_url: str, prompt: str, config: Dict) -> TextResponse:
@@ -117,6 +139,8 @@ class OllamaTextProvider(TextProvider):
 
     def generate_with_image(self, image_url: str, prompt: str, config: Dict) -> str:
         result = self.generate_image_response(image_url, prompt, config)
+        if not result.protocol_complete or result.finish == "other":
+            raise ProviderRequestError("protocol-error", None, "", "Response ended abnormally.")
         value = remove_think_tags(result.content)
         return value if (config or {}).get("preserve_output") else clean_html_output(value)
 

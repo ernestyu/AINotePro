@@ -13,7 +13,7 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QObject, QPoint, QSize, Qt, QEvent, pyqtSignal
+from PyQt6.QtCore import QObject, QPoint, QSize, Qt, QEvent, QThread, pyqtSignal
 from PyQt6.QtGui import QIntValidator, QFocusEvent, QPainter, QPalette
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel,
@@ -84,6 +84,9 @@ class ActualQtControlsTests(unittest.TestCase):
         self.combo.activated.connect(self.owner._on_batch_size_activated)
 
     def tearDown(self):
+        self.combo.lineEdit().removeEventFilter(self.owner)
+        self.combo.lineEdit().editingFinished.disconnect(self.owner._commit_batch_size)
+        self.combo.activated.disconnect(self.owner._on_batch_size_activated)
         self.combo.close()
         self.combo.deleteLater()
         self.owner.deleteLater()
@@ -176,6 +179,261 @@ class ActualQtControlsTests(unittest.TestCase):
                 self.assertTrue(check.isChecked())
         finally:
             check.deleteLater()
+
+    def test_worker_result_precedes_finished_on_qt_event_loop(self):
+        from ainotepro.core.advanced_batch import BatchRequestGate
+        from ainotepro.services.base import TextResponse
+        tree = ast.parse(SOURCE)
+        worker_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "GenerationWorker")
+        scope = {"QObject": QObject, "pyqtSignal": pyqtSignal, "Dict": dict,
+                 "clean_html_output": lambda value: value, "remove_think_tags": lambda value: value}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[worker_node], type_ignores=[])), "<worker>", "exec"), scope)
+        gate = BatchRequestGate()
+        class Provider:
+            def generate_response(self, _prompt, cfg):
+                cfg["_request_gate"].try_start(cfg["_request_register"])
+                return TextResponse("answer", True, "normal")
+        worker = scope["GenerationWorker"]({"items": [(1, "text")], "provider": Provider(), "prompt_tpl": "{Source}", "dst": "Out", "base_cfg": {}, "gate": gate})
+        thread = QThread(); worker.moveToThread(thread); events = []
+        class Receiver(QObject):
+            def result(self, value): events.append(("result", value))
+        receiver = Receiver()
+        thread.started.connect(worker.run)
+        worker.resultReady.connect(receiver.result)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(lambda _message: events.append(("finished", len(events))))
+        thread.finished.connect(lambda: events.append(("thread", None)))
+        thread.start()
+        try:
+            for _ in range(100):
+                QTest.qWait(10)
+                if any(event[0] == "thread" for event in events): break
+            self.assertTrue(thread.wait(1000))
+            self.assertEqual([event[0] for event in events], ["result", "finished", "thread"])
+        finally:
+            thread.quit()
+            thread.wait(5000)
+
+    def test_endpoint_save_updates_real_schema_checkbox(self):
+        tree = ast.parse(SOURCE)
+        tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
+        method = next(n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name == "_endpoint_edited")
+        cls = ast.ClassDef(name="EndpointOwner", bases=[], keywords=[], body=[method], decorator_list=[])
+        scope = {}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<endpoint>", "exec"), scope)
+        owner = scope["EndpointOwner"]()
+        owner._loading_provider = False; owner._schema_probe_active = False; owner._schema_check_serial = 0
+        owner._stop_schema_probe = lambda: None
+        owner._service_map = lambda: "openai"
+        owner._apply_provider_capabilities = lambda: None
+        owner._save_current_provider_config = lambda: True
+        owner.cfg = type("Config", (), {"get_provider_config": lambda *_, **_kw: {"chat_endpoint": "https://b.test/chat"}, "schema_model_state": lambda *_: ({"enabled": False, "verified": False}, "key")})()
+        owner.model_combo = QComboBox(); owner.model_combo.addItem("model")
+        owner.json_schema_checkbox = QCheckBox(); owner.json_schema_checkbox.setChecked(True)
+        owner._endpoint_edited()
+        self.assertFalse(owner.json_schema_checkbox.isChecked())
+        self.assertEqual(owner._schema_check_serial, 1)
+
+    def test_endpoint_read_failure_prevents_generation_until_recovery(self):
+        tree = ast.parse(SOURCE)
+        tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
+        methods = [n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name in {"_endpoint_edited", "on_generate_text"}]
+        cls = ast.ClassDef(name="EndpointOwner", bases=[], keywords=[], body=methods, decorator_list=[])
+        warnings = []; scope = {"showWarning": warnings.append}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<endpoint>", "exec"), scope)
+        owner = scope["EndpointOwner"](); owner._loading_provider = False; owner._advanced_closing = False
+        owner._schema_probe_active = False; owner._schema_check_serial = 0
+        owner._stop_schema_probe = lambda: None; owner._service_map = lambda: "openai"
+        owner._save_current_provider_config = lambda: False; owner._apply_provider_capabilities = lambda: None
+        owner.model_combo = QComboBox(); owner.model_combo.addItem("model")
+        owner.base_url_edit = QLineEdit("unsaved"); owner.json_schema_checkbox = QCheckBox(); owner.json_schema_checkbox.setChecked(True)
+        class Config:
+            failed = True
+            schema_failed = False
+            def get_provider_config(self, *_args, **_kwargs):
+                if self.failed: raise OSError("read failed")
+                return {"chat_endpoint": "https://saved.test/chat"}
+            def schema_model_state(self, *_args):
+                if self.schema_failed: raise OSError("read failed")
+                return ({"enabled": True, "verified": True}, "key")
+        owner.cfg = Config(); owner._endpoint_edited()
+        self.assertTrue(owner._schema_config_unavailable)
+        self.assertFalse(owner.json_schema_checkbox.isChecked())
+        owner.on_generate_text()
+        self.assertIn("unavailable", warnings[-1])
+        owner.cfg.failed = False; owner.cfg.schema_failed = True; owner._endpoint_edited()
+        self.assertTrue(owner._schema_config_unavailable)
+        self.assertFalse(owner.json_schema_checkbox.isChecked())
+        owner.cfg.schema_failed = False; owner._endpoint_edited()
+        self.assertFalse(owner._schema_config_unavailable)
+        self.assertEqual(owner.base_url_edit.text(), "https://saved.test/chat")
+        self.assertTrue(owner.json_schema_checkbox.isChecked())
+
+    def test_model_change_stops_on_schema_read_failure(self):
+        tree = ast.parse(SOURCE)
+        tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
+        method = next(n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name == "_model_selection_changed")
+        cls = ast.ClassDef(name="ModelOwner", bases=[], keywords=[], body=[method], decorator_list=[])
+        warnings = []; scope = {"showWarning": warnings.append}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<model>", "exec"), scope)
+        owner = scope["ModelOwner"](); owner._loading_provider = False; owner._active_model = "model"
+        owner._reasoning_by_model = {}; owner.model_combo = QComboBox(); owner.model_combo.addItem("model")
+        owner.reasoning_combo = QComboBox(); owner.reasoning_combo.addItem("Default", "default")
+        owner.json_schema_checkbox = QCheckBox(); owner.json_schema_checkbox.setChecked(True)
+        owner._service_map = lambda: "openai"; owner._current_provider_config = lambda: {}
+        class Config:
+            def schema_model_state(self, *_): raise OSError("read failed")
+        owner.cfg = Config()
+        self.assertFalse(owner._model_selection_changed())
+        self.assertTrue(owner._schema_config_unavailable)
+        self.assertFalse(owner.json_schema_checkbox.isChecked())
+        self.assertTrue(warnings)
+
+    def test_schema_toggle_read_failures_restore_safe_control(self):
+        tree = ast.parse(SOURCE)
+        tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
+        method = next(n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name == "_json_schema_toggled")
+        cls = ast.ClassDef(name="SchemaOwner", bases=[], keywords=[], body=[method], decorator_list=[])
+        warnings = []; scope = {"showWarning": warnings.append}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<schema>", "exec"), scope)
+        owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._schema_check_serial = 0
+        owner.json_schema_checkbox = QCheckBox(); owner.json_schema_checkbox.setChecked(True)
+        owner._service_map = lambda: "openai"
+        owner._current_provider_config = lambda: {"model": "model"}
+        class Config:
+            def _schema_endpoint_identity(self, *_): return "identity"
+            def schema_generation(self): raise OSError("read failed")
+            def set_schema_model_state(self, *_args, **_kwargs): raise OSError("save failed")
+            def schema_model_state(self, *_): return ({"enabled": False, "verified": False}, "key")
+        owner.cfg = Config(); owner._json_schema_toggled(True)
+        self.assertTrue(owner._schema_config_unavailable)
+        self.assertFalse(owner.json_schema_checkbox.isChecked())
+        self.assertTrue(owner.json_schema_checkbox.isEnabled())
+        owner._json_schema_toggled(False)
+        self.assertFalse(owner.json_schema_checkbox.isChecked())
+        self.assertEqual(len(warnings), 2)
+
+    def test_schema_probe_requires_random_enum_and_keeps_token_out_of_prompt(self):
+        import json, uuid
+        from ainotepro.core.advanced_batch import BatchRequestGate
+        from ainotepro.services.base import TextResponse
+        from ainotepro.services.text._diagnostics import ProviderRequestError
+        tree = ast.parse(SOURCE)
+        tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
+        method = next(n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name == "_json_schema_toggled")
+        cls = ast.ClassDef(name="SchemaOwner", bases=[], keywords=[], body=[method], decorator_list=[])
+        class Signal:
+            def __init__(self): self.slots = []
+            def connect(self, slot): self.slots.append(slot)
+            def emit(self, *args):
+                for slot in self.slots: slot(*args)
+        class Task:
+            def __init__(self, target):
+                self.target = target; self.finished = Signal(); self.finished_ok = Signal(); self.failed = Signal()
+            def start(self):
+                try: self.finished_ok.emit(self.target())
+                except Exception as exc: self.failed.emit(str(exc))
+                self.finished.emit()
+        for mode in ("success", "ignored", "unsupported"):
+            with self.subTest(mode=mode):
+                warnings = []; observed = {}; saved = []; workers = set()
+                class Provider:
+                    def generate_response(self, prompt, cfg):
+                        token = cfg["json_schema"]["properties"]["value"]["enum"][0]
+                        observed.update(prompt=prompt, token=token)
+                        if mode == "unsupported": raise ProviderRequestError("schema-unsupported", 400, "", "unsupported")
+                        return TextResponse(json.dumps({"value": token if mode == "success" else "hello"}), True, "normal")
+                class Config:
+                    def _schema_endpoint_identity(self, *_): return "identity"
+                    def schema_generation(self): return 1
+                    def confirm_schema_model_state(self, *_): saved.append(True)
+                scope = {"showWarning": warnings.append, "BatchRequestGate": BatchRequestGate, "AsyncTask": Task,
+                         "ProviderRequestError": ProviderRequestError, "create_provider": lambda *_: Provider(),
+                         "_SCHEMA_CHECK_WORKERS": workers, "json": json, "uuid": uuid}
+                exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<schema>", "exec"), scope)
+                owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._schema_check_serial = 0
+                owner.cfg = Config(); owner._service_map = lambda: "openai"; owner._current_provider_config = lambda: {"model": "model"}
+                owner._set_provider_controls_busy = lambda busy: owner.json_schema_checkbox.setEnabled(not busy)
+                owner.json_schema_checkbox = QCheckBox(); owner._json_schema_toggled(True)
+                self.assertTrue(observed["token"].startswith("schema_test_"))
+                self.assertNotIn(observed["token"], observed["prompt"])
+                self.assertEqual(bool(saved), mode == "success")
+                self.assertEqual(owner.json_schema_checkbox.isChecked(), mode == "success")
+                self.assertFalse(workers)
+
+    def test_stale_probe_cannot_restore_controls_or_save_new_probe(self):
+        import json, uuid
+        from ainotepro.core.advanced_batch import BatchRequestGate
+        from ainotepro.services.text._diagnostics import ProviderRequestError
+        tree = ast.parse(SOURCE)
+        tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
+        method = next(n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name == "_json_schema_toggled")
+        cls = ast.ClassDef(name="SchemaOwner", bases=[], keywords=[], body=[method], decorator_list=[])
+        class Signal:
+            def __init__(self): self.slots = []
+            def connect(self, slot): self.slots.append(slot)
+            def emit(self, *args):
+                for slot in self.slots: slot(*args)
+        class Task:
+            def __init__(self, target):
+                self.target = target; self.finished = Signal(); self.finished_ok = Signal(); self.failed = Signal()
+            def start(self): pass
+        saved = []; workers = set(); warnings = []
+        class Config:
+            def _schema_endpoint_identity(self, *_): return "identity"
+            def schema_generation(self): return 1
+            def confirm_schema_model_state(self, *_): saved.append(True)
+        scope = {"showWarning": warnings.append, "BatchRequestGate": BatchRequestGate, "AsyncTask": Task,
+                 "ProviderRequestError": ProviderRequestError, "_SCHEMA_CHECK_WORKERS": workers, "json": json, "uuid": uuid}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<schema>", "exec"), scope)
+        owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._schema_check_serial = 0
+        owner.cfg = Config(); owner._service_map = lambda: "openai"; owner._current_provider_config = lambda: {"model": "model"}
+        owner.json_schema_checkbox = QCheckBox()
+        owner._set_provider_controls_busy = lambda busy: owner.json_schema_checkbox.setEnabled(not busy)
+        owner._json_schema_toggled(True); old = owner._schema_check_task; old_gate = owner._schema_probe_gate
+        old_gate.set(); owner._schema_check_serial += 1; owner._schema_probe_active = False
+        owner._json_schema_toggled(True); current = owner._schema_check_task
+        old.finished_ok.emit("ok"); old.finished.emit()
+        self.assertFalse(owner.json_schema_checkbox.isEnabled())
+        self.assertFalse(owner.json_schema_checkbox.isChecked())
+        self.assertEqual(saved, [])
+        self.assertTrue(owner._schema_probe_active)
+        current.finished_ok.emit("ok"); current.finished.emit()
+        self.assertEqual(saved, [True])
+        self.assertTrue(owner.json_schema_checkbox.isEnabled())
+        self.assertTrue(owner.json_schema_checkbox.isChecked())
+        self.assertFalse(workers)
+
+    def test_endpoint_change_stops_inflight_probe_fallback(self):
+        from unittest.mock import patch
+        from ainotepro.core.advanced_batch import BatchRequestGate
+        from ainotepro.services.text.openai_text import OpenAITextProvider
+        from ainotepro.services.text._diagnostics import ProviderRequestError
+        tree = ast.parse(SOURCE)
+        tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
+        methods = [n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name in {"_endpoint_edited", "_stop_schema_probe"}]
+        cls = ast.ClassDef(name="ProbeOwner", bases=[], keywords=[], body=methods, decorator_list=[])
+        scope = {}; exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<probe>", "exec"), scope)
+        owner = scope["ProbeOwner"](); owner._loading_provider = False; owner._schema_probe_active = True; owner._schema_check_serial = 0
+        owner._schema_probe_gate = BatchRequestGate(); owner._set_provider_controls_busy = lambda _busy: None
+        owner._service_map = lambda: "openai"; owner._apply_provider_capabilities = lambda: None
+        owner._save_current_provider_config = lambda: True
+        owner.cfg = type("Config", (), {"get_provider_config": lambda *_, **_kw: {"chat_endpoint": "https://b.test"}, "schema_model_state": lambda *_: ({}, "key")})()
+        owner.model_combo = QComboBox(); owner.model_combo.addItem("model"); owner.json_schema_checkbox = QCheckBox()
+        class Rejection:
+            status_code = 400
+            def raise_for_status(self): raise RuntimeError("rejected")
+            def json(self): return {"error": {"code": "stream_unsupported"}}
+            def close(self): pass
+        def reject(*_args, **_kwargs):
+            owner._endpoint_edited()
+            return Rejection()
+        with patch("ainotepro.services.text.openai_text.requests.post", side_effect=reject) as post:
+            with self.assertRaises(ProviderRequestError) as caught:
+                OpenAITextProvider().generate_response("probe", {"chat_endpoint": "https://a.test", "json_schema": {"type": "object"}, "_request_gate": owner._schema_probe_gate})
+        self.assertEqual(caught.exception.category, "cancelled")
+        self.assertEqual(post.call_count, 1)
+        self.assertFalse(owner._schema_probe_active)
 
     def test_real_checkbox_full_production_mode_and_provider_lifecycle(self):
         # Bind the actual TextTab methods to a lightweight QObject with real
@@ -307,8 +565,13 @@ class ActualQtControlsTests(unittest.TestCase):
             self.assertEqual(combo.sizeHint().height(), provider.sizeHint().height())
             self.assertFalse(combo.lineEdit().hasFrame())
             self.assertFalse(combo.lineEdit().isVisible())
-            self.assertEqual(combo._summary_label.text(), "Select fields…")
+            self.assertEqual(combo.lineEdit().placeholderText(), "Select fields…")
+            self.assertEqual(combo._summary_label.text(), combo.fontMetrics().elidedText(
+                "Select fields…", Qt.TextElideMode.ElideRight, combo._summary_label.contentsRect().width()))
+            combo.resize(300, combo.height())
             combo.show()
+            self.app.processEvents()
+            self.assertEqual(combo._summary_label.text(), "Select fields…")
             QTest.mouseClick(combo, Qt.MouseButton.LeftButton, pos=combo.rect().center())
             self.app.processEvents()
             self.assertTrue(combo.listWidget().isVisible())
@@ -507,6 +770,7 @@ class ActualQtControlsTests(unittest.TestCase):
                         [bool(destination.item(i).flags() & Qt.ItemFlag.ItemIsEnabled) for i in range(destination.count())])
             owner._provider_switching = False
             owner._schema_check_serial = 0
+            owner._stop_schema_probe = lambda: None
             owner.json_schema_checkbox = QCheckBox()
             owner._service_map = lambda: "vllm"
             owner._active_provider = "openai"

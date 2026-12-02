@@ -79,9 +79,18 @@ def fake_modules(operation_hook=None, fail_submission=False):
     operations = types.ModuleType("aqt.operations")
     anki = types.ModuleType("anki")
     collection = types.ModuleType("anki.collection")
-    aqt.mw = types.SimpleNamespace(reset=lambda: None)
     collection.OpChanges = Changes
     store = []
+    class MainWindow:
+        _override = None
+        @property
+        def col(self):
+            return self._override if self._override is not None else (store[0] if store else None)
+        @col.setter
+        def col(self, value):
+            self._override = value
+        def reset(self): pass
+    aqt.mw = MainWindow()
 
     class FakeCollectionOp:
         def __init__(self, parent, op):
@@ -112,6 +121,19 @@ def fake_modules(operation_hook=None, fail_submission=False):
 class CoordinatorTests(unittest.TestCase):
     def setUp(self):
         self.assertEqual(len(_ACTIVE_ADVANCED_COMMITS), 0)
+
+    def test_collection_closed_while_queued_is_not_written(self):
+        note, result = fixture()
+        col = Collection(note)
+        col.db = object()
+        modules, store = fake_modules(operation_hook=lambda: setattr(col, "db", None))
+        store.append(col)
+        ledger = AdvancedBatchLedger.for_notes([1])
+        with patch.dict(sys.modules, modules):
+            coordinator = AdvancedCommitCoordinator(10, result, ledger, ("Text",), ("Out",), threading.Event(), expected_collection=col)
+            coordinator.start()
+        self.assertEqual(col.writes, 0)
+        self.assertEqual(col.undo_adds, 0)
 
     def test_success_uses_single_collectionop_and_settles(self):
         note, result = fixture()
@@ -164,8 +186,9 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(tab.finished, [])
 
     def test_scheduling_exception_is_conservatively_uncertain(self):
-        _, result = fixture()
+        note, result = fixture()
         modules, store = fake_modules(fail_submission=True)
+        store.append(Collection(note))
         ledger = AdvancedBatchLedger.for_notes([1])
         with patch.dict(sys.modules, modules):
             coordinator = AdvancedCommitCoordinator(

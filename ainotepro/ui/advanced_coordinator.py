@@ -15,6 +15,12 @@ _ACTIVE_ADVANCED_COMMITS: set["AdvancedCommitCoordinator"] = set()
 _CONTEXT_HELP = "超出模型上下文或输出限制时，请减小 Batch Size。"
 
 
+def _collection_is_open(col):
+    # Current Anki clears db on both close() and close_for_full_sync().
+    # Test doubles without that Anki-specific property rely on lifecycle gates.
+    return col is not None and (not hasattr(col, "db") or col.db is not None)
+
+
 class AdvancedCommitCoordinator:
     def __init__(self, run_id, batch_result, ledger, sources, destinations,
                  cancel_event, *, write_safety_stop=None, tab=None, collection_parent=None,
@@ -38,7 +44,7 @@ class AdvancedCommitCoordinator:
         tab = self._tab_ref()
         try:
             from aqt import mw
-            if self.expected_collection is not None and mw.col is not self.expected_collection:
+            if not _collection_is_open(mw.col) or (self.expected_collection is not None and mw.col is not self.expected_collection):
                 self.write_safety_stop.set()
         except Exception:
             self.write_safety_stop.set()
@@ -58,7 +64,7 @@ class AdvancedCommitCoordinator:
             from anki.collection import OpChanges
 
             def operation(col):
-                if self.expected_collection is not None and col is not self.expected_collection:
+                if not _collection_is_open(col) or (self.expected_collection is not None and col is not self.expected_collection):
                     self.write_safety_stop.set()
                 records = [(snapshot, values, None)
                            for snapshot, values in self.batch_result.accepted]
