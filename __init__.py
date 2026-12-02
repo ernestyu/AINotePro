@@ -15,7 +15,7 @@ if libs_path not in sys.path:
 
 # 先导入 Anki 相关模块
 from aqt import mw, gui_hooks
-from aqt.qt import QAction, qconnect, QDialog, QVBoxLayout, QCheckBox, QPushButton
+from aqt.qt import QAction, qconnect, QDialog, QVBoxLayout, QCheckBox, QPushButton, QLabel
 from aqt.browser import Browser
 from aqt.utils import showInfo
 
@@ -35,6 +35,9 @@ def _open_debug_config():
     enabled = QCheckBox("Debug Logging")
     enabled.setChecked(ConfigManager.read_debug_logging())
     layout.addWidget(enabled)
+    warning = QLabel("Debug Logging may print complete note contents, prompts and model responses in the Anki launch terminal. Protect terminal logs before sharing.")
+    warning.setWordWrap(True)
+    layout.addWidget(warning)
     save = QPushButton("Save")
     layout.addWidget(save)
     def persist():

@@ -44,6 +44,7 @@ class AdvancedBatchLedger:
         """Classify the complete generation partition, without asserting writes."""
         accepted = {snapshot.note_id for snapshot, _values in result.accepted}
         pending = set(result.current_batch_pending)
+        requested = set(result.current_batch_requested_ids)
         not_started = set(result.not_started)
         if not (accepted.isdisjoint(pending) and accepted.isdisjoint(not_started)
                 and pending.isdisjoint(not_started)
@@ -53,9 +54,9 @@ class AdvancedBatchLedger:
             if note_id in accepted:
                 self.states[note_id] = "not-submitted" if write_safety else "validated"
             elif note_id in pending:
-                self.states[note_id] = "cancelled" if cancelled else "not-generated"
+                self.states[note_id] = "not-generated" if note_id in requested else "not-started"
             else:
-                self.states[note_id] = "cancelled" if cancelled else "not-started"
+                self.states[note_id] = "not-started"
 
     def mark_commit_failure(self, *, submission_possible: bool) -> None:
         """Never claim a queued CollectionOp definitely wrote nothing."""

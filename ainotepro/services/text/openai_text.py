@@ -6,7 +6,7 @@ import requests
 from ...core.endpoint_urls import legacy_chat_endpoint, local_chat_endpoint, models_endpoint_from_chat, normalize_local_server_address
 from ...provider_presets import NO_MODELS_ENDPOINT_PROVIDERS
 from ..base import TextProvider, TextResponse, clean_html_output, remove_think_tags
-from ._diagnostics import ProviderRequestError, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
+from ._diagnostics import ProviderRequestError, StreamLog, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
 from ._protocol import parse_sse, _finish
 
 
@@ -63,6 +63,7 @@ class OpenAITextProvider(TextProvider):
         if not start_gate(config):
             raise ProviderRequestError("cancelled", None, "", "Generation was cancelled before request start.")
         started, debug = request_started(self.name, model, "POST", url, config, body)
+        log = StreamLog(config.get("_request_id", ""), config.get("_log_secrets", ()), started) if debug else None
         response = None
         try:
             response = requests.post(url, json=body, headers=self._headers(config), stream=stream,
@@ -70,7 +71,7 @@ class OpenAITextProvider(TextProvider):
             elapsed = request_http_returned(started, response, debug)
             response.raise_for_status()
             if stream and hasattr(response, "iter_content"):
-                result = parse_sse(response.iter_content(chunk_size=4096), str((config or {}).get("_request_id", "")))
+                result = parse_sse(response.iter_content(chunk_size=1), str((config or {}).get("_request_id", "")), log.feed if log else None, log.event if log else None)
             else:
                 data = response.json() or {}
                 choices = data.get("choices", []) if isinstance(data, dict) else []
@@ -83,13 +84,19 @@ class OpenAITextProvider(TextProvider):
                                       data.get("usage") if isinstance(data.get("usage"), dict) else None,
                                       str((config or {}).get("_request_id", "")),
                                       str(message.get("reasoning_content") or message.get("reasoning") or ""))
+                if log:
+                    log.feed("reasoning", result.reasoning)
+                    log.feed("answer", result.content)
             if not result.protocol_complete:
                 raise ValueError("Streaming protocol ended without [DONE]")
             request_finished(self.name, model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish)
             return result
         except Exception as exc:
-            raise request_failed(self.name, model, url, started, exc, debug, response, vision=vision) from None
+            raise request_failed(self.name, model, url, started, exc, debug, response, vision=vision,
+                                 inspect_response=response is not None and getattr(response, "status_code", 200) >= 400, log=log,
+                                 request_id=config.get("_request_id", "")) from None
         finally:
+            if log: log.close()
             close = getattr(response, "close", None) if response is not None else None
             if callable(close): close()
 
@@ -102,6 +109,7 @@ class OpenAITextProvider(TextProvider):
             if exc.category != "stream-unsupported":
                 raise
         fallback = dict(body); fallback["stream"] = False
+        config.pop("_request_id", None)
         return self._post(self._chat_endpoint(config), fallback, config, stream=False, vision=vision)
 
     def generate_response(self, prompt: str, config: Dict) -> TextResponse:

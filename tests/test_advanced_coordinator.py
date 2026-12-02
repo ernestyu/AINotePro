@@ -174,15 +174,37 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(ledger.states[1], "commit-uncertain")
 
     def test_generation_cancel_before_queuing_preserves_accepted_result(self):
-        _, result = fixture()
+        note, result = fixture()
+        col = Collection(note)
+        modules, store = fake_modules()
+        store.append(col)
+        modules["aqt"].mw.col = col
         ledger = AdvancedBatchLedger.for_notes([1])
         cancel = threading.Event()
         cancel.set()
-        coordinator = AdvancedCommitCoordinator(
-            10, result, ledger, ("Text",), ("Out",), cancel)
-        coordinator.start()
-        self.assertEqual(ledger.states[1], "not-submitted")
+        with patch.dict(sys.modules, modules):
+            coordinator = AdvancedCommitCoordinator(
+                10, result, ledger, ("Text",), ("Out",), cancel, expected_collection=col)
+            coordinator.start()
+        self.assertEqual(ledger.states[1], "updated")
+        self.assertEqual(col.note["Out"], "answer")
+        self.assertEqual(col.writes, 1)
         self.assertEqual(len(_ACTIVE_ADVANCED_COMMITS), 0)
+
+    def test_collection_switch_after_queue_never_writes_new_collection(self):
+        note, result = fixture()
+        original = Collection(note)
+        replacement = Collection(note)
+        modules, store = fake_modules()
+        modules["aqt"].mw.col = original
+        store.append(replacement)
+        ledger = AdvancedBatchLedger.for_notes([1])
+        with patch.dict(sys.modules, modules):
+            coordinator = AdvancedCommitCoordinator(
+                10, result, ledger, ("Text",), ("Out",), threading.Event(), expected_collection=original)
+            coordinator.start()
+        self.assertEqual(replacement.writes, 0)
+        self.assertEqual(ledger.states[1], "cancelled")
 
 
     def test_ui_observer_failure_still_releases_global_owner(self):
@@ -191,13 +213,15 @@ class CoordinatorTests(unittest.TestCase):
         cancel = threading.Event()
         cancel.set()
         tab = Tab()
+        safety = threading.Event()
+        safety.set()
         callbacks = []
         def broken_observer(_coordinator, _summary):
             callbacks.append(1)
             raise ValueError("an observer must never strand the coordinator")
         tab._advanced_coordinator_settled = broken_observer
         coordinator = AdvancedCommitCoordinator(
-            10, result, ledger, ("Text",), ("Out",), cancel, tab=tab)
+            10, result, ledger, ("Text",), ("Out",), cancel, write_safety_stop=safety, tab=tab)
         coordinator.start()
         self.assertEqual(coordinator.phase, "SETTLED")
         self.assertEqual(ledger.states[1], "not-submitted")

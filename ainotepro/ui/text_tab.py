@@ -8,6 +8,7 @@ from html import unescape
 from typing import Any, Dict, Optional
 import threading
 import uuid
+import weakref
 from urllib.parse import unquote, urlparse
 
 from aqt import mw
@@ -54,6 +55,7 @@ ADDON_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")
 PROMPT_DIR = os.path.join(USER_FILES_DIR, "gen_text")
 PROMPT_FILE = os.path.join(PROMPT_DIR, "prompt.json")
 _GITHUB_SYNC_WORKERS = set()  # Keep QThreads alive until finished.
+_SCHEMA_CHECK_WORKERS = set()
 _ADVANCED_THREADS = set()  # Worker/thread survive destruction of TextTab.
 USER_CONFIG_FILE = CONFIG_FILE
 DEFAULT_PROMPTS = {
@@ -63,6 +65,8 @@ DEFAULT_PROMPTS = {
 
 def _easy_schema_content(raw: str) -> str:
     """Strictly extract the schema-mode content before normal HTML cleaning."""
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > 1024 * 1024:
+        raise ValueError("schema response too large")
     def pairs(items):
         result = {}
         for key, value in items:
@@ -73,7 +77,7 @@ def _easy_schema_content(raw: str) -> str:
     if not isinstance(value, dict) or set(value) != {"content"} or not isinstance(value["content"], str):
         raise ValueError("invalid schema response")
     if any(0xD800 <= ord(c) <= 0xDFFF for c in value["content"]): raise ValueError("invalid Unicode")
-    return value["content"]
+    return clean_html_output(remove_think_tags(value["content"]))
 TEXT_PROVIDER_OPTIONS = [(label, key) for key, (label, _group, *_rest) in PROVIDER_PRESETS.items()]
 TEXT_PROVIDER_LABEL_TO_KEY = dict(TEXT_PROVIDER_OPTIONS)
 TEXT_PROVIDER_KEY_TO_LABEL = {key: label for label, key in TEXT_PROVIDER_OPTIONS}
@@ -474,6 +478,7 @@ class GenerationWorker(QObject):
             base_cfg = self.params["base_cfg"]
 
             completed = 0
+            terminal_error = False
             ocr = self.params.get("mode") == "ocr"
             for nid, payload in items:
                 # The provider owns the final try_start immediately beside
@@ -488,35 +493,35 @@ class GenerationWorker(QObject):
                 try:
                     if ocr:
                         image_ref, prompt = payload
-                        response = (provider.generate_image_response(image_ref, prompt, cfg)
-                                    if cfg.get("json_schema_enabled") and hasattr(provider, "generate_image_response")
-                                    else None)
-                        result = (_easy_schema_content(response.content) if response is not None
-                                  else provider.generate_with_image(image_ref, prompt, cfg))
+                        response = provider.generate_image_response(image_ref, prompt, cfg)
+                        result = (_easy_schema_content(response.content) if cfg.get("json_schema_enabled")
+                                  else clean_html_output(remove_think_tags(response.content)))
                     else:
                         prompt = prompt_tpl.replace("{Source Field}", payload).replace("{Source}", payload)
                         response = provider.generate_response(prompt, cfg)
                         result = (_easy_schema_content(response.content) if cfg.get("json_schema_enabled")
                                   else clean_html_output(remove_think_tags(response.content)))
-                    if response is not None and (not response.protocol_complete or response.finish == "other"):
+                    if response is not None and (not response.protocol_complete or response.finish not in {"normal", "unknown"}):
                         raise ValueError("incomplete structured response")
                 except Exception as exc:
                     # A gate rejection represents an unstarted note, not a
                     # failed generation and must not consume progress.
                     if getattr(exc, "category", "") == "cancelled" and not started["value"]:
                         break
-                    vision_error = getattr(exc, "category", "") == "vision-unsupported"
+                    vision_error = getattr(exc, "category", "") in {"vision-unsupported", "schema-unsupported"}
                     result = f"[Error] {exc}"
                 # A cancel after this request started may not discard it.
                 completed += 1
                 self.resultReady.emit((nid, dst, result))
                 self.progressUpdated.emit(completed)
                 if vision_error:
-                    self.gate.set()
+                    terminal_error = True
                     break
                 if self.gate.is_set():
                     break
-            self.finished.emit("Generation cancelled." if self.gate.is_set() else "Generation complete.")
+            self.finished.emit("Generation cancelled." if self.gate.is_set() else
+                               "Generation stopped after an unsupported request." if terminal_error else
+                               "Generation complete.")
 
         except Exception as e:
             import traceback
@@ -548,6 +553,7 @@ class TextTab(QWidget):
         self._prompt_digest = ""
         self._is_updating_prompt_combo = False
         self._generation_update_count = 0
+        self._generation_active = False
         self._generation_success_count = 0
         self._generation_failure_count = 0
         self._generation_failures: list[str] = []
@@ -580,6 +586,32 @@ class TextTab(QWidget):
         self.destroyed.connect(self._abandon_advanced_task)
         if parent is not None:
             parent.destroyed.connect(self._abandon_advanced_task)
+
+        # Anki can close or temporarily replace the collection independently
+        # of this dialog. The hooks hold only a weak reference to the tab.
+        try:
+            from aqt import gui_hooks
+            tab_ref = weakref.ref(self)
+            def stop_for_collection(*_args):
+                tab = tab_ref()
+                if tab is not None:
+                    tab._abandon_advanced_task()
+            self._collection_lifecycle_hooks = []
+            for name in ("profile_will_close", "collection_will_temporarily_close"):
+                hook = getattr(gui_hooks, name, None)
+                if hook is not None:
+                    hook.append(stop_for_collection)
+                    self._collection_lifecycle_hooks.append((hook, stop_for_collection))
+            hooks = self._collection_lifecycle_hooks
+            def remove_hooks(*_args):
+                for hook, callback in hooks:
+                    try:
+                        hook.remove(callback)
+                    except (ValueError, RuntimeError):
+                        pass
+            self.destroyed.connect(remove_hooks)
+        except (ImportError, AttributeError):
+            print("[AINotePro] Collection lifecycle hooks unavailable; identity checks remain active.")
 
         self._build_ui()
         self._load_note_fields()
@@ -1792,6 +1824,10 @@ class TextTab(QWidget):
         if self._loading_provider:
             return True
         new_model = self.model_combo.currentText().strip()
+        if self._active_model != new_model:
+            self._schema_check_serial += 1
+            self._schema_probe_active = False
+            self.json_schema_checkbox.setEnabled(True)
         if self._active_model and self._active_model != new_model:
             self._reasoning_by_model[self._active_model] = self.reasoning_combo.currentData() or "default"
         self._active_model = new_model
@@ -1820,16 +1856,25 @@ class TextTab(QWidget):
             try:
                 self.cfg.set_schema_model_state(provider_key, cfg, model, enabled=False, verified=False)
             except Exception:
+                self.json_schema_checkbox.blockSignals(True)
+                self.json_schema_checkbox.setChecked(True)
+                self.json_schema_checkbox.blockSignals(False)
                 showWarning("Could not save JSON Schema setting.")
             return
         self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(False); self.json_schema_checkbox.blockSignals(False)
         self.json_schema_checkbox.setEnabled(False); self._schema_check_serial += 1; serial = self._schema_check_serial
         identity = self.cfg._schema_endpoint_identity(provider_key, cfg)
         generation = self.cfg.schema_generation()
+        self._schema_probe_gate = BatchRequestGate()
+        probe_gate = self._schema_probe_gate
+        self._schema_probe_active = True
         token = "schema_test_" + uuid.uuid4().hex
         schema = {"type": "object", "properties": {"value": {"type": "string", "enum": [token]}}, "required": ["value"], "additionalProperties": False}
         def check():
-            response = create_provider("text", provider_key, {}).generate_response('Return {"value":"hello"}.', {**cfg, "json_schema": schema})
+            try:
+                response = create_provider("text", provider_key, {}).generate_response('Return {"value":"hello"}.', {**cfg, "json_schema": schema, "_request_gate": probe_gate})
+            except ProviderRequestError as exc:
+                return exc.category
             def unique_pairs(items):
                 result = {}
                 for name, item in items:
@@ -1841,21 +1886,28 @@ class TextTab(QWidget):
                                parse_constant=lambda _v: (_ for _ in ()).throw(ValueError("constant")))
             if not response.protocol_complete or response.finish not in {"normal", "unknown"} or not isinstance(value, dict) or set(value) != {"value"} or value["value"] != token:
                 raise ValueError("Schema response did not match the requested value")
-            return True
+            return "ok"
         task = AsyncTask(check); self._schema_check_task = task
-        def okay(_value):
+        _SCHEMA_CHECK_WORKERS.add(task)
+        task.finished.connect(lambda t=task: _SCHEMA_CHECK_WORKERS.discard(t))
+        def okay(value):
             if serial != self._schema_check_serial or self._advanced_closing: return
             try:
+                if value != "ok":
+                    showWarning(f"JSON Schema check failed ({value}); it remains Off.")
+                    return
                 latest = self._current_provider_config()
-                if latest.get("model") != model: return
+                if self._service_map() != provider_key or latest.get("model") != model: return
                 self.cfg.confirm_schema_model_state(provider_key, latest, model, identity, generation)
                 self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(True); self.json_schema_checkbox.blockSignals(False)
             except Exception:
                 showWarning("JSON Schema passed but could not be saved.")
             finally:
+                self._schema_probe_active = False
                 self.json_schema_checkbox.setEnabled(True)
         def failed(_message):
             if serial == self._schema_check_serial and not self._advanced_closing:
+                self._schema_probe_active = False
                 self.json_schema_checkbox.setEnabled(True); showWarning("JSON Schema capability check failed; it remains Off.")
         task.finished_ok.connect(okay); task.failed.connect(failed); task.start()
 
@@ -1864,6 +1916,10 @@ class TextTab(QWidget):
             return
         pv = self._service_map()
         previous = self._active_provider
+        if previous is not None and previous != pv:
+            self._schema_check_serial += 1
+            self._schema_probe_active = False
+            self.json_schema_checkbox.setEnabled(True)
         if not pv:
             showWarning("The selected provider no longer exists.")
             return
@@ -1953,6 +2009,9 @@ class TextTab(QWidget):
 
     def _endpoint_edited(self) -> None:
         if not self._loading_provider:
+            self._schema_check_serial += 1
+            self._schema_probe_active = False
+            self.json_schema_checkbox.setEnabled(True)
             self._save_current_provider_config()
         self._apply_provider_capabilities()
 
@@ -2040,6 +2099,12 @@ class TextTab(QWidget):
 
     # Public slot called by parent dialog
     def on_generate_text(self) -> None:
+        if self._generation_active:
+            showWarning("Text generation is already running; wait for its current request to finish.")
+            return
+        if getattr(self, "_schema_probe_active", False):
+            showWarning("Wait for the JSON Schema capability check to finish.")
+            return
         if self._advanced_active:
             showWarning("Advanced generation is already running.")
             return
@@ -2075,6 +2140,7 @@ class TextTab(QWidget):
             showWarning("Provider Chat Endpoint and Model are required."); return
         st = "text"; provider = create_provider(st, pv, {})
         batch_started = time.perf_counter()
+        preparation_failures = []
         generation_mode = "text"
         # Prepare OCR inputs on the main thread, then use the same background
         # sequential worker and request gate as normal Easy generation.
@@ -2090,7 +2156,7 @@ class TextTab(QWidget):
                     prompt = prompt_tpl.replace("{Source Field}", self._html_to_prompt_text(src_text)).replace("{Source}", self._html_to_prompt_text(src_text))
                     items.append((nid, (image_ref, prompt)))
                 else:
-                    self._generation_failures.append(f"Note {nid}: {image_error or 'No image found in source field'}")
+                    preparation_failures.append(f"Note {nid}: {image_error or 'No image found in source field'}")
             generation_mode = "ocr"
         else:
             items: list[tuple[int, str]] = []
@@ -2103,7 +2169,8 @@ class TextTab(QWidget):
                     items.append((nid, user_text))
 
         if not items:
-            showWarning("No valid source text to process.")
+            detail = "\n".join(preparation_failures[:8])
+            showWarning("No valid source text or image to process." + ("\n\n" + detail if detail else ""))
             return
 
         # Run generation in a background thread with a progress dialog for all providers
@@ -2127,6 +2194,9 @@ class TextTab(QWidget):
         }
         self.worker = GenerationWorker(params)
         self.worker.moveToThread(self.thread)
+        pair = (self.thread, self.worker)
+        _ADVANCED_THREADS.add(pair)
+        self.thread.finished.connect(lambda _pair=pair: _ADVANCED_THREADS.discard(_pair))
 
         # Connect signals
         self.thread.started.connect(self.worker.run)
@@ -2135,10 +2205,18 @@ class TextTab(QWidget):
         self.thread.finished.connect(self.thread.deleteLater)
         self.worker.progressUpdated.connect(progress.setValue)
         self.worker.resultReady.connect(self._apply_generated_text_result)
-        progress.canceled.connect(params["gate"].set)
+        self._generation_gate = params["gate"]
+        def cancel_easy():
+            params["gate"].set()
+            progress.setLabelText("Cancelling: waiting for the current request to finish…")
+            progress.show()
+        progress.canceled.connect(cancel_easy)
         create_undo_checkpoint("AINotePro text generation")
 
         def on_finish(message):
+            self._generation_active = False
+            if self._advanced_closing:
+                return
             progress.setValue(len(items))
             try:
                 mw.reset()
@@ -2149,24 +2227,27 @@ class TextTab(QWidget):
                 summary += f"\n\nSkipped/failed: {self._generation_failure_count}"
                 if self._generation_failures:
                     summary += "\n" + "\n".join(self._generation_failures[:5])
-            cancelled = max(0, len(items) - self._generation_update_count - self._generation_failure_count)
+            unsent = max(0, len(items) - self._generation_result_count)
+            if unsent:
+                summary += f"\nNot sent: {unsent}."
             print(f"[AINotePro] Text batch complete provider={pv} successful_writes={self._generation_update_count} "
-                  f"failed={self._generation_failure_count} cancelled={cancelled if 'cancelled' in message.lower() else 0} "
-                  f"unexecuted={0 if 'cancelled' in message.lower() else cancelled} "
+                  f"failed={self._generation_failure_count} not_sent={unsent} "
                   f"total_ms={(time.perf_counter() - batch_started) * 1000:.1f}")
             showInfo(summary)
 
         self.worker.finished.connect(on_finish)
         self._set_provider_controls_busy(True)
         self.thread.finished.connect(lambda: setattr(self, "_generation_update_count", 0))
-        self.thread.finished.connect(lambda: self._set_provider_controls_busy(False))
+        self.thread.finished.connect(lambda: None if self._advanced_closing else self._set_provider_controls_busy(False))
 
         # Start the thread
         self._generation_update_count = 0
         self._generation_success_count = 0
-        self._generation_failure_count = 0
-        self._generation_failures = []
+        self._generation_result_count = 0
+        self._generation_failure_count = len(preparation_failures)
+        self._generation_failures = preparation_failures
         self._generation_collection = params["collection"]
+        self._generation_active = True
         self.thread.start()
 
     def _start_advanced_generation(self) -> None:
@@ -2294,7 +2375,9 @@ class TextTab(QWidget):
         self._advanced_closing = True
         self._advanced_cancel.set()
         self._advanced_write_safety.set()
-        self._advanced_write_safety.set()
+        gate = getattr(self, "_generation_gate", None)
+        if gate is not None:
+            gate.set()
 
     def _update_advanced_progress(self, payload) -> None:
         run_id, accepted_count, _request_count = payload
@@ -2413,6 +2496,12 @@ class TextTab(QWidget):
         self._advanced_closing = True
         self._advanced_cancel.set()
         self._advanced_write_safety.set()
+        probe_gate = getattr(self, "_schema_probe_gate", None)
+        if probe_gate is not None:
+            probe_gate.set()
+        gate = getattr(self, "_generation_gate", None)
+        if gate is not None:
+            gate.set()
         return True
 
     # Helpers
@@ -2438,8 +2527,9 @@ class TextTab(QWidget):
 
     def _apply_generated_text_result(self, payload) -> None:
         nid, dst, result = payload
+        self._generation_result_count = getattr(self, "_generation_result_count", 0) + 1
         try:
-            if mw.col is not getattr(self, "_generation_collection", mw.col):
+            if self._advanced_closing or mw.col is not getattr(self, "_generation_collection", mw.col):
                 self._generation_failure_count += 1
                 self._generation_failures.append(f"Note {nid}: collection changed; result was not written")
                 return

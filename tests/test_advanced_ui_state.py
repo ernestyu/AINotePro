@@ -4,6 +4,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 import threading
+import sys
+from unittest.mock import patch
 import unittest
 from types import SimpleNamespace
 
@@ -76,6 +78,7 @@ class _Tab(StateMethods):
         self._advanced_results = []
         self._advanced_ledger = AdvancedBatchLedger.for_notes([1, 2])
         self._advanced_cancel = threading.Event()
+        self._advanced_write_safety = threading.Event()
         self._advanced_run_id = 1
         self._advanced_phase = "GENERATING"
         self._advanced_coordinator = None
@@ -264,10 +267,11 @@ class AdvancedUiStateTests(unittest.TestCase):
             stop_reason="cancelled", safe_error="",
             request_count=1, retry_count=0,
         )
-        tab._finish_advanced_requests((1, result))
+        with patch.dict(sys.modules, {"aqt": SimpleNamespace(mw=SimpleNamespace())}):
+            tab._finish_advanced_requests((1, result))
         self.assertEqual(tab._advanced_phase, "SETTLED")
-        self.assertEqual(tab._advanced_ledger.states, {1: "cancelled", 2: "cancelled"})
-        self.assertIn("cancelled=2", tab.finished[0])
+        self.assertEqual(tab._advanced_ledger.states, {1: "not-generated", 2: "not-generated"})
+        self.assertIn("not-generated=2", tab.finished[0])
 
     def test_stale_worker_result_does_not_modify_ledger(self):
         tab = _Tab()
@@ -289,7 +293,8 @@ class AdvancedUiStateTests(unittest.TestCase):
             not_started=(2,), stop_reason="no-progress",
             safe_error="No new valid records.", request_count=3, retry_count=2,
         )
-        tab._finish_advanced_requests((1, result))
+        with patch.dict(sys.modules, {"aqt": SimpleNamespace(mw=SimpleNamespace())}):
+            tab._finish_advanced_requests((1, result))
         self.assertEqual(tab._advanced_ledger.states,
                          {1: "not-generated", 2: "not-started"})
         self.assertIn("not-generated=1", tab.finished[0])

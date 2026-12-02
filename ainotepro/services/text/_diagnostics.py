@@ -8,7 +8,72 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, unquote
+
+_LOG_LOCK = threading.Lock()
+
+
+class StreamLog:
+    """Redact secrets across event categories before emitting log fragments."""
+    def __init__(self, request_id, secret, started=None):
+        self.request_id = request_id
+        self.started = started
+        self.first_event = None
+        values = [secret] if isinstance(secret, str) else list(secret or ())
+        self.secrets = tuple(sorted({form for value in values if value for form in
+                                     (value, json.dumps(value, ensure_ascii=False)[1:-1],
+                                      json.dumps(value, ensure_ascii=True)[1:-1]) if form}, key=len, reverse=True))
+        self.pending = []
+
+    def feed(self, category, value):
+        if not value:
+            return
+        self.event()
+        emitted = []
+        for char in value:
+            self.pending.append((category, char))
+            self._flush(False, emitted)
+        self._write(emitted)
+
+    def event(self):
+        if self.first_event is None:
+            self.first_event = time.perf_counter()
+            if self.started is not None:
+                with _LOG_LOCK:
+                    print(f"[AINotePro] LLM debug id={self.request_id} first_event_ms={(self.first_event - self.started) * 1000:.1f}")
+
+    def close(self):
+        emitted = []
+        self._flush(True, emitted)
+        self._write(emitted)
+        if self.first_event is None and self.started is not None:
+            with _LOG_LOCK:
+                print(f"[AINotePro] LLM debug id={self.request_id} first_event_ms=N/A")
+
+    def _flush(self, final, emitted):
+        while self.pending:
+            text = "".join(char for _category, char in self.pending)
+            match = next((secret for secret in self.secrets if text.startswith(secret)), None)
+            if match:
+                category = self.pending[0][0]
+                del self.pending[:len(match)]
+                emitted.append((category, "<redacted-api-key>"))
+                continue
+            if not final and any(secret.startswith(text) for secret in self.secrets):
+                break
+            category, char = self.pending.pop(0)
+            emitted.append((category, char))
+
+    def _write(self, emitted):
+        grouped = []
+        for category, value in emitted:
+            if grouped and grouped[-1][0] == category:
+                grouped[-1][1].append(value)
+            else:
+                grouped.append((category, [value]))
+        with _LOG_LOCK:
+            for category, values in grouped:
+                print(f"[AINotePro] LLM debug id={self.request_id} {category}={json.dumps(''.join(values), ensure_ascii=True)}")
 
 
 def safe_url(url: str) -> str:
@@ -25,6 +90,19 @@ def safe_url(url: str) -> str:
         return urlunsplit((parts.scheme, authority, "", "", ""))
     except (TypeError, ValueError):
         return "<invalid-url>"
+
+
+def known_credentials(url: str, config: dict) -> tuple[str, ...]:
+    values = {str((config or {}).get("api_key") or "")}
+    try:
+        parts = urlsplit(str(url))
+        values.update(unquote(v) for v in (parts.username, parts.password) if v)
+        sensitive = {"key", "api_key", "apikey", "token", "access_token", "authorization", "password", "secret"}
+        values.update(value for name, value in parse_qsl(parts.query, keep_blank_values=True)
+                      if name.lower() in sensitive and value)
+    except ValueError:
+        pass
+    return tuple(sorted(values - {""}, key=len, reverse=True))
 
 
 def debug_enabled(config: dict) -> bool:
@@ -63,9 +141,20 @@ def redacted_body(body: dict, config: dict) -> str:
         if isinstance(value, str) and (value.startswith("data:") or key == "images"):
             return f"<redacted-media length={len(value)}>"
         return value
-    text = json.dumps(scrub(body), ensure_ascii=False, sort_keys=True)
-    key = str((config or {}).get("api_key") or "")
-    return text.replace(key, "<redacted-api-key>") if key else text
+    secrets = (config or {}).get("_log_secrets") or known_credentials("", config or {})
+    def redact(value):
+        if isinstance(value, dict):
+            return {redact(k): redact(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [redact(v) for v in value]
+        if isinstance(value, str):
+            for secret in secrets:
+                value = value.replace(secret, "<redacted-api-key>")
+        return value
+    text = json.dumps(redact(scrub(body)), ensure_ascii=False, sort_keys=True)
+    for secret in secrets:
+        text = text.replace(json.dumps(secret, ensure_ascii=False)[1:-1], "<redacted-api-key>")
+    return text
 
 
 def status_of(response: Any) -> str:
@@ -84,9 +173,10 @@ def request_started(provider: str, model: str, method: str, url: str, config: di
     started = time.perf_counter()
     debug = debug_enabled(config)
     stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-    request_id = str((config or {}).get("_request_id") or uuid.uuid4().hex[:12])
+    request_id = uuid.uuid4().hex
     if isinstance(config, dict):
         config["_request_id"] = request_id
+        config["_log_secrets"] = known_credentials(url, config)
     print(f"[AINotePro] LLM request start id={request_id} provider={provider} model={model} method={method} "
           f"url={safe_url(url)} started_at={stamp}")
     if debug:
@@ -125,16 +215,13 @@ def request_finished(provider: str, model: str, url: str, response: Any, started
         if pairs:
             usage_text = " " + " ".join(pairs)
     print(f"[AINotePro] LLM request complete provider={provider} model={model} status={status_of(response)} "
-          f"url={safe_url(url)} http_ms={http_elapsed * 1000:.1f} total_ms={total * 1000:.1f} "
+          f"id={(config or {}).get('_request_id', 'N/A')} url={safe_url(url)} http_ms={http_elapsed * 1000:.1f} total_ms={total * 1000:.1f} "
           f"chars={len(content)}{usage_text}")
     if debug:
         print(f"[AINotePro] LLM debug response-processed processing_ms={processing * 1000:.1f}")
-        key = str((config or {}).get("api_key") or "")
-        redact = lambda value: value.replace(key, "<redacted-api-key>") if key else value
         request_id = str((config or {}).get("_request_id") or "N/A")
-        if reasoning:
-            print(f"[AINotePro] LLM debug id={request_id} reasoning={redact(reasoning)}")
-        print(f"[AINotePro] LLM debug id={request_id} answer={redact(content)} finish={finish} usage={usage or 'N/A'}")
+        safe_usage = redacted_body({"usage": usage if usage is not None else "N/A"}, config or {})
+        print(f"[AINotePro] LLM debug id={request_id} finish={finish} {safe_usage}")
 
 
 class ProviderRequestError(RuntimeError):
@@ -227,7 +314,7 @@ def _failure_category(exc: Exception, status: int | None, code: str) -> str:
     # a contradictory service code in its error JSON.
     if status in (401, 403):
         return "auth"
-    if code in _STREAM_UNSUPPORTED_CODES:
+    if status in (400, 422) and code in _STREAM_UNSUPPORTED_CODES:
         return "stream-unsupported"
     if code in _SCHEMA_UNSUPPORTED_CODES:
         return "schema-unsupported"
@@ -245,24 +332,39 @@ def _failure_category(exc: Exception, status: int | None, code: str) -> str:
 
 def request_failed(provider: str, model: str, url: str, started: float,
                    exc: Exception, debug: bool, response: Any = None,
-                   *, vision: bool = False) -> ProviderRequestError:
+                   *, vision: bool = False, inspect_response: bool = True,
+                   log: StreamLog | None = None, request_id: str = "") -> ProviderRequestError:
     elapsed = time.perf_counter() - started
     status = getattr(response, "status_code", None)
     if not isinstance(status, int):
         status = getattr(getattr(exc, "response", None), "status_code", None)
     if not isinstance(status, int):
         status = None
-    code = _structured_error_code(response)
+    code = _structured_error_code(response) if inspect_response else ""
+    if log is not None and inspect_response and response is not None:
+        try:
+            log.feed("error", json.dumps(response.json(), ensure_ascii=False))
+        except (ValueError, TypeError, AttributeError):
+            try:
+                log.feed("error", str(response.text))
+            except Exception:
+                log.feed("error", "<unavailable error response>")
     category = _failure_category(exc, status, code)
-    if vision and category != "auth" and _vision_input_rejected(response, code):
+    if vision and inspect_response and category != "auth" and _vision_input_rejected(response, code):
         category = "vision-unsupported"
     status_part = f"HTTP {status}" if status is not None else type(exc).__name__
+    if type(exc).__name__ == "ConnectTimeout":
+        status_part = "connection timeout"
+    elif type(exc).__name__ == "ReadTimeout":
+        status_part = "read timeout"
     code_part = f", code={code}" if code else ""
     # Never interpolate an untrusted service message, endpoint query,
     # credentials, request prompt, or model-generated content.
     summary = f"{category}: {status_part}{code_part}"[:160]
     print(f"[AINotePro] LLM request failed provider={provider} model={model} "
-          f"url={safe_url(url)} error={summary} total_ms={elapsed * 1000:.1f}")
+          f"id={request_id or 'N/A'} url={safe_url(url)} error={summary} total_ms={elapsed * 1000:.1f}")
     if debug:
         print(f"[AINotePro] LLM debug failure-after-dispatch total_ms={elapsed * 1000:.1f}")
-    return ProviderRequestError(category, status, code, summary)
+    failure = ProviderRequestError(category, status, code, summary)
+    failure.request_id = request_id
+    return failure

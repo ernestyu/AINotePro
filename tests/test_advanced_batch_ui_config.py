@@ -44,7 +44,8 @@ class AdvancedBatchConfigTests(unittest.TestCase):
         self.assertIn('QIntValidator(1, 99', SOURCE)
         self.assertIn('self.batch_size_combo.setFixedWidth(65)', SOURCE)
         self.assertNotIn('resolve_invalid_fields_button', SOURCE)
-        self.assertIn('max_workers = 1', SOURCE)
+        worker = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == "GenerationWorker")
+        self.assertNotIn("ThreadPoolExecutor", ast.get_source_segment(SOURCE, worker))
 
     def test_user_entered_value_is_saved_and_invalid_values_restore(self):
         tree = ast.parse(SOURCE)

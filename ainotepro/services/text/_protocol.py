@@ -26,11 +26,12 @@ def _as_text(chunk: Any, decoder) -> str:
     return str(chunk or "")
 
 
-def parse_sse(chunks: Iterable[Any], request_id: str = "") -> TextResponse:
+def parse_sse(chunks: Iterable[Any], request_id: str = "", on_fragment=None, on_event=None) -> TextResponse:
     """Decode SSE without assuming Requests' line splitting preserves UTF-8."""
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     buffer = ""
     data_lines: list[str] = []
+    event_type = ""
     content: list[str] = []
     reasoning: list[str] = []
     usage = None
@@ -38,11 +39,20 @@ def parse_sse(chunks: Iterable[Any], request_id: str = "") -> TextResponse:
     done = False
 
     def consume() -> None:
-        nonlocal usage, finish, done
+        nonlocal usage, finish, done, event_type
         if not data_lines:
+            if event_type == "error":
+                raise ValueError("SSE service error")
+            event_type = ""
             return
         data = "\n".join(data_lines)
         data_lines.clear()
+        event = event_type
+        event_type = ""
+        if on_event: on_event()
+        if event == "error":
+            if on_fragment: on_fragment("error", data)
+            raise ValueError("SSE service error")
         if data == "[DONE]":
             done = True
             return
@@ -53,6 +63,7 @@ def parse_sse(chunks: Iterable[Any], request_id: str = "") -> TextResponse:
         if not isinstance(obj, dict):
             raise ValueError("Invalid SSE event")
         if obj.get("error"):
+            if on_fragment: on_fragment("error", json.dumps(obj["error"], ensure_ascii=False))
             raise ValueError("SSE service error")
         if isinstance(obj.get("usage"), dict):
             usage = obj["usage"]
@@ -61,13 +72,13 @@ def parse_sse(chunks: Iterable[Any], request_id: str = "") -> TextResponse:
             return
         first = choices[0] if isinstance(choices[0], dict) else {}
         delta = first.get("delta") if isinstance(first.get("delta"), dict) else {}
-        value = delta.get("content")
-        if isinstance(value, str):
-            content.append(value)
-        for key in ("reasoning_content", "reasoning"):
-            value = delta.get(key)
-            if isinstance(value, str):
+        for key, value in delta.items():
+            if key == "content" and isinstance(value, str):
+                content.append(value)
+                if on_fragment: on_fragment("answer", value)
+            elif key in ("reasoning_content", "reasoning") and isinstance(value, str):
                 reasoning.append(value)
+                if on_fragment: on_fragment("reasoning", value)
         if "finish_reason" in first:
             finish = _finish(first.get("finish_reason"))
 
@@ -79,10 +90,18 @@ def parse_sse(chunks: Iterable[Any], request_id: str = "") -> TextResponse:
                 line = line[:-1] if line.endswith("\r") else line
                 if not line:
                     consume()
+                    if done:
+                        return TextResponse("".join(content), True, finish, usage, request_id, "".join(reasoning))
                 elif line.startswith(":"):
                     continue
-                elif line.startswith("data:"):
-                    data_lines.append(line[5:].lstrip(" "))
+                else:
+                    name, sep, value = line.partition(":")
+                    if sep and value.startswith(" "):
+                        value = value[1:]
+                    if name == "data":
+                        data_lines.append(value)
+                    elif name == "event":
+                        event_type = value
             if done:
                 return TextResponse("".join(content), True, finish, usage, request_id, "".join(reasoning))
         buffer += decoder.decode(b"", final=True)
@@ -95,7 +114,7 @@ def parse_sse(chunks: Iterable[Any], request_id: str = "") -> TextResponse:
     return TextResponse("".join(content), done, finish, usage, request_id, "".join(reasoning))
 
 
-def parse_ndjson(chunks: Iterable[Any], request_id: str = "") -> TextResponse:
+def parse_ndjson(chunks: Iterable[Any], request_id: str = "", on_fragment=None, on_event=None) -> TextResponse:
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     buffer = ""
     content: list[str] = []
@@ -110,6 +129,7 @@ def parse_ndjson(chunks: Iterable[Any], request_id: str = "") -> TextResponse:
                 line, buffer = buffer.split("\n", 1)
                 if not line.strip():
                     continue
+                if on_event: on_event()
                 try:
                     obj = json.loads(line)
                 except ValueError:
@@ -117,12 +137,16 @@ def parse_ndjson(chunks: Iterable[Any], request_id: str = "") -> TextResponse:
                 if not isinstance(obj, dict):
                     raise ValueError("Invalid NDJSON event")
                 if obj.get("error"):
+                    if on_fragment: on_fragment("error", json.dumps(obj["error"], ensure_ascii=False))
                     raise ValueError("NDJSON service error")
                 message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-                if isinstance(message.get("content"), str):
-                    content.append(message["content"])
-                if isinstance(message.get("thinking"), str):
-                    reasoning.append(message["thinking"])
+                for key, value in message.items():
+                    if key == "content" and isinstance(value, str):
+                        content.append(value)
+                        if on_fragment: on_fragment("answer", value)
+                    elif key == "thinking" and isinstance(value, str):
+                        reasoning.append(value)
+                        if on_fragment: on_fragment("reasoning", value)
                 if obj.get("done") is True:
                     done = True
                     finish = _finish(obj.get("done_reason"))

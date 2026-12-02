@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
 import hashlib
 import copy
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 from .audio_profiles import migrate_audio, validate_audio, new_profile_id, profile_name_key
 from ..core.prompt_bundle import make_bundle, merge_bundles, parse_bundle
 from ..services.github_prompts import validate_settings
 from ..provider_presets import PROVIDER_PRESETS, default_provider_config
+from ..core.endpoint_urls import normalize_local_server_address, legacy_chat_endpoint
 
 _CONFIG_LOCK = threading.RLock()
 from typing import Any, Dict
@@ -202,6 +204,26 @@ class ConfigManager:
                 self._atomic_write(raw)
             else:
                 needs_write = _prune_removed_config_keys(raw)
+                # Earlier development versions wrote raw endpoint strings in
+                # Schema metadata. Remove that copy and invalidate its proof;
+                # provider settings remain untouched and the model can be
+                # checked again under the new hashed identity.
+                text = raw.get("text", {})
+                states = text.get("schema_models", {}) if isinstance(text, dict) else {}
+                invalidated = False
+                if isinstance(states, dict):
+                    for entry in states.values():
+                        if not isinstance(entry, dict):
+                            continue
+                        endpoint = entry.get("endpoint")
+                        if isinstance(endpoint, str) and not re.fullmatch(r"[0-9a-f]{64}", endpoint):
+                            entry["endpoint"] = hashlib.sha256(endpoint.encode("utf-8")).hexdigest()
+                            entry["enabled"] = False
+                            entry["verified"] = False
+                            invalidated = True
+                if invalidated:
+                    text["schema_generation"] = int(text.get("schema_generation", 0)) + 1
+                    needs_write = True
                 audio = raw.get("audio", {})
                 if not isinstance(audio, dict):
                     raise ValueError("Invalid Audio configuration; original file retained")
@@ -345,17 +367,25 @@ class ConfigManager:
 
     @staticmethod
     def _schema_endpoint_identity(provider_name, cfg):
-        raw = str((cfg or {}).get("chat_endpoint") or (cfg or {}).get("base_url") or "").strip()
+        cfg = cfg or {}
+        raw = str(cfg.get("chat_endpoint") or cfg.get("base_url") or "").strip()
         try:
+            if provider_name in {"ollama", "llama_cpp", "vllm"}:
+                raw = normalize_local_server_address(raw)
+            elif not cfg.get("chat_endpoint"):
+                raw = legacy_chat_endpoint(raw)
             parsed = urlsplit(raw)
             # Userinfo is never part of an identity or persisted schema key.
             host = parsed.hostname or ""
             authority = host + (f":{parsed.port}" if parsed.port else "")
-            # Query parameters often carry credentials. They must never become
-            # durable Schema metadata; endpoint saves still invalidate state.
-            return urlunsplit((parsed.scheme.lower(), authority, parsed.path.rstrip("/"), "", ""))
+            sensitive = {"key", "api_key", "apikey", "token", "access_token", "authorization", "password", "secret"}
+            query = urlencode([(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+                               if k.lower() not in sensitive])
+            identity = urlunsplit((parsed.scheme.lower(), authority, parsed.path.rstrip("/"), query, ""))
+            # Keep routing identity without persisting endpoint or credentials.
+            return hashlib.sha256(identity.encode("utf-8")).hexdigest()
         except ValueError:
-            return raw
+            return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def schema_model_state(self, provider_name, provider_cfg, model):
         identity = self._schema_endpoint_identity(provider_name, provider_cfg)
@@ -414,6 +444,7 @@ class ConfigManager:
         def update(raw):
             text = raw.setdefault("text", {})
             current = text.setdefault(provider_name, {})
+            previous_identity = self._schema_endpoint_identity(provider_name, current)
             api_key = current.get("api_key", "")
             defaults = default_provider_config(provider_name)
             if PROVIDER_PRESETS[provider_name][1] == "cloud":
@@ -427,6 +458,12 @@ class ConfigManager:
                 current["model"] = defaults["model"]
                 current["temperature"] = 0.7
             current["api_key"] = api_key
+            if previous_identity != self._schema_endpoint_identity(provider_name, current):
+                text["schema_generation"] = int(text.get("schema_generation", 0)) + 1
+                for value in text.setdefault("schema_models", {}).values():
+                    if isinstance(value, dict) and value.get("provider") == provider_name:
+                        value["enabled"] = False
+                        value["verified"] = False
             current.pop("reasoning_by_model", None)
             text["provider"] = provider_name
 

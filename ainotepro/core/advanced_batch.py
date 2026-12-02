@@ -125,12 +125,25 @@ def schema_for_fields(destinations: Sequence[str], pending_ids: Sequence[int] | 
 
 
 def _schema_pairs(items):
+    return _SchemaObject(items)
+
+
+class _SchemaObject(list):
+    """Keep object pairs distinct from arrays and retain duplicate keys."""
+
+
+class _InvalidConstant:
+    pass
+
+
+def _unique_schema_object(value):
+    if not isinstance(value, _SchemaObject):
+        return None
     result = {}
-    for key, value in items:
+    for key, item in value:
         if key in result:
-            result["__ainotepro_duplicate__" + str(key)] = value
-        else:
-            result[key] = value
+            return None
+        result[key] = item
     return result
 
 
@@ -147,57 +160,58 @@ def parse_schema_batch_response(response: str, pending_ids: Sequence[int], desti
         return {}
     if len(raw_bytes) > MAX_RESPONSE_BYTES:
         return {}
+    marker = re.match(r'\s*\{\s*"records"\s*:\s*\[', response)
+    if marker is None:
+        return {}
+    decoder = json.JSONDecoder(object_pairs_hook=_schema_pairs,
+                               parse_constant=lambda _v: _InvalidConstant())
+    pos = marker.end(); records = []; closed = False; after_comma = False
     try:
-        root = json.loads(response, object_pairs_hook=_schema_pairs, parse_constant=_bad_constant)
-    except (ValueError, TypeError, RecursionError):
-        if not output_limit:
-            return {}
-        # Explicit-length-only prefix: recognize exactly {"records":[ then
-        # decode complete comma-separated objects without inventing a suffix.
-        stripped = response.lstrip()
-        marker = re.match(r'\{\s*"records"\s*:\s*\[', stripped)
-        if marker is None:
-            return {}
-        decoder = json.JSONDecoder(object_pairs_hook=_schema_pairs, parse_constant=_bad_constant)
-        pos = marker.end(); items = []
         while True:
-            while pos < len(stripped) and stripped[pos].isspace(): pos += 1
-            if pos >= len(stripped): break
+            while pos < len(response) and response[pos] in " \t\r\n": pos += 1
+            if pos == len(response):
+                if not output_limit: return {}
+                break
+            if response[pos] == "]":
+                if after_comma: return {}
+                pos += 1; closed = True; break
+            start = pos
             try:
-                value, end = decoder.raw_decode(stripped, pos)
-            except ValueError:
-                # A partial object/string at end is recoverable only for an
-                # explicit output limit. An observed illegal token is not.
-                if pos < len(stripped) and stripped[pos:pos + 1] not in "{":
+                value, pos = decoder.raw_decode(response, pos)
+            except json.JSONDecodeError as exc:
+                incomplete = (exc.pos >= len(response) or
+                              exc.msg.startswith("Unterminated string"))
+                if not output_limit or not incomplete:
                     return {}
                 break
-            if not isinstance(value, dict): return {}
-            try:
-                if len(stripped[pos:end].encode("utf-8")) > MAX_LINE_BYTES:
-                    pos = end
-                    continue
-            except UnicodeEncodeError:
-                continue
-            items.append(value); pos = end
-            while pos < len(stripped) and stripped[pos].isspace(): pos += 1
-            if pos >= len(stripped): break
-            if stripped[pos] != ',': return {}
-            pos += 1
-        root = {"records": items}
-    if not isinstance(root, dict) or set(root) != {"records"} or any(k.startswith("__ainotepro_duplicate__") for k in root):
+            records.append((value, len(response[start:pos].encode("utf-8"))))
+            after_comma = False
+            while pos < len(response) and response[pos] in " \t\r\n": pos += 1
+            if pos == len(response):
+                if not output_limit: return {}
+                break
+            if response[pos] == "]":
+                pos += 1; closed = True; break
+            if response[pos] != ",": return {}
+            pos += 1; after_comma = True
+        if closed:
+            suffix = response[pos:].strip()
+            if suffix != "}":
+                if not (output_limit and not suffix): return {}
+    except (RecursionError, OverflowError, UnicodeError):
         return {}
-    records = root.get("records")
-    if not isinstance(records, list): return {}
     allowed = {str(note_id): note_id for note_id in pending_ids}; required = set(destinations)
     occurrences: dict[int, int] = {}; candidates: dict[int, dict[str, str]] = {}
-    for record in records:
-        if not isinstance(record, dict): continue
-        raw_id = record.get("note_id"); note_id = allowed.get(raw_id) if isinstance(raw_id, str) else None
+    for record, record_size in records:
+        if not isinstance(record, _SchemaObject): continue
+        ids = [v for k, v in record if k == "note_id"]
+        raw_id = ids[0] if len(ids) == 1 else None
+        note_id = allowed.get(raw_id) if isinstance(raw_id, str) else None
         if note_id is not None: occurrences[note_id] = occurrences.get(note_id, 0) + 1
-        values = record.get("fields")
-        if note_id is None or set(record) != {"note_id", "fields"} or not isinstance(values, dict) or set(values) != required:
-            continue
-        if any(str(key).startswith("__ainotepro_duplicate__") for key in record) or any(str(key).startswith("__ainotepro_duplicate__") for key in values):
+        record = _unique_schema_object(record)
+        if record is None or record_size > MAX_LINE_BYTES: continue
+        values = _unique_schema_object(record.get("fields"))
+        if note_id is None or set(record) != {"note_id", "fields"} or values is None or set(values) != required:
             continue
         if any(not isinstance(value, str) or not value.strip() or any(0xD800 <= ord(c) <= 0xDFFF for c in value) for value in values.values()):
             continue
@@ -386,6 +400,9 @@ def generate_batches(
             new: dict[int, dict[str, str]] = {}
             issue_codes: list[str] = []
             safe_error = ""
+            response_obj = None
+            request_id = ""
+            failure_category = ""
             try:
                 structured = getattr(provider, "generate_response", None)
                 response_obj = structured(prompt, active_config) if callable(structured) else provider.generate(prompt, active_config)
@@ -406,9 +423,13 @@ def generate_batches(
                     safe_error = issue_codes[0]
             except Exception as exc:
                 category, detail = _safe_error(exc)
+                failure_category = category
+                request_id = getattr(exc, "request_id", "")
                 safe_error = detail
                 if category in {"context-or-output-limit", "auth", "schema-unsupported",
                                 "invalid-model-or-endpoint"}:
+                    if request_id:
+                        print(f"[AINotePro] LLM validation id={request_id} requested={len(call_ids)} validated=0 pending={len(call_ids)} retry=no reason={category}")
                     stop_reason = category
                     break
             valid_new = {note_id: fields for note_id, fields in new.items()
@@ -417,6 +438,13 @@ def generate_batches(
                 if item.snapshot.note_id in valid_new:
                     accepted[item.snapshot.note_id] = (item.snapshot, valid_new[item.snapshot.note_id])
             current_pending = [note_id for note_id in current_ids if note_id not in accepted]
+            request_id = getattr(response_obj, "request_id", "") or request_id
+            if request_id:
+                retry = bool(not cancel_event.is_set() and current_pending and
+                             (valid_new or no_progress + 1 < 3))
+                print(f"[AINotePro] LLM validation id={request_id} requested={len(call_ids)} "
+                      f"validated={len(valid_new)} pending={len(current_pending)} "
+                      f"retry={'yes' if retry else 'no'} reason={failure_category or ('partial' if current_pending else 'complete')}")
             # Cancel never discards the response already fully parsed and
             # validated; it only stops retries and future HTTP attempts.
             if cancel_event.is_set():

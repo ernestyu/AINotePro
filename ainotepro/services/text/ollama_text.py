@@ -4,7 +4,7 @@ from typing import Dict
 import requests
 
 from ..base import TextProvider, TextResponse, clean_html_output, remove_think_tags
-from ._diagnostics import ProviderRequestError, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
+from ._diagnostics import ProviderRequestError, StreamLog, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
 from ._protocol import parse_ndjson, parse_sse, _finish
 
 
@@ -26,24 +26,32 @@ class OllamaTextProvider(TextProvider):
         if not start_gate(config):
             raise ProviderRequestError("cancelled", None, "", "Generation was cancelled before request start.")
         model = body["model"]; started, debug = request_started("ollama", model, "POST", url, config, body)
+        log = StreamLog(config.get("_request_id", ""), config.get("_log_secrets", ()), started) if debug else None
         response = None
         try:
-            response = requests.post(url, json=body, stream=True, timeout=(15, 300))
+            streaming = bool(body.get("stream", True))
+            response = requests.post(url, json=body, stream=streaming, timeout=(15, 300 if streaming else 900))
             elapsed = request_http_returned(started, response, debug); response.raise_for_status()
-            if hasattr(response, "iter_content"):
-                result = parse_ndjson(response.iter_content(chunk_size=4096), str((config or {}).get("_request_id", "")))
+            if streaming and hasattr(response, "iter_content"):
+                result = parse_ndjson(response.iter_content(chunk_size=1), str((config or {}).get("_request_id", "")), log.feed if log else None, log.event if log else None)
             else:
                 data = response.json() or {}; message = data.get("message") or {}
                 result = TextResponse(str(message.get("content") or ""), bool(data.get("done", True)),
                                       _finish(data.get("done_reason")),
                                       {k: data[k] for k in ("prompt_eval_count", "eval_count") if k in data} or None,
                                       str((config or {}).get("_request_id", "")), str(message.get("thinking") or ""))
+                if log:
+                    log.feed("reasoning", result.reasoning)
+                    log.feed("answer", result.content)
             if not result.protocol_complete: raise ValueError("Streaming protocol ended without done")
             request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish)
             return result
         except Exception as exc:
-            raise request_failed("ollama", model, url, started, exc, debug, response, vision=vision) from None
+            raise request_failed("ollama", model, url, started, exc, debug, response, vision=vision,
+                                 inspect_response=response is not None and getattr(response, "status_code", 200) >= 400, log=log,
+                                 request_id=config.get("_request_id", "")) from None
         finally:
+            if log: log.close()
             close = getattr(response, "close", None) if response is not None else None
             if callable(close): close()
 
@@ -51,19 +59,25 @@ class OllamaTextProvider(TextProvider):
         # The historical visual fallback is an OpenAI wire protocol, not NDJSON.
         if not start_gate(config): raise ProviderRequestError("cancelled", None, "", "Generation was cancelled before request start.")
         model = body["model"]; started, debug = request_started("ollama", model, "POST", url, config, body); response = None
+        log = StreamLog(config.get("_request_id", ""), config.get("_log_secrets", ()), started) if debug else None
         try:
-            response = requests.post(url, json=body, stream=True, timeout=(15, 300)); elapsed = request_http_returned(started, response, debug); response.raise_for_status()
-            if hasattr(response, "iter_content"):
-                result = parse_sse(response.iter_content(chunk_size=4096), str((config or {}).get("_request_id", "")))
+            streaming = bool(body.get("stream", True))
+            response = requests.post(url, json=body, stream=streaming, timeout=(15, 300 if streaming else 900)); elapsed = request_http_returned(started, response, debug); response.raise_for_status()
+            if streaming and hasattr(response, "iter_content"):
+                result = parse_sse(response.iter_content(chunk_size=1), str((config or {}).get("_request_id", "")), log.feed if log else None, log.event if log else None)
             else:
                 data = response.json() or {}; first = (data.get("choices") or [{}])[0]; message = first.get("message") or {}
                 result = TextResponse(str(message.get("content") or ""), True, _finish(first.get("finish_reason")), data.get("usage"), str((config or {}).get("_request_id", "")))
+                if log: log.feed("answer", result.content)
             if not result.protocol_complete: raise ValueError("Streaming protocol ended without [DONE]")
             request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish)
             return result
         except Exception as exc:
-            raise request_failed("ollama", model, url, started, exc, debug, response, vision=True) from None
+            raise request_failed("ollama", model, url, started, exc, debug, response, vision=True,
+                                 inspect_response=response is not None and getattr(response, "status_code", 200) >= 400, log=log,
+                                 request_id=config.get("_request_id", "")) from None
         finally:
+            if log: log.close()
             close = getattr(response, "close", None) if response is not None else None
             if callable(close): close()
 
@@ -71,7 +85,18 @@ class OllamaTextProvider(TextProvider):
         body = {"model": (config or {}).get("model") or "llama3", "messages": [{"role": "user", "content": prompt}], "stream": True, "options": {"temperature": (config or {}).get("temperature", .7)}}
         if (config or {}).get("json_schema"): body["format"] = config["json_schema"]
         self._apply_reasoning(body, config)
-        return self._native(f"{self._base(config)}/api/chat", body, config)
+        return self._with_fallback(self._native, f"{self._base(config)}/api/chat", body, config)
+
+    def _with_fallback(self, call, url, body, config, **kwargs):
+        try:
+            return call(url, body, config, **kwargs)
+        except ProviderRequestError as exc:
+            if exc.category != "stream-unsupported":
+                raise
+        fallback = dict(body)
+        fallback["stream"] = False
+        config.pop("_request_id", None)
+        return call(url, fallback, config, **kwargs)
 
     def generate(self, prompt: str, config: Dict) -> str:
         value = remove_think_tags(self.generate_response(prompt, config).content)
@@ -83,11 +108,11 @@ class OllamaTextProvider(TextProvider):
             body = {"model": (config or {}).get("model") or "llava", "messages": [{"role": "user", "content": prompt, "images": [image_url.split(";base64,", 1)[1]]}], "stream": True, "options": {"temperature": (config or {}).get("temperature", .7)}}
             if (config or {}).get("json_schema"): body["format"] = config["json_schema"]
             self._apply_reasoning(body, config)
-            result = self._native(f"{base}/api/chat", body, config, vision=True)
+            result = self._with_fallback(self._native, f"{base}/api/chat", body, config, vision=True)
         else:
             body = {"model": (config or {}).get("model") or "llava", "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_url}}]}], "stream": True, "temperature": (config or {}).get("temperature", .7)}
             if (config or {}).get("json_schema"): body["response_format"] = {"type": "json_schema", "json_schema": {"name": "ainotepro_output", "strict": True, "schema": config["json_schema"]}}
-            self._apply_reasoning(body, config); result = self._openai_vision(base + "/v1/chat/completions", body, config)
+            self._apply_reasoning(body, config); result = self._with_fallback(self._openai_vision, base + "/v1/chat/completions", body, config)
         return result
 
     def generate_with_image(self, image_url: str, prompt: str, config: Dict) -> str:

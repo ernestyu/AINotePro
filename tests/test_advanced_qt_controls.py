@@ -506,6 +506,8 @@ class ActualQtControlsTests(unittest.TestCase):
                         [bool(source.item(i).flags() & Qt.ItemFlag.ItemIsEnabled) for i in range(source.count())],
                         [bool(destination.item(i).flags() & Qt.ItemFlag.ItemIsEnabled) for i in range(destination.count())])
             owner._provider_switching = False
+            owner._schema_check_serial = 0
+            owner.json_schema_checkbox = QCheckBox()
             owner._service_map = lambda: "vllm"
             owner._active_provider = "openai"
             owner._save_current_provider_config = lambda **_kwargs: True
@@ -516,6 +518,7 @@ class ActualQtControlsTests(unittest.TestCase):
                     "reasoning_by_model": {},
                 },
                 "set_active_provider": lambda _self, _domain, _provider: None,
+                "schema_model_state": lambda _self, *_args: ({"enabled": False, "verified": False}, "key"),
             })()
             owner._legacy_base_url = ""
             owner._stored_chat_endpoint = ""
@@ -530,6 +533,7 @@ class ActualQtControlsTests(unittest.TestCase):
             owner._active_model = ""
             owner._loading_provider = False
             owner._local_server_address = lambda value: value.rsplit("/v1/", 1)[0]
+            owner._current_provider_config = lambda _provider: {}
             owner._legacy_chat_endpoint = lambda value: value
             owner._apply_provider_capabilities = lambda _provider: None
             owner._restore_provider_selection = lambda _provider: None
