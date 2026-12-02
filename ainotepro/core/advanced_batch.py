@@ -7,6 +7,7 @@ import threading
 from typing import Any, Callable, Sequence
 
 from .advanced_text import AdvancedRequest, compile_prompt, parse_response
+from ..services.base import TextResponse
 
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
@@ -90,6 +91,84 @@ def compile_batch_prompt(parsed, requests: Sequence[AdvancedRequest]) -> str:
         "to be invented or inferred from output order.\n"
         "Notes as JSON data:\n" + json.dumps(records, ensure_ascii=False)
     )
+
+
+def schema_for_fields(destinations: Sequence[str], pending_ids: Sequence[int] | None = None) -> dict:
+    """Return the exact dynamic model schema for Advanced single/batch requests."""
+    fields = {name: {"type": "string"} for name in destinations}
+    values = {"type": "object", "properties": fields, "required": list(destinations), "additionalProperties": False}
+    if pending_ids is None:
+        return values
+    return {"type": "object", "properties": {"records": {"type": "array", "items": {
+        "type": "object", "properties": {"note_id": {"type": "string", "enum": [str(x) for x in pending_ids]}, "fields": values},
+        "required": ["note_id", "fields"], "additionalProperties": False}}},
+        "required": ["records"], "additionalProperties": False}
+
+
+def _schema_pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            result["__ainotepro_duplicate__" + str(key)] = value
+        else:
+            result[key] = value
+    return result
+
+
+def parse_schema_batch_response(response: str, pending_ids: Sequence[int], destinations: Sequence[str], *, output_limit=False) -> dict[int, dict[str, str]]:
+    """Strict complete-document parser. Truncated recovery accepts only a prefix.
+
+    A deliberately small prefix scanner avoids a general JSON repair system.
+    """
+    if not isinstance(response, str) or len(response.encode("utf-8", "ignore")) > MAX_RESPONSE_BYTES:
+        return {}
+    try:
+        root = json.loads(response, object_pairs_hook=_schema_pairs, parse_constant=_bad_constant)
+    except (ValueError, TypeError, RecursionError):
+        if not output_limit:
+            return {}
+        # Explicit-length-only prefix: recognize exactly {"records":[ then
+        # decode complete comma-separated objects without inventing a suffix.
+        prefix = '{"records"['  # impossible sentinel to keep branch explicit
+        stripped = response.lstrip()
+        marker = '{"records":['
+        if not stripped.startswith(marker):
+            return {}
+        decoder = json.JSONDecoder(object_pairs_hook=_schema_pairs, parse_constant=_bad_constant)
+        pos = len(marker); items = []
+        while True:
+            while pos < len(stripped) and stripped[pos].isspace(): pos += 1
+            if pos >= len(stripped): break
+            try:
+                value, end = decoder.raw_decode(stripped, pos)
+            except ValueError:
+                break
+            if not isinstance(value, dict): return {}
+            items.append(value); pos = end
+            while pos < len(stripped) and stripped[pos].isspace(): pos += 1
+            if pos >= len(stripped): break
+            if stripped[pos] != ',': return {}
+            pos += 1
+        root = {"records": items}
+    if not isinstance(root, dict) or set(root) != {"records"} or any(k.startswith("__ainotepro_duplicate__") for k in root):
+        return {}
+    records = root.get("records")
+    if not isinstance(records, list): return {}
+    allowed = {str(note_id): note_id for note_id in pending_ids}; required = set(destinations)
+    occurrences: dict[int, int] = {}; candidates: dict[int, dict[str, str]] = {}
+    for record in records:
+        if not isinstance(record, dict): continue
+        raw_id = record.get("note_id"); note_id = allowed.get(raw_id) if isinstance(raw_id, str) else None
+        if note_id is not None: occurrences[note_id] = occurrences.get(note_id, 0) + 1
+        values = record.get("fields")
+        if note_id is None or set(record) != {"note_id", "fields"} or not isinstance(values, dict) or set(values) != required:
+            continue
+        if any(str(key).startswith("__ainotepro_duplicate__") for key in record) or any(str(key).startswith("__ainotepro_duplicate__") for key in values):
+            continue
+        if any(not isinstance(value, str) or not value.strip() or any(0xD800 <= ord(c) <= 0xDFFF for c in value) for value in values.values()):
+            continue
+        candidates[note_id] = values
+    return {note_id: values for note_id, values in candidates.items() if occurrences[note_id] == 1}
 
 
 def _pairs_unique(items):
@@ -249,30 +328,47 @@ def generate_batches(
                     retries += 1
                 attempts_in_batch += 1
 
-            # Production uses BatchRequestGate: cancellation and the logical
-            # request start are ordered under the same lock. The legacy Event
-            # path is only for small headless callers and compatibility tests.
-            dispatch = getattr(cancel_event, "try_start", None)
-            if callable(dispatch):
-                permitted = dispatch(register_request)
-            else:
-                permitted = not cancel_event.is_set()
-                if permitted:
-                    register_request()
-            if not permitted:
-                stop_reason = "cancelled"
-                break
+            # Real providers own the gate immediately beside requests.post.
+            # Compatibility test doubles use this local registration boundary.
+            active_config = dict(config)
+            active_config["_request_gate"] = cancel_event
+            active_config["_request_register"] = register_request
+            if active_config.get("json_schema_enabled"):
+                active_config["json_schema"] = schema_for_fields(
+                    destinations, call_ids if batch_size > 1 else None)
+                if batch_size > 1:
+                    prompt = (compile_batch_instruction(parsed, pending)
+                              + "\nReturn only one JSON object with a records array. Each record must contain "
+                              + "note_id and fields for exactly these target names: "
+                              + json.dumps(destinations, ensure_ascii=False) + ".")
+            if not callable(getattr(provider, "generate_response", None)):
+                dispatch = getattr(cancel_event, "try_start", None)
+                if callable(dispatch):
+                    permitted = dispatch(register_request)
+                else:
+                    permitted = not cancel_event.is_set()
+                    if permitted:
+                        register_request()
+                if not permitted:
+                    stop_reason = "cancelled"; break
 
             new: dict[int, dict[str, str]] = {}
             issue_codes: list[str] = []
             safe_error = ""
             try:
-                response = provider.generate(prompt, config)
+                structured = getattr(provider, "generate_response", None)
+                response_obj = structured(prompt, active_config) if callable(structured) else provider.generate(prompt, active_config)
+                response = response_obj.content if isinstance(response_obj, TextResponse) else response_obj
+                if isinstance(response_obj, TextResponse) and (not response_obj.protocol_complete or response_obj.finish == "other"):
+                    raise ValueError("Incomplete or rejected text response")
                 if batch_size == 1:
                     new = {item.snapshot.note_id: parse_response(response, destinations)}
                 else:
-                    new = parse_batch_response(response, call_ids, destinations,
-                                               issue_codes=issue_codes)
+                    if active_config.get("json_schema"):
+                        new = parse_schema_batch_response(response, call_ids, destinations,
+                                                          output_limit=isinstance(response_obj, TextResponse) and response_obj.finish == "output_limit")
+                    else:
+                        new = parse_batch_response(response, call_ids, destinations, issue_codes=issue_codes)
                 if issue_codes:
                     safe_error = issue_codes[0]
             except Exception as exc:
@@ -282,15 +378,17 @@ def generate_batches(
                                 "invalid-model-or-endpoint"}:
                     stop_reason = category
                     break
-            if cancel_event.is_set():
-                stop_reason = "cancelled"
-                break
             valid_new = {note_id: fields for note_id, fields in new.items()
                          if note_id in call_ids and note_id not in accepted}
             for item in pending:
                 if item.snapshot.note_id in valid_new:
                     accepted[item.snapshot.note_id] = (item.snapshot, valid_new[item.snapshot.note_id])
             current_pending = [note_id for note_id in current_ids if note_id not in accepted]
+            # Cancel never discards the response already fully parsed and
+            # validated; it only stops retries and future HTTP attempts.
+            if cancel_event.is_set():
+                stop_reason = "cancelled"
+                break
             if progress is not None:
                 progress(len(accepted), requests_sent)
             if valid_new:

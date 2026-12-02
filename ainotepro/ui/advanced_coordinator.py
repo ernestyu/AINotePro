@@ -7,6 +7,7 @@ weakly referenced observer which may disappear without losing the result.
 from __future__ import annotations
 
 import weakref
+import threading
 
 from ..core.advanced_commit import commit_validated_results
 
@@ -16,13 +17,14 @@ _CONTEXT_HELP = "超出模型上下文或输出限制时，请减小 Batch Size�
 
 class AdvancedCommitCoordinator:
     def __init__(self, run_id, batch_result, ledger, sources, destinations,
-                 cancel_event, *, tab=None, collection_parent=None):
+                 cancel_event, *, write_safety_stop=None, tab=None, collection_parent=None):
         self.run_id = run_id
         self.batch_result = batch_result
         self.ledger = ledger
         self.sources = tuple(sources)
         self.destinations = tuple(destinations)
-        self.cancel_event = cancel_event
+        self.generation_stop = cancel_event
+        self.write_safety_stop = write_safety_stop or threading.Event()
         self._tab_ref = weakref.ref(tab) if tab is not None else lambda: None
         self._collection_parent = collection_parent
         self.phase = "FINALIZING"
@@ -32,7 +34,7 @@ class AdvancedCommitCoordinator:
     def start(self):
         _ACTIVE_ADVANCED_COMMITS.add(self)
         tab = self._tab_ref()
-        if (self.cancel_event.is_set() or
+        if (self.write_safety_stop.is_set() or
                 (tab is not None and getattr(tab, "_advanced_closing", False))):
             self.ledger.stage_batch_result(self.batch_result, cancelled=True)
             self._settle("Generation cancelled.")
@@ -40,11 +42,6 @@ class AdvancedCommitCoordinator:
         self.ledger.stage_batch_result(self.batch_result)
         if not self.batch_result.accepted:
             self._settle(self._generation_message())
-            return
-
-        if self.cancel_event.is_set():
-            self.ledger.stage_batch_result(self.batch_result, cancelled=True)
-            self._settle("Generation cancelled.")
             return
 
         try:
@@ -57,7 +54,7 @@ class AdvancedCommitCoordinator:
                            for snapshot, values in self.batch_result.accepted]
                 return commit_validated_results(
                     col, records, self.sources, self.destinations,
-                    self.cancel_event, OpChanges,
+                    self.write_safety_stop, OpChanges,
                 )
 
             # A live application-level parent, never the possibly destroyed tab.
@@ -72,7 +69,7 @@ class AdvancedCommitCoordinator:
 
         # The submission boundary is conservative: if run_in_background
         # raises, the operation might already be queued. Never claim no write.
-        if self.cancel_event.is_set():
+        if self.write_safety_stop.is_set():
             self.ledger.stage_batch_result(self.batch_result, cancelled=True)
             self._settle("Generation cancelled.")
             return

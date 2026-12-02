@@ -1,9 +1,11 @@
 """Small, local diagnostics helpers for the two existing Text HTTP adapters."""
 from __future__ import annotations
 
-import os
 import re
 import time
+import json
+import threading
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -26,7 +28,44 @@ def safe_url(url: str) -> str:
 
 
 def debug_enabled(config: dict) -> bool:
-    return bool((config or {}).get("debug_logging")) or os.environ.get("AINOTEPRO_DEBUG") == "1"
+    """Read the authoritative flag at HTTP-start time, never an env override."""
+    try:
+        # Import lazily: ConfigManager itself imports Text-adjacent modules.
+        from ...config.manager import ConfigManager, _CONFIG_LOCK
+        with _CONFIG_LOCK:
+            raw = ConfigManager._read_raw()
+        return bool(isinstance(raw, dict) and raw.get("text", {}).get("debug_logging", False)) or bool((config or {}).get("debug_logging"))
+    except Exception:
+        # Tests and pre-config startup retain the supplied immutable snapshot.
+        return bool((config or {}).get("debug_logging"))
+
+
+def start_gate(config: dict) -> bool:
+    """The single linearization point immediately before an HTTP attempt."""
+    gate = (config or {}).get("_request_gate")
+    register = (config or {}).get("_request_register") or (lambda: None)
+    try_start = getattr(gate, "try_start", None)
+    if callable(try_start):
+        return bool(try_start(register))
+    if gate is not None and getattr(gate, "is_set", lambda: False)():
+        return False
+    register()
+    return True
+
+
+def redacted_body(body: dict, config: dict) -> str:
+    """A log-only body representation; request data is never mutated."""
+    def scrub(value, key=""):
+        if isinstance(value, dict):
+            return {str(k): scrub(v, str(k)) for k, v in value.items()}
+        if isinstance(value, list):
+            return [scrub(v, key) for v in value]
+        if isinstance(value, str) and (value.startswith("data:") or key == "images"):
+            return f"<redacted-media length={len(value)}>"
+        return value
+    text = json.dumps(scrub(body), ensure_ascii=False, sort_keys=True)
+    key = str((config or {}).get("api_key") or "")
+    return text.replace(key, "<redacted-api-key>") if key else text
 
 
 def status_of(response: Any) -> str:
@@ -45,7 +84,8 @@ def request_started(provider: str, model: str, method: str, url: str, config: di
     started = time.perf_counter()
     debug = debug_enabled(config)
     stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-    print(f"[AINotePro] LLM request start provider={provider} model={model} method={method} "
+    request_id = str((config or {}).get("_request_id") or uuid.uuid4().hex[:12])
+    print(f"[AINotePro] LLM request start id={request_id} provider={provider} model={model} method={method} "
           f"url={safe_url(url)} started_at={stamp}")
     if debug:
         print(f"[AINotePro] LLM debug request-dispatch t={started:.6f}")
@@ -54,6 +94,7 @@ def request_started(provider: str, model: str, method: str, url: str, config: di
         reasoning_text = ", ".join(f"{name}={value!r}" for name, value in reasoning) or "server_default"
         print(f"[AINotePro] LLM debug request-body temperature={temperature!r} reasoning={reasoning_text} "
               f"max_tokens={body.get('max_tokens', 'server_default')!r} stream={body.get('stream', 'server_default')!r}")
+        print(f"[AINotePro] LLM debug id={request_id} body={redacted_body(body, config)}")
     return started, debug
 
 
@@ -116,6 +157,8 @@ _VISION_UNSUPPORTED_CODES = frozenset({
     "unsupported_image", "multimodal_not_supported",
     "multimodal_unsupported", "model_does_not_support_images",
 })
+_STREAM_UNSUPPORTED_CODES = frozenset({"stream_unsupported", "stream_not_supported", "unsupported_stream"})
+_SCHEMA_UNSUPPORTED_CODES = frozenset({"json_schema_unsupported", "schema_unsupported", "response_format_unsupported"})
 
 
 def _vision_input_rejected(response: Any, code: str) -> bool:
@@ -175,6 +218,10 @@ def _failure_category(exc: Exception, status: int | None, code: str) -> str:
     # a contradictory service code in its error JSON.
     if status in (401, 403):
         return "auth"
+    if code in _STREAM_UNSUPPORTED_CODES:
+        return "stream-unsupported"
+    if code in _SCHEMA_UNSUPPORTED_CODES:
+        return "schema-unsupported"
     if code in _LIMIT_CODES:
         return "context-or-output-limit"
     if code in _MODEL_CODES or status == 404:

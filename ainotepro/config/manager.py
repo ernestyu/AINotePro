@@ -7,6 +7,7 @@ import tempfile
 import threading
 import hashlib
 import copy
+from urllib.parse import urlsplit, urlunsplit
 
 from .audio_profiles import migrate_audio, validate_audio, new_profile_id, profile_name_key
 from ..core.prompt_bundle import make_bundle, merge_bundles, parse_bundle
@@ -89,6 +90,7 @@ def _get_default_config() -> Dict[str, Any]:
             "advanced_last_used_prompt": "Default",
             "field_mode": "easy",
             "advanced_batch_size": 1,
+            "schema_models": {},
         },
         "audio": {
             "provider": "edge_tts",
@@ -317,6 +319,7 @@ class ConfigManager:
             nonlocal changed
             service = raw.setdefault(service_type, {})
             existing = service.setdefault(provider_name, {})
+            previous_identity = self._schema_endpoint_identity(provider_name, existing)
             saved_cfg = copy.deepcopy(provider_cfg)
             # debug_logging belongs to Text as a whole, never to one provider.
             saved_cfg.pop("debug_logging", None)
@@ -328,9 +331,56 @@ class ConfigManager:
             proposed.update(saved_cfg)
             changed = proposed != existing or service.get("provider") != provider_name
             existing.update(saved_cfg)
+            if service_type == "text" and previous_identity != self._schema_endpoint_identity(provider_name, existing):
+                # Endpoint saves invalidate every model of this Provider.  The
+                # revision survives only as an explicit inactive record.
+                for value in service.setdefault("schema_models", {}).values():
+                    if isinstance(value, dict) and value.get("provider") == provider_name:
+                        value["enabled"] = False
+                        value["verified"] = False
             service["provider"] = provider_name
         self._replace_raw(update)
         return changed
+
+    @staticmethod
+    def _schema_endpoint_identity(provider_name, cfg):
+        raw = str((cfg or {}).get("chat_endpoint") or (cfg or {}).get("base_url") or "").strip()
+        try:
+            parsed = urlsplit(raw)
+            # Userinfo is never part of an identity or persisted schema key.
+            host = parsed.hostname or ""
+            authority = host + (f":{parsed.port}" if parsed.port else "")
+            return urlunsplit((parsed.scheme.lower(), authority, parsed.path.rstrip("/"), parsed.query, ""))
+        except ValueError:
+            return raw
+
+    def schema_model_state(self, provider_name, provider_cfg, model):
+        identity = self._schema_endpoint_identity(provider_name, provider_cfg)
+        key = hashlib.sha256((str(provider_name) + "\0" + identity + "\0" + str(model)).encode()).hexdigest()
+        with _CONFIG_LOCK:
+            raw = self._read_raw() or {}
+            value = raw.get("text", {}).get("schema_models", {}).get(key, {})
+            return dict(value) if isinstance(value, dict) else {"enabled": False, "verified": False}, key
+
+    def set_schema_model_state(self, provider_name, provider_cfg, model, *, enabled, verified):
+        identity = self._schema_endpoint_identity(provider_name, provider_cfg)
+        key = hashlib.sha256((str(provider_name) + "\0" + identity + "\0" + str(model)).encode()).hexdigest()
+        def update(raw):
+            text = raw.setdefault("text", {})
+            states = text.setdefault("schema_models", {})
+            states[key] = {"provider": str(provider_name), "endpoint": identity,
+                           "model": str(model), "enabled": bool(enabled), "verified": bool(verified)}
+        self._replace_raw(update)
+        return key
+
+    @staticmethod
+    def read_debug_logging() -> bool:
+        with _CONFIG_LOCK:
+            raw = ConfigManager._read_raw()
+            return bool(isinstance(raw, dict) and raw.get("text", {}).get("debug_logging", False))
+
+    def set_debug_logging(self, enabled: bool) -> None:
+        self._replace_raw(lambda raw: raw.setdefault("text", {}).__setitem__("debug_logging", bool(enabled)))
 
     def restore_provider_defaults(self, provider_name: str) -> None:
         """Restore only one built-in Text provider, keeping its API key."""

@@ -1,6 +1,6 @@
 # Text Streaming、取消、JSON Schema 与诊断技术 SPEC
 
-**状态：APPROVED / AUTHORIZED — FROZEN FOR IMPLEMENTATION**  
+**状态：PENDING IMPLEMENTATION AUDIT**
 **源码基线：** `main` / `8e13bb8baa4becc96b9a4470834d7145c990a5ea`（以下简称基线）。  
 **设计来源及实施授权：** [Issue #4 v2](https://github.com/ernestyu/AINotePro/issues/4)，[用户原始授权评论](https://github.com/ernestyu/AINotePro/issues/4#issuecomment-7348460776)（“同意实施并转写为SPEC”）。用户在设计交接对话中进一步明确同意生成 Cancel 后保留有效结果，并指示核查通过后发布代码开发任务。2026-12-02 独立架构复审 PASS，R01–R06 均已关闭，无阻断事项。技术设计冻结基准为 [1488a6f9d70edeafe59f796dec843a1fc413858c](https://github.com/ernestyu/AINotePro/commit/1488a6f9d70edeafe59f796dec843a1fc413858c)；本次只同步授权、冻结状态及相应历史合同表述，不改变技术设计。架构 PASS 不等于实现审计、真实运行验收或发布授权。  
 **证据：** 本文的现状是固定源码静态阅读；未运行真实 Anki 或真实模型。API 参数、结束标记及 GUI 行为均需下文验收，不把设计写成现有功能。  

@@ -1,18 +1,13 @@
 from __future__ import annotations
 
 from typing import Dict, List
-
 import requests
 
-from ...core.endpoint_urls import (
-    legacy_chat_endpoint, local_chat_endpoint,
-    models_endpoint_from_chat, normalize_local_server_address,
-)
+from ...core.endpoint_urls import legacy_chat_endpoint, local_chat_endpoint, models_endpoint_from_chat, normalize_local_server_address
 from ...provider_presets import NO_MODELS_ENDPOINT_PROVIDERS
-
-from ..base import TextProvider, clean_html_output, remove_think_tags
-from ._diagnostics import (request_failed, request_finished, request_http_returned,
-                           request_started, safe_failure, safe_url)
+from ..base import TextProvider, TextResponse, clean_html_output, remove_think_tags
+from ._diagnostics import ProviderRequestError, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
+from ._protocol import parse_sse
 
 
 class OpenAITextProvider(TextProvider):
@@ -27,9 +22,7 @@ class OpenAITextProvider(TextProvider):
 
     @staticmethod
     def _local_server(config: Dict) -> str:
-        """Normalize a local server root, including historical full routes."""
-        raw = (config or {}).get("chat_endpoint") or (config or {}).get("base_url") or ""
-        return normalize_local_server_address(raw)
+        return normalize_local_server_address((config or {}).get("chat_endpoint") or (config or {}).get("base_url") or "")
 
     def _chat_endpoint(self, config: Dict) -> str:
         if (config or {}).get("provider_key") in {"llama_cpp", "vllm"}:
@@ -39,10 +32,8 @@ class OpenAITextProvider(TextProvider):
         return legacy_chat_endpoint((config or {}).get("base_url", ""))
 
     def _models_endpoint(self, config: Dict) -> str:
-        provider_key = (config or {}).get("provider_key") or self.name
-        if provider_key in NO_MODELS_ENDPOINT_PROVIDERS:
-            return ""
-        return models_endpoint_from_chat(self._chat_endpoint(config))
+        key = (config or {}).get("provider_key") or self.name
+        return "" if key in NO_MODELS_ENDPOINT_PROVIDERS else models_endpoint_from_chat(self._chat_endpoint(config))
 
     def list_models(self, config: Dict) -> List[str]:
         url = self._models_endpoint(config)
@@ -63,47 +54,74 @@ class OpenAITextProvider(TextProvider):
     def _apply_reasoning(body: Dict, config: Dict) -> None:
         choices = (config or {}).get("reasoning_by_model") or {}
         mode = choices.get(body.get("model", ""), "default") if isinstance(choices, dict) else "default"
-        # OpenAI-compatible endpoints (including a DeepSeek preset pointed at
-        # NInfer) receive the user's explicit override. Unsupported servers
-        # must report their own request error rather than silently dropping it.
         effort = {"off": "none", "low": "low", "medium": "medium", "high": "high"}.get(mode)
         if effort is not None:
             body["reasoning_effort"] = effort
 
-    def _request(self, body: Dict, config: Dict, *, vision: bool = False) -> str:
-        url = self._chat_endpoint(config)
+    def _post(self, url, body, config, *, stream: bool, vision: bool) -> TextResponse:
         model = body["model"]
+        if not start_gate(config):
+            raise ProviderRequestError("cancelled", None, "", "Generation was cancelled before request start.")
         started, debug = request_started(self.name, model, "POST", url, config, body)
         response = None
         try:
-            response = requests.post(url, json=body, headers=self._headers(config),
-                                     timeout=int((config or {}).get("timeout", 90 if vision else 60)))
-            http_elapsed = request_http_returned(started, response, debug)
+            response = requests.post(url, json=body, headers=self._headers(config), stream=stream,
+                                     timeout=(15, 300 if stream else 900))
+            elapsed = request_http_returned(started, response, debug)
             response.raise_for_status()
-            data = response.json()
-            choices = data.get("choices", []) if isinstance(data, dict) else []
-            if not choices or not isinstance(choices, list):
-                raise ValueError("No choices returned from API")
-            content = (choices[0].get("message", {}).get("content") or "").strip()
-            request_finished(self.name, model, url, response, started, http_elapsed, content, data, debug)
-            cleaned = remove_think_tags(content)
-            return cleaned if (config or {}).get("preserve_output") else clean_html_output(cleaned)
+            if stream and hasattr(response, "iter_content"):
+                result = parse_sse(response.iter_content(chunk_size=4096), str((config or {}).get("_request_id", "")))
+            else:
+                data = response.json() or {}
+                choices = data.get("choices", []) if isinstance(data, dict) else []
+                if not choices or not isinstance(choices[0], dict):
+                    raise ValueError("No choices returned from API")
+                first = choices[0]
+                message = first.get("message") if isinstance(first.get("message"), dict) else {}
+                finish = {"stop": "normal", "length": "output_limit"}.get(first.get("finish_reason"), "other" if first.get("finish_reason") else "unknown")
+                result = TextResponse(str(message.get("content") or ""), True, finish,
+                                      data.get("usage") if isinstance(data.get("usage"), dict) else None,
+                                      str((config or {}).get("_request_id", "")),
+                                      str(message.get("reasoning_content") or message.get("reasoning") or ""))
+            if not result.protocol_complete:
+                raise ValueError("Streaming protocol ended without [DONE]")
+            request_finished(self.name, model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug)
+            return result
         except Exception as exc:
             raise request_failed(self.name, model, url, started, exc, debug, response, vision=vision) from None
+        finally:
+            close = getattr(response, "close", None) if response is not None else None
+            if callable(close): close()
+
+    def _response(self, body: Dict, config: Dict, *, vision=False) -> TextResponse:
+        body = dict(body); body["stream"] = True
+        try:
+            return self._post(self._chat_endpoint(config), body, config, stream=True, vision=vision)
+        except ProviderRequestError as exc:
+            # This is intentionally narrower than a generic 400 fallback.
+            if exc.category != "stream-unsupported":
+                raise
+        fallback = dict(body); fallback["stream"] = False
+        return self._post(self._chat_endpoint(config), fallback, config, stream=False, vision=vision)
+
+    def generate_response(self, prompt: str, config: Dict) -> TextResponse:
+        body = {"model": (config or {}).get("model") or "gpt-4o-mini", "temperature": (config or {}).get("temperature", .7), "messages": [{"role": "user", "content": prompt}]}
+        if (config or {}).get("json_schema"):
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "ainotepro_output", "strict": True, "schema": config["json_schema"]}}
+        self._apply_reasoning(body, config)
+        return self._response(body, config)
+
+    def generate_image_response(self, image_url: str, prompt: str, config: Dict) -> TextResponse:
+        body = {"model": (config or {}).get("model") or "gpt-4o-mini", "temperature": (config or {}).get("temperature", .7), "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_url}}]}]}
+        if (config or {}).get("json_schema"):
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "ainotepro_output", "strict": True, "schema": config["json_schema"]}}
+        self._apply_reasoning(body, config)
+        return self._response(body, config, vision=True)
 
     def generate(self, prompt: str, config: Dict) -> str:
-        body = {"model": (config or {}).get("model") or "gpt-4o-mini",
-                "temperature": (config or {}).get("temperature", 0.7),
-                "messages": [{"role": "user", "content": prompt}], "stream": False}
-        self._apply_reasoning(body, config)
-        return self._request(body, config)
+        value = remove_think_tags(self.generate_response(prompt, config).content)
+        return value if (config or {}).get("preserve_output") else clean_html_output(value)
 
     def generate_with_image(self, image_url: str, prompt: str, config: Dict) -> str:
-        body = {"model": (config or {}).get("model") or "gpt-4o-mini",
-                "temperature": (config or {}).get("temperature", 0.7),
-                "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": image_url}},
-                ]}], "stream": False}
-        self._apply_reasoning(body, config)
-        return self._request(body, config, vision=True)
+        value = remove_think_tags(self.generate_image_response(image_url, prompt, config).content)
+        return value if (config or {}).get("preserve_output") else clean_html_output(value)

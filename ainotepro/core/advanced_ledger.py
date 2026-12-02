@@ -50,14 +50,12 @@ class AdvancedBatchLedger:
                 and accepted | pending | not_started == set(self.states)):
             raise ValueError("Batch result is not a complete disjoint Note ID partition")
         for note_id in self.states:
-            if cancelled:
-                self.states[note_id] = "cancelled"
-            elif note_id in accepted:
+            if note_id in accepted:
                 self.states[note_id] = "validated"
             elif note_id in pending:
-                self.states[note_id] = "not-generated"
+                self.states[note_id] = "cancelled" if cancelled else "not-generated"
             else:
-                self.states[note_id] = "not-started"
+                self.states[note_id] = "cancelled" if cancelled else "not-started"
 
     def mark_commit_failure(self, *, submission_possible: bool) -> None:
         """Never claim a queued CollectionOp definitely wrote nothing."""

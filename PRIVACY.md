@@ -30,7 +30,7 @@ GitHub sync logs at `user_files/logs/github_sync.log` and the Anki launch termin
 
 ## Diagnostic logging
 
-When DEBUG logging is enabled, AINotePro records request metadata such as model/provider, sanitized endpoint URL, Temperature and Reasoning request parameters, optional usage counts, and timing. The current logger does not print full prompts, generated responses, or API keys. The remote provider still receives the selected note data needed for processing.
+When Debug Logging is explicitly enabled through Anki's Add-ons → AINotePro → Config, AINotePro writes diagnostic output to Anki's launch terminal, including complete prompts, serialized request bodies and model responses. It redacts known API keys and image Base64 payloads in this log copy, but cannot guarantee that user-provided note text is non-sensitive. Debug Logging is off by default; protect or clear terminal output before sharing it. The remote provider still receives the selected note data needed for processing.
 
 ## Sensitive data
 

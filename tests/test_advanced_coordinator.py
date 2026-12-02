@@ -142,9 +142,9 @@ class CoordinatorTests(unittest.TestCase):
             coordinator = AdvancedCommitCoordinator(
                 10, result, ledger, ("Text",), ("Out",), cancel)
             coordinator.start()
-        self.assertEqual(ledger.states[1], "cancelled")
-        self.assertEqual(col.writes, 0)
-        self.assertEqual(col.undo_adds, 0)
+        self.assertEqual(ledger.states[1], "updated")
+        self.assertEqual(col.writes, 1)
+        self.assertEqual(col.undo_adds, 1)
 
     def test_destroyed_tab_does_not_prevent_authoritative_commit(self):
         note, result = fixture()
@@ -173,7 +173,7 @@ class CoordinatorTests(unittest.TestCase):
             coordinator.start()
         self.assertEqual(ledger.states[1], "commit-uncertain")
 
-    def test_cancel_before_queuing_discards_all_accepted(self):
+    def test_generation_cancel_before_queuing_preserves_accepted_result(self):
         _, result = fixture()
         ledger = AdvancedBatchLedger.for_notes([1])
         cancel = threading.Event()
@@ -181,7 +181,7 @@ class CoordinatorTests(unittest.TestCase):
         coordinator = AdvancedCommitCoordinator(
             10, result, ledger, ("Text",), ("Out",), cancel)
         coordinator.start()
-        self.assertEqual(ledger.states[1], "cancelled")
+        self.assertEqual(ledger.states[1], "commit-failed-before-start")
         self.assertEqual(len(_ACTIVE_ADVANCED_COMMITS), 0)
 
 
@@ -200,7 +200,7 @@ class CoordinatorTests(unittest.TestCase):
             10, result, ledger, ("Text",), ("Out",), cancel, tab=tab)
         coordinator.start()
         self.assertEqual(coordinator.phase, "SETTLED")
-        self.assertEqual(ledger.states[1], "cancelled")
+        self.assertEqual(ledger.states[1], "commit-failed-before-start")
         self.assertEqual(len(callbacks), 1)
         self.assertNotIn(coordinator, _ACTIVE_ADVANCED_COMMITS)
         coordinator._settle("duplicate completion")

@@ -157,8 +157,8 @@ class AdvancedBatchTests(unittest.TestCase):
                             on_call=cancel.set)
         result = generate_batches(requests_for(25), PARSED, 10, provider, {}, cancel)
         self.assertEqual(result.stop_reason, "cancelled")
-        self.assertEqual(result.accepted, ())
-        self.assertEqual(result.current_batch_pending, tuple(range(1, 11)))
+        self.assertEqual(tuple(snapshot.note_id for snapshot, _values in result.accepted), tuple(range(1, 11)))
+        self.assertEqual(result.current_batch_pending, ())
         self.assertEqual(result.not_started, tuple(range(11, 26)))
 
     def test_context_limit_stops_without_retries(self):

@@ -164,6 +164,8 @@ Kokoro HTTP 适配器采用标准库请求，等待队列 120 秒、处理与下
 
 ## 隐私
 
+通过 Anki 的“附加组件 → AINotePro → 配置”主动开启 **Debug Logging** 后，启动 Anki 的终端可能输出完整提示词、请求体和模型回复。该开关默认关闭；分享终端输出前请先清理或妥善保护其中的敏感内容。
+
 文本生成会向选定的 LLM Endpoint 发送 Prompt 和所选来源字段；OCR 可能将 Anki 媒体图像编码后发送给视觉模型。Audio 会向 Edge TTS 或配置的本地 Kokoro 服务发送所选文本。API Key、模型及相关设置保存在本地 `user_files/user_config.json`。
 
 如笔记包含医疗、法律或其他保密信息，应先了解所用服务的隐私政策。完整说明见 [隐私政策](PRIVACY.md)。

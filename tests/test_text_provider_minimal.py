@@ -484,7 +484,7 @@ class TextProviderMinimalTests(unittest.TestCase):
         self.assertIn("temperature=0.7", out.getvalue())
         self.assertIn("reasoning=server_default", out.getvalue())
         self.assertIn("max_tokens='server_default'", out.getvalue())
-        self.assertIn("stream=False", out.getvalue())
+        self.assertIn("stream=True", out.getvalue())
 
     def test_text_source_uses_full_temperature_label(self):
         source = (Path(__file__).resolve().parents[1] / "ainotepro/ui/text_tab.py").read_text(encoding="utf-8-sig")

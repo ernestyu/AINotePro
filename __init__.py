@@ -15,7 +15,7 @@ if libs_path not in sys.path:
 
 # 先导入 Anki 相关模块
 from aqt import mw, gui_hooks
-from aqt.qt import QAction, qconnect
+from aqt.qt import QAction, qconnect, QDialog, QVBoxLayout, QCheckBox, QPushButton
 from aqt.browser import Browser
 from aqt.utils import showInfo
 
@@ -25,6 +25,33 @@ from .ainotepro.ui.editor_button import add_ainotepro_button
 
 # 兼容的移除窗口
 from .ainotepro.remove import RemoveDialog
+from .ainotepro.config.manager import ConfigManager
+
+
+def _open_debug_config():
+    dialog = QDialog(mw)
+    dialog.setWindowTitle("AINotePro Config")
+    layout = QVBoxLayout(dialog)
+    enabled = QCheckBox("Debug Logging")
+    enabled.setChecked(ConfigManager.read_debug_logging())
+    layout.addWidget(enabled)
+    save = QPushButton("Save")
+    layout.addWidget(save)
+    def persist():
+        try:
+            ConfigManager().set_debug_logging(enabled.isChecked())
+        except Exception as exc:
+            showInfo("Could not save Debug Logging setting.")
+            return
+        dialog.accept()
+    qconnect(save.clicked, persist)
+    dialog.exec()
+
+
+try:
+    mw.addonManager.setConfigAction(__name__, _open_debug_config)
+except Exception as exc:
+    print(f"[AINotePro] Config action registration failed: {type(exc).__name__}")
 
 
 def open_ainotepro_config_in_browser(browser: Browser):

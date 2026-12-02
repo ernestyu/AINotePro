@@ -48,9 +48,9 @@ class AdvancedProviderOutputTests(unittest.TestCase):
         provider = OpenAITextProvider()
         base = {"base_url": "https://example.test", "model": "x"}
         provider.generate("one", base)
-        self.assertEqual(post.call_args.kwargs["timeout"], 60)
+        self.assertEqual(post.call_args.kwargs["timeout"], (15, 300))
         provider.generate("batch", {**base, "timeout": 300, "preserve_output": True})
-        self.assertEqual(post.call_args.kwargs["timeout"], 300)
+        self.assertEqual(post.call_args.kwargs["timeout"], (15, 300))
 
 
 if __name__ == "__main__":

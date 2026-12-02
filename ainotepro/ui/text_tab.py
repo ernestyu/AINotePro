@@ -7,6 +7,7 @@ import time
 from html import unescape
 from typing import Any, Dict, Optional
 import threading
+import uuid
 from urllib.parse import unquote, urlparse
 
 from aqt import mw
@@ -57,6 +58,21 @@ USER_CONFIG_FILE = CONFIG_FILE
 DEFAULT_PROMPTS = {
     "Default": "Translate the following text to English: {Source Field}",
 }
+
+
+def _easy_schema_content(raw: str) -> str:
+    """Strictly extract the schema-mode content before normal HTML cleaning."""
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result: raise ValueError("duplicate key")
+            result[key] = value
+        return result
+    value = json.loads(raw, object_pairs_hook=pairs, parse_constant=lambda _v: (_ for _ in ()).throw(ValueError("constant")))
+    if not isinstance(value, dict) or set(value) != {"content"} or not isinstance(value["content"], str):
+        raise ValueError("invalid schema response")
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in value["content"]): raise ValueError("invalid Unicode")
+    return value["content"]
 TEXT_PROVIDER_OPTIONS = [(label, key) for key, (label, _group, *_rest) in PROVIDER_PRESETS.items()]
 TEXT_PROVIDER_LABEL_TO_KEY = dict(TEXT_PROVIDER_OPTIONS)
 TEXT_PROVIDER_KEY_TO_LABEL = {key: label for label, key in TEXT_PROVIDER_OPTIONS}
@@ -477,7 +493,11 @@ class GenerationWorker(QObject):
                 seq_cfg = {k: v for k, v in base_cfg.items() if k != "instruction"}
                 
                 try:
-                    # The provider's `generate` method handles the API call for a single item.
+                    if seq_cfg.get("json_schema_enabled"):
+                        answer = provider.generate_response(prompt, seq_cfg)
+                        if not answer.protocol_complete or answer.finish == "other":
+                            raise ValueError("incomplete structured response")
+                        return (nid, _easy_schema_content(answer.content))
                     return (nid, provider.generate(prompt, seq_cfg))
                 except Exception as e_inner:
                     return (nid, f"[Error] {e_inner}")
@@ -519,6 +539,7 @@ class TextTab(QWidget):
         self._active_provider: Optional[str] = None
         self._active_model = ""
         self._reasoning_by_model: Dict[str, str] = {}
+        self._schema_check_serial = 0
         self._loading_provider = False
         self._provider_switching = False
         self._shown_chat_endpoint = ""
@@ -549,6 +570,7 @@ class TextTab(QWidget):
         self._advanced_invalid_destination_fields: set[str] = set()
         self._advanced_results: list[tuple[Any, Optional[dict[str, str]], Optional[str], Optional[str]]] = []
         self._advanced_cancel = BatchRequestGate()
+        self._advanced_write_safety = threading.Event()
         self._advanced_active = False
         self._advanced_closing = False
         self._advanced_run_id = 0
@@ -657,6 +679,10 @@ class TextTab(QWidget):
         )
         self.reasoning_combo.setCurrentIndex(self.reasoning_combo.findData("default"))
         model_row.addWidget(self.reasoning_combo)
+        self.json_schema_checkbox = QCheckBox("JSON Schema")
+        self.json_schema_checkbox.setToolTip("Require structured JSON after a live capability check.")
+        self.json_schema_checkbox.toggled.connect(self._json_schema_toggled)
+        model_row.addWidget(self.json_schema_checkbox)
         grid.addLayout(model_row, 2, 1, 1, 3)
         # User selection and completed manual entry both persist the chosen model.
         # Avoid currentTextChanged: it fires on every typed character and during Refresh.
@@ -1741,6 +1767,8 @@ class TextTab(QWidget):
             config["base_url"] = self._local_server_address(displayed_chat)
         elif self._stored_chat_endpoint or displayed_chat != self._shown_chat_endpoint:
             config["chat_endpoint"] = displayed_chat
+        state, _state_key = self.cfg.schema_model_state(key, config, model)
+        config["json_schema_enabled"] = bool(state.get("enabled") and state.get("verified"))
         return config
 
     def _temperature_value(self) -> float:
@@ -1778,11 +1806,52 @@ class TextTab(QWidget):
             self.reasoning_combo.setCurrentIndex(index if index >= 0 else self.reasoning_combo.findData("default"))
         finally:
             self._loading_provider = False
+        state, _key = self.cfg.schema_model_state(self._service_map(), self._current_provider_config(), new_model)
+        self.json_schema_checkbox.blockSignals(True)
+        self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
+        self.json_schema_checkbox.blockSignals(False)
         return self._save_current_provider_config()
 
     def _reasoning_selection_changed(self, *_):
         if not self._loading_provider:
             self._save_current_provider_config()
+
+    def _json_schema_toggled(self, enabled: bool) -> None:
+        if self._loading_provider:
+            return
+        cfg = self._current_provider_config(); provider_key = self._service_map(); model = cfg.get("model", "")
+        if not enabled:
+            try:
+                self.cfg.set_schema_model_state(provider_key, cfg, model, enabled=False, verified=False)
+            except Exception:
+                showWarning("Could not save JSON Schema setting.")
+            return
+        self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(False); self.json_schema_checkbox.blockSignals(False)
+        self.json_schema_checkbox.setEnabled(False); self._schema_check_serial += 1; serial = self._schema_check_serial
+        token = "schema_test_" + uuid.uuid4().hex
+        schema = {"type": "object", "properties": {"value": {"type": "string", "enum": [token]}}, "required": ["value"], "additionalProperties": False}
+        def check():
+            response = create_provider("text", provider_key, {}).generate_response('Return exactly the requested JSON object.', {**cfg, "json_schema": schema})
+            value = json.loads(response.content)
+            if not response.protocol_complete or response.finish == "other" or not isinstance(value, dict) or set(value) != {"value"} or value["value"] != token:
+                raise ValueError("Schema response did not match the requested value")
+            return True
+        task = AsyncTask(check); self._schema_check_task = task
+        def okay(_value):
+            if serial != self._schema_check_serial or self._advanced_closing: return
+            try:
+                latest = self._current_provider_config()
+                if latest.get("model") != model: return
+                self.cfg.set_schema_model_state(provider_key, latest, model, enabled=True, verified=True)
+                self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(True); self.json_schema_checkbox.blockSignals(False)
+            except Exception:
+                showWarning("JSON Schema passed but could not be saved.")
+            finally:
+                self.json_schema_checkbox.setEnabled(True)
+        def failed(_message):
+            if serial == self._schema_check_serial and not self._advanced_closing:
+                self.json_schema_checkbox.setEnabled(True); showWarning("JSON Schema capability check failed; it remains Off.")
+        task.finished_ok.connect(okay); task.failed.connect(failed); task.start()
 
     def _populate_provider_cfg(self, *_):
         if self._provider_switching:
@@ -1824,6 +1893,10 @@ class TextTab(QWidget):
             mode = self._reasoning_by_model.get(self._active_model, "default")
             index = self.reasoning_combo.findData(mode)
             self.reasoning_combo.setCurrentIndex(index if index >= 0 else self.reasoning_combo.findData("default"))
+            state, _key = self.cfg.schema_model_state(pv, self._current_provider_config(pv), self._active_model)
+            self.json_schema_checkbox.blockSignals(True)
+            self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
+            self.json_schema_checkbox.blockSignals(False)
             self._apply_provider_capabilities(pv)
             self._active_provider = pv
         finally:
@@ -1988,6 +2061,9 @@ class TextTab(QWidget):
         # Save the chosen model even if Generate is the first action after selection.
         self._model_selection_changed()
         request_cfg = self._current_provider_config()
+        if request_cfg.get("json_schema_enabled"):
+            request_cfg["json_schema"] = {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"], "additionalProperties": False}
+            prompt_tpl += "\nReturn only a JSON object with exactly one string field named content."
         pv = self._service_map()
         if not pv or not self._valid_endpoint(request_cfg.get("chat_endpoint") or request_cfg.get("base_url", ""), required=True) or not model:
             showWarning("Provider Chat Endpoint and Model are required."); return
@@ -2015,7 +2091,13 @@ class TextTab(QWidget):
                     try:
                         image_prompt_text = self._html_to_prompt_text(src_text)
                         final_prompt = prompt_tpl.replace("{Source Field}", image_prompt_text).replace("{Source}", image_prompt_text)
-                        content = provider.generate_with_image(image_ref, final_prompt, cfg)
+                        if cfg.get("json_schema_enabled") and hasattr(provider, "generate_image_response"):
+                            answer = provider.generate_image_response(image_ref, final_prompt, cfg)
+                            if not answer.protocol_complete or answer.finish == "other":
+                                raise ValueError("incomplete structured response")
+                            content = _easy_schema_content(answer.content)
+                        else:
+                            content = provider.generate_with_image(image_ref, final_prompt, cfg)
                     except Exception as e:
                         if (isinstance(e, NotImplementedError) or
                                 isinstance(e, ProviderRequestError) and
@@ -2214,13 +2296,11 @@ class TextTab(QWidget):
             showWarning("Provider Chat Endpoint and Model are required.")
             return
         request_cfg["preserve_output"] = True
-        if batch_size > 1:
-            # One JSONL generation may take longer than a single-note call.
-            # Ollama already defaults to 300 seconds; OpenAI-compatible does not.
-            request_cfg["timeout"] = 300
+        request_cfg["json_schema_enabled"] = bool(request_cfg.get("json_schema_enabled", False))
         self._advanced_provider_key = self._service_map()
         self._advanced_provider_config = dict(request_cfg)
         self._advanced_cancel = BatchRequestGate()
+        self._advanced_write_safety = threading.Event()
         self._advanced_run_id += 1
         run_id = self._advanced_run_id
         self._advanced_active = True
@@ -2265,6 +2345,8 @@ class TextTab(QWidget):
         """Detach callbacks before Qt can destroy this tab or its parent."""
         self._advanced_closing = True
         self._advanced_cancel.set()
+        self._advanced_write_safety.set()
+        self._advanced_write_safety.set()
 
     def _update_advanced_progress(self, payload) -> None:
         run_id, accepted_count, _request_count = payload
@@ -2281,13 +2363,13 @@ class TextTab(QWidget):
             return
         self._advanced_phase = "FINALIZING"
         if self._advanced_closing or not self.isVisible():
-            self._advanced_cancel.set()
+            self._advanced_write_safety.set()
         if not self._advanced_cancel.is_set():
             self._advanced_progress.setLabelText("Committing validated results…")
         coordinator = AdvancedCommitCoordinator(
             run_id, batch_result, self._advanced_ledger,
             self._advanced_sources, self._advanced_destinations,
-            self._advanced_cancel, tab=self,
+            self._advanced_cancel, write_safety_stop=self._advanced_write_safety, tab=self,
         )
         self._advanced_coordinator = coordinator
         coordinator.start()

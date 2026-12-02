@@ -207,6 +207,8 @@ Do not use the add-on with private, medical, legal, or confidential notes unless
 
 API keys and provider settings are stored locally in the add-on's `user_files/user_config.json`.
 
+When **Debug Logging** is explicitly enabled through Anki's Add-ons → AINotePro → Config, the launch terminal can contain complete prompts, request bodies and model replies. Treat terminal output as sensitive and clear or protect it before sharing.
+
 ## Troubleshooting
 
 - If no text appears in the destination field, confirm that the source field is not empty, the prompt contains `{Source Field}` or `{Source}`, and the provider returns non-empty content.
