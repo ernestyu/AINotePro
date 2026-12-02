@@ -1,8 +1,8 @@
 # Text Streaming、取消、JSON Schema 与诊断技术 SPEC
 
-**状态：DRAFT / NOT AUTHORIZED FOR IMPLEMENTATION**  
+**状态：APPROVED / AUTHORIZED — FROZEN FOR IMPLEMENTATION**  
 **源码基线：** `main` / `8e13bb8baa4becc96b9a4470834d7145c990a5ea`（以下简称基线）。  
-**设计来源：** [Issue #4 v2](https://github.com/ernestyu/AINotePro/issues/4)，Issue 正文记录早前用户决定；[用户评论](https://github.com/ernestyu/AINotePro/issues/4#issuecomment-7348460776)写明“同意实施并转写为SPEC”。本轮具体任务明确限定为编写和修订草案、等待独立把关，且明确不得提前实施；因此本轮只提交文档。该评论是授权证据，不能将当前草案标为已冻结或据此跳过本轮约定的架构复审。历史 SPEC 仅供核对；本草案中与历史取消条款冲突的部分，是拟议替换，须经审查及用户授权后实施。  
+**设计来源及实施授权：** [Issue #4 v2](https://github.com/ernestyu/AINotePro/issues/4)，[用户原始授权评论](https://github.com/ernestyu/AINotePro/issues/4#issuecomment-7348460776)（“同意实施并转写为SPEC”）。用户在设计交接对话中进一步明确同意生成 Cancel 后保留有效结果，并指示核查通过后发布代码开发任务。2026-12-02 独立架构复审 PASS，R01–R06 均已关闭，无阻断事项。技术设计冻结基准为 [1488a6f9d70edeafe59f796dec843a1fc413858c](https://github.com/ernestyu/AINotePro/commit/1488a6f9d70edeafe59f796dec843a1fc413858c)；本次只同步授权、冻结状态及相应历史合同表述，不改变技术设计。架构 PASS 不等于实现审计、真实运行验收或发布授权。  
 **证据：** 本文的现状是固定源码静态阅读；未运行真实 Anki 或真实模型。API 参数、结束标记及 GUI 行为均需下文验收，不把设计写成现有功能。  
 **范围：** Text Generation、所需配置/文档/测试；不增加异步网络框架、全局调度、日志数据库、主动关闭在途 HTTP、模型发现超时设置或 Audio 功能。
 
@@ -114,8 +114,8 @@ Schema Off 正常完成的响应保留现有 JSONL 逐行规则，明确 output_
 
 ## 8. 独立判断与待核查
 
-1. **取消与安全的冲突和追溯：** 历史 `docs/specs/2026-11-08-text-advanced-multi-note-batch-SPEC.md` 第 105、115 行，以及 BAT-16、BAT-30 中“生成 Cancel 后丢弃 accepted、不再开始提交/同一取消标志进入 commit”的部分，由本草案 §4 的生成取消语义拟议替换；BAT-30 中安全生命周期、排队后权威回调和单次结算等仍保留。现有 `tests/test_advanced_batch.py::test_cancel_after_first_batch_keeps_not_started_partition` 和 `tests/test_advanced_coordinator.py::test_cancel_before_queuing_discards_all_accepted` 等旧断言须按两类标志分别修订，原先针对真实写入安全停止的测试不能一并删除。Issue v2 与本轮用户直接要求保留结果；关闭期间无法证明 Collection 安全时不承诺提交。历史文档保留原文，无需重新裁决已明确的生成取消决定。
+1. **取消与安全的冲突和追溯：** 历史 `docs/specs/2026-11-08-text-advanced-multi-note-batch-SPEC.md` 第 105、115 行，以及 BAT-16、BAT-30 中“生成 Cancel 后丢弃 accepted、不再开始提交/同一取消标志进入 commit”的部分，由本 SPEC §4 的生成取消语义正式替换；BAT-30 中安全生命周期、排队后权威回调和单次结算等仍保留。现有 `tests/test_advanced_batch.py::test_cancel_after_first_batch_keeps_not_started_partition` 和 `tests/test_advanced_coordinator.py::test_cancel_before_queuing_discards_all_accepted` 等旧断言须按两类标志分别修订，原先针对真实写入安全停止的测试不能一并删除。Issue v2 与本轮用户直接要求保留结果；关闭期间无法证明 Collection 安全时不承诺提交。历史文档保留原文，无需重新裁决已明确的生成取消决定。
 2. **Config 权威源：** Anki 原生 JSON 编辑器及本项目 user_config 是不同存储。推荐 Add-on Manager 自定义 Config action 打开专用开关并调用 ConfigManager，避免双写同步；是否被目标 Anki 版本显示必须实测。若目标版本不支持该注册，实施前提出可审查替代方案，不能静默改放主面板。
 3. **兼容证据：** 不同服务可能忽略 Schema、缺少 stream 结束原因或拒绝严格 schema；能力探针只能验证当前身份基本文本 Schema。明确错误白名单和协议结束映射须以受控测试及目标服务响应为证，不把泛化猜测当事实。若无法识别明确不支持 streaming，选择报错，不盲目再发；若无可靠 length，不能恢复截断。
 4. **成本：** 流式连接通常更早暴露输出，不减少模型 token/生成时间；Schema 探针 Off→On 多一次短请求，批量部分失败仅重发未完成笔记；非流式兼容在明确拒绝时最多多一次尝试。单 worker 与局部解析较引入异步框架、通用 JSON 修复器或持久调度系统更少维护状态。日志开启产生大量终端输出，默认关闭。
-5. **本草案审查与实施授权：** 待独立架构把关；用户明确授权实施后才进行代码修改。真实环境、所支持 Anki 版本和模型服务响应尚未验证；如发现与合同不可兼容的重大问题，先集中报告证据、备选与影响，不擅自改变用户决定。
+5. **本 SPEC 审查与实施授权：** 独立架构复审 PASS，用户明确实施授权已核实；当前冻结合同可交开发组实施。真实环境、所支持 Anki 版本和模型服务响应尚未验证；如发现与合同不可兼容的重大问题，先集中报告证据、备选与影响，不擅自改变用户决定。
