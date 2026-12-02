@@ -80,8 +80,8 @@ class AdvancedCommitCoordinator:
         # The submission boundary is conservative: if run_in_background
         # raises, the operation might already be queued. Never claim no write.
         if self.write_safety_stop.is_set():
-            self.ledger.stage_batch_result(self.batch_result, cancelled=True)
-            self._settle("Generation cancelled.")
+            self.ledger.stage_batch_result(self.batch_result, cancelled=True, write_safety=True)
+            self._settle("Writing validated results was unsafe.")
             return
         self.phase = "COMMITTING"
         self._submission_possible = True
