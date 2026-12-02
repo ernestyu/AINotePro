@@ -350,7 +350,9 @@ class ConfigManager:
             # Userinfo is never part of an identity or persisted schema key.
             host = parsed.hostname or ""
             authority = host + (f":{parsed.port}" if parsed.port else "")
-            return urlunsplit((parsed.scheme.lower(), authority, parsed.path.rstrip("/"), parsed.query, ""))
+            # Query parameters often carry credentials. They must never become
+            # durable Schema metadata; endpoint saves still invalidate state.
+            return urlunsplit((parsed.scheme.lower(), authority, parsed.path.rstrip("/"), "", ""))
         except ValueError:
             return raw
 
@@ -372,6 +374,20 @@ class ConfigManager:
                            "model": str(model), "enabled": bool(enabled), "verified": bool(verified)}
         self._replace_raw(update)
         return key
+
+    def confirm_schema_model_state(self, provider_name, provider_cfg, model, expected_identity):
+        """Atomically enable only if the tested endpoint is still current."""
+        if self._schema_endpoint_identity(provider_name, provider_cfg) != expected_identity:
+            raise RuntimeError("Schema capability check is stale")
+        def update(raw):
+            text = raw.setdefault("text", {})
+            current = text.get(provider_name, {})
+            if self._schema_endpoint_identity(provider_name, current) != expected_identity:
+                raise RuntimeError("Schema capability check is stale")
+            key = hashlib.sha256((str(provider_name) + "\0" + expected_identity + "\0" + str(model)).encode()).hexdigest()
+            text.setdefault("schema_models", {})[key] = {"provider": str(provider_name), "endpoint": expected_identity,
+                "model": str(model), "enabled": True, "verified": True}
+        self._replace_raw(update)
 
     @staticmethod
     def read_debug_logging() -> bool:

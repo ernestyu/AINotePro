@@ -13,7 +13,11 @@ def _finish(value: Any) -> str:
         return "normal"
     if value in ("length", "max_tokens", "max_token", "output_limit"):
         return "output_limit"
-    return "other" if value not in (None, "") else "unknown"
+    # Only explicitly abnormal server reasons are terminal ``other``; a new
+    # provider-specific value is not evidence of failure.
+    if value in ("content_filter", "safety", "refusal", "error", "cancelled"):
+        return "other"
+    return "unknown"
 
 
 def _as_text(chunk: Any, decoder) -> str:
@@ -79,6 +83,8 @@ def parse_sse(chunks: Iterable[Any], request_id: str = "") -> TextResponse:
                     continue
                 elif line.startswith("data:"):
                     data_lines.append(line[5:].lstrip(" "))
+            if done:
+                return TextResponse("".join(content), True, finish, usage, request_id, "".join(reasoning))
         buffer += decoder.decode(b"", final=True)
         if buffer:
             raise ValueError("Incomplete SSE event")
@@ -121,6 +127,7 @@ def parse_ndjson(chunks: Iterable[Any], request_id: str = "") -> TextResponse:
                     done = True
                     finish = _finish(obj.get("done_reason"))
                     usage = {key: obj[key] for key in ("prompt_eval_count", "eval_count", "total_duration", "eval_duration") if key in obj} or None
+                    return TextResponse("".join(content), True, finish, usage, request_id, "".join(reasoning))
         buffer += decoder.decode(b"", final=True)
         if buffer.strip():
             raise ValueError("Incomplete NDJSON event")

@@ -40,7 +40,7 @@ class AdvancedBatchLedger:
         if detail:
             self.details.append(detail)
 
-    def stage_batch_result(self, result, *, cancelled: bool = False) -> None:
+    def stage_batch_result(self, result, *, cancelled: bool = False, write_safety: bool = False) -> None:
         """Classify the complete generation partition, without asserting writes."""
         accepted = {snapshot.note_id for snapshot, _values in result.accepted}
         pending = set(result.current_batch_pending)
@@ -51,7 +51,7 @@ class AdvancedBatchLedger:
             raise ValueError("Batch result is not a complete disjoint Note ID partition")
         for note_id in self.states:
             if note_id in accepted:
-                self.states[note_id] = "validated"
+                self.states[note_id] = "not-submitted" if write_safety else "validated"
             elif note_id in pending:
                 self.states[note_id] = "cancelled" if cancelled else "not-generated"
             else:

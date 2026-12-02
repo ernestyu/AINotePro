@@ -77,7 +77,7 @@ class OllamaTextProvider(TextProvider):
         value = remove_think_tags(self.generate_response(prompt, config).content)
         return value if (config or {}).get("preserve_output") else clean_html_output(value)
 
-    def generate_with_image(self, image_url: str, prompt: str, config: Dict) -> str:
+    def generate_image_response(self, image_url: str, prompt: str, config: Dict) -> TextResponse:
         base = self._base(config)
         if image_url.startswith("data:image/") and ";base64," in image_url:
             body = {"model": (config or {}).get("model") or "llava", "messages": [{"role": "user", "content": prompt, "images": [image_url.split(";base64,", 1)[1]]}], "stream": True, "options": {"temperature": (config or {}).get("temperature", .7)}}
@@ -88,6 +88,10 @@ class OllamaTextProvider(TextProvider):
             body = {"model": (config or {}).get("model") or "llava", "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_url}}]}], "stream": True, "temperature": (config or {}).get("temperature", .7)}
             if (config or {}).get("json_schema"): body["response_format"] = {"type": "json_schema", "json_schema": {"name": "ainotepro_output", "strict": True, "schema": config["json_schema"]}}
             self._apply_reasoning(body, config); result = self._openai_vision(base + "/v1/chat/completions", body, config)
+        return result
+
+    def generate_with_image(self, image_url: str, prompt: str, config: Dict) -> str:
+        result = self.generate_image_response(image_url, prompt, config)
         value = remove_think_tags(result.content)
         return value if (config or {}).get("preserve_output") else clean_html_output(value)
 

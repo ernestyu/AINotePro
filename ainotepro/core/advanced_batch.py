@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import re
 import threading
 from typing import Any, Callable, Sequence
 
@@ -137,7 +138,13 @@ def parse_schema_batch_response(response: str, pending_ids: Sequence[int], desti
 
     A deliberately small prefix scanner avoids a general JSON repair system.
     """
-    if not isinstance(response, str) or len(response.encode("utf-8", "ignore")) > MAX_RESPONSE_BYTES:
+    if not isinstance(response, str):
+        return {}
+    try:
+        raw_bytes = response.encode("utf-8")
+    except UnicodeEncodeError:
+        return {}
+    if len(raw_bytes) > MAX_RESPONSE_BYTES:
         return {}
     try:
         root = json.loads(response, object_pairs_hook=_schema_pairs, parse_constant=_bad_constant)
@@ -146,21 +153,30 @@ def parse_schema_batch_response(response: str, pending_ids: Sequence[int], desti
             return {}
         # Explicit-length-only prefix: recognize exactly {"records":[ then
         # decode complete comma-separated objects without inventing a suffix.
-        prefix = '{"records"['  # impossible sentinel to keep branch explicit
         stripped = response.lstrip()
-        marker = '{"records":['
-        if not stripped.startswith(marker):
+        marker = re.match(r'\{\s*"records"\s*:\s*\[', stripped)
+        if marker is None:
             return {}
         decoder = json.JSONDecoder(object_pairs_hook=_schema_pairs, parse_constant=_bad_constant)
-        pos = len(marker); items = []
+        pos = marker.end(); items = []
         while True:
             while pos < len(stripped) and stripped[pos].isspace(): pos += 1
             if pos >= len(stripped): break
             try:
                 value, end = decoder.raw_decode(stripped, pos)
             except ValueError:
+                # A partial object/string at end is recoverable only for an
+                # explicit output limit. An observed illegal token is not.
+                if pos < len(stripped) and stripped[pos:pos + 1] not in "{":
+                    return {}
                 break
             if not isinstance(value, dict): return {}
+            try:
+                if len(stripped[pos:end].encode("utf-8")) > MAX_LINE_BYTES:
+                    pos = end
+                    continue
+            except UnicodeEncodeError:
+                continue
             items.append(value); pos = end
             while pos < len(stripped) and stripped[pos].isspace(): pos += 1
             if pos >= len(stripped): break
@@ -263,7 +279,7 @@ def parse_batch_response(response: str, pending_ids: Sequence[int],
 
 def _safe_error(exc: Exception) -> tuple[str, str]:
     category = getattr(exc, "category", "unknown")
-    if category not in {"context-or-output-limit", "auth",
+    if category not in {"context-or-output-limit", "auth", "schema-unsupported",
                         "invalid-model-or-endpoint", "retryable", "unknown"}:
         category = "unknown"
     detail = getattr(exc, "safe_summary", None)
@@ -388,7 +404,7 @@ def generate_batches(
             except Exception as exc:
                 category, detail = _safe_error(exc)
                 safe_error = detail
-                if category in {"context-or-output-limit", "auth",
+                if category in {"context-or-output-limit", "auth", "schema-unsupported",
                                 "invalid-model-or-endpoint"}:
                     stop_reason = category
                     break

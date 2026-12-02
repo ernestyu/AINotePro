@@ -70,7 +70,7 @@ Advanced 不进行 OCR；Easy 和 Advanced 的提示词分别保存。Prompt 中
 - **原生 Ollama**：Off 发送 `think: false`；Low、Medium、High 发送 `think: true`，**不保证存在三级强度差异**。
 - **Temperature** 位于 API Key 右侧。插件将当前值写入请求，但具体模型是否采用该设置由服务端决定。
 
-**调试日志：** 使用 `AINOTEPRO_DEBUG=1` 或已有 DEBUG 配置，可显示实际发出的 Temperature、Reasoning 参数（或 `server_default`）、最大输出 Token 是否设置、Stream、请求耗时与 API 提供的 Token 用量。不会打印 API Key、完整 Prompt 或完整响应。请求中存在参数不等于服务端保证执行。
+**调试日志：** 在 Anki 的“附加组件 → AINotePro → 配置”中开启 Debug Logging。它默认关闭，并在每次 HTTP 请求前重新读取。开启后终端可能显示完整 Prompt、序列化请求体和模型输出；日志副本会脱敏已知 API Key 与图片数据，分享前请保护终端输出。
 
 **模型列表：** 点击 Refresh 从 Provider 的 Models Endpoint 查询；此界面不提供可编辑的 Models Endpoint 输入框。云端使用已保存或内置的模型列表地址；llama.cpp、vLLM 从当前 Server Address 推导 Chat 和 Models 路由。查询失败时可以手动输入模型名称并点击 Check。
 

@@ -21,6 +21,7 @@ from aqt.utils import showInfo, showWarning
 from ..config.manager import ConfigManager, CONFIG_FILE, USER_FILES_DIR, migrate_legacy_user_data
 from ..services.provider_factory import create_provider
 from ..services.text._diagnostics import ProviderRequestError
+from ..services.base import clean_html_output, remove_think_tags
 from ..provider_presets import PROVIDER_PRESETS, NO_MODELS_ENDPOINT_PROVIDERS
 from ..core.endpoint_urls import (
     legacy_chat_endpoint, local_chat_endpoint, models_endpoint_from_chat,
@@ -460,7 +461,7 @@ class GenerationWorker(QObject):
     def __init__(self, params: Dict):
         super().__init__()
         self.params = params
-        self._is_cancelled = False
+        self.gate = params["gate"]
 
     def run(self):
         """The main workhorse method that runs in the background."""
@@ -472,61 +473,45 @@ class GenerationWorker(QObject):
             dst = self.params["dst"]
             base_cfg = self.params["base_cfg"]
 
-            max_workers = 1
-            print(f"[AINotePro] Using text generation workers={max_workers}")
-
-            import concurrent.futures as _fut
-            
             completed = 0
-
-            def do_generate(nid, text):
-                """Generates content for a single item."""
-                if self._is_cancelled:
-                    return (nid, "[Cancelled]")
-                
-                # Prepare the prompt for this specific item.
-                prompt = prompt_tpl.replace("{Source Field}", text).replace("{Source}", text)
-                
-                # For OpenAI-compatible providers, the 'instruction' key is not used in single generation.
-                # For Ollama, base_cfg is used directly.
-                # This creates a clean config for the `generate` call.
-                seq_cfg = {k: v for k, v in base_cfg.items() if k != "instruction"}
-                
+            ocr = self.params.get("mode") == "ocr"
+            for nid, payload in items:
+                # The provider owns the final try_start immediately beside
+                # requests.post. This outer check avoids unnecessary prompt work.
+                if self.gate.is_set():
+                    break
+                cfg = {k: v for k, v in base_cfg.items() if k != "instruction"}
+                cfg["_request_gate"] = self.gate
                 try:
-                    if seq_cfg.get("json_schema_enabled"):
-                        answer = provider.generate_response(prompt, seq_cfg)
-                        if not answer.protocol_complete or answer.finish == "other":
-                            raise ValueError("incomplete structured response")
-                        return (nid, _easy_schema_content(answer.content))
-                    return (nid, provider.generate(prompt, seq_cfg))
-                except Exception as e_inner:
-                    return (nid, f"[Error] {e_inner}")
-
-            with _fut.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # Map future to nid to process results correctly.
-                future_to_nid = {executor.submit(do_generate, nid, text): nid for nid, text in items}
-
-                for future in _fut.as_completed(future_to_nid):
-                    if self._is_cancelled:
-                        # Cancel remaining futures
-                        for f in future_to_nid:
-                            f.cancel()
-                        break
-                    
-                    nid, result = future.result()
-                    completed += 1
-                    self.resultReady.emit((nid, dst, result))
-                    self.progressUpdated.emit(completed)
-
-            self.finished.emit("Generation complete." if not self._is_cancelled else "Generation cancelled.")
+                    if ocr:
+                        image_ref, prompt = payload
+                        response = (provider.generate_image_response(image_ref, prompt, cfg)
+                                    if cfg.get("json_schema_enabled") and hasattr(provider, "generate_image_response")
+                                    else None)
+                        result = (_easy_schema_content(response.content) if response is not None
+                                  else provider.generate_with_image(image_ref, prompt, cfg))
+                    else:
+                        prompt = prompt_tpl.replace("{Source Field}", payload).replace("{Source}", payload)
+                        response = provider.generate_response(prompt, cfg)
+                        result = (_easy_schema_content(response.content) if cfg.get("json_schema_enabled")
+                                  else clean_html_output(remove_think_tags(response.content)))
+                    if response is not None and (not response.protocol_complete or response.finish == "other"):
+                        raise ValueError("incomplete structured response")
+                except Exception as exc:
+                    result = f"[Error] {exc}"
+                # A cancel after this request started may not discard it.
+                completed += 1
+                self.resultReady.emit((nid, dst, result))
+                self.progressUpdated.emit(completed)
+                if self.gate.is_set():
+                    break
+            self.finished.emit("Generation cancelled." if self.gate.is_set() else "Generation complete.")
 
         except Exception as e:
             import traceback
             print("[AINotePro] Unhandled error in worker thread:", traceback.format_exc())
             self.finished.emit(f"An error occurred: {e}")
 
-    def cancel(self):
-        self._is_cancelled = True
 
 
 class TextTab(QWidget):
@@ -1828,12 +1813,21 @@ class TextTab(QWidget):
             return
         self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(False); self.json_schema_checkbox.blockSignals(False)
         self.json_schema_checkbox.setEnabled(False); self._schema_check_serial += 1; serial = self._schema_check_serial
+        identity = self.cfg._schema_endpoint_identity(provider_key, cfg)
         token = "schema_test_" + uuid.uuid4().hex
         schema = {"type": "object", "properties": {"value": {"type": "string", "enum": [token]}}, "required": ["value"], "additionalProperties": False}
         def check():
-            response = create_provider("text", provider_key, {}).generate_response('Return exactly the requested JSON object.', {**cfg, "json_schema": schema})
-            value = json.loads(response.content)
-            if not response.protocol_complete or response.finish == "other" or not isinstance(value, dict) or set(value) != {"value"} or value["value"] != token:
+            response = create_provider("text", provider_key, {}).generate_response('Return {"value":"hello"}.', {**cfg, "json_schema": schema})
+            def unique_pairs(items):
+                result = {}
+                for name, item in items:
+                    if name in result:
+                        raise ValueError("duplicate key")
+                    result[name] = item
+                return result
+            value = json.loads(response.content, object_pairs_hook=unique_pairs,
+                               parse_constant=lambda _v: (_ for _ in ()).throw(ValueError("constant")))
+            if not response.protocol_complete or response.finish not in {"normal", "unknown"} or not isinstance(value, dict) or set(value) != {"value"} or value["value"] != token:
                 raise ValueError("Schema response did not match the requested value")
             return True
         task = AsyncTask(check); self._schema_check_task = task
@@ -1842,7 +1836,7 @@ class TextTab(QWidget):
             try:
                 latest = self._current_provider_config()
                 if latest.get("model") != model: return
-                self.cfg.set_schema_model_state(provider_key, latest, model, enabled=True, verified=True)
+                self.cfg.confirm_schema_model_state(provider_key, latest, model, identity)
                 self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(True); self.json_schema_checkbox.blockSignals(False)
             except Exception:
                 showWarning("JSON Schema passed but could not be saved.")
@@ -2069,95 +2063,32 @@ class TextTab(QWidget):
             showWarning("Provider Chat Endpoint and Model are required."); return
         st = "text"; provider = create_provider(st, pv, {})
         batch_started = time.perf_counter()
-        # If image-assisted is enabled, fall back to per-note flow for correctness
+        generation_mode = "text"
+        # Prepare OCR inputs on the main thread, then use the same background
+        # sequential worker and request gate as normal Easy generation.
         if self.image_checkbox and self.image_checkbox.isChecked():
-            updated = 0
-            failures: list[str] = []
-            vision_unsupported = False
-            try:
-                mw.progress.start(label="Generating responses...", max=len(note_ids))
-            except Exception:
-                pass
-            create_undo_checkpoint("AINotePro text generation")
-            for i, nid in enumerate(note_ids):
+            items = []
+            for nid in note_ids:
                 note = mw.col.get_note(nid)
-                if src not in note: continue
+                if src not in note:
+                    continue
                 src_text = (note[src] or "").strip()
-                cfg = dict(request_cfg)
-                content: Optional[str] = None
                 image_ref, image_error = self._extract_image_reference(src_text)
                 if image_ref:
-                    print(f"[AINotePro] Image reference prepared successfully. Length: {len(image_ref)}")
-                    try:
-                        image_prompt_text = self._html_to_prompt_text(src_text)
-                        final_prompt = prompt_tpl.replace("{Source Field}", image_prompt_text).replace("{Source}", image_prompt_text)
-                        if cfg.get("json_schema_enabled") and hasattr(provider, "generate_image_response"):
-                            answer = provider.generate_image_response(image_ref, final_prompt, cfg)
-                            if not answer.protocol_complete or answer.finish == "other":
-                                raise ValueError("incomplete structured response")
-                            content = _easy_schema_content(answer.content)
-                        else:
-                            content = provider.generate_with_image(image_ref, final_prompt, cfg)
-                    except Exception as e:
-                        if (isinstance(e, NotImplementedError) or
-                                isinstance(e, ProviderRequestError) and
-                                e.category == "vision-unsupported"):
-                            vision_unsupported = True
-                            failures.append(f"Note {nid}: model or endpoint does not support image input")
-                            print(f"[AINotePro] Image input rejected by model or endpoint; note={nid}")
-                            break
-                        msg = f"Note {nid}: vision request failed: {e}"
-                        failures.append(msg)
-                        print(f"[AINotePro] {msg}")
-                        content = None
+                    prompt = prompt_tpl.replace("{Source Field}", self._html_to_prompt_text(src_text)).replace("{Source}", self._html_to_prompt_text(src_text))
+                    items.append((nid, (image_ref, prompt)))
                 else:
-                    msg = f"Note {nid}: {image_error or 'No image found in source field'}"
-                    failures.append(msg)
-                    print(f"[AINotePro] {msg}")
-
-                if content and content.strip():
-                    update_field_content(note, dst, content)
-                    updated += 1
-                elif image_ref:
-                    failures.append(f"Note {nid}: model returned empty content")
-                try:
-                    mw.progress.update(value=i+1)
-                except Exception:
-                    pass
-            try:
-                mw.progress.finish()
-            except Exception:
-                pass
-            if vision_unsupported:
-                showWarning(
-                    "Image Recognition is not supported by the selected model or endpoint.\n\n"
-                    "Choose a vision-capable model and an image-compatible API endpoint, "
-                    "or uncheck Image Recognition to generate text only.\n\n"
-                    f"Updated {updated} notes before this error; remaining notes were not processed."
-                )
-            elif updated:
-                summary = f"Generation complete. Updated {updated} notes."
-                if failures:
-                    summary += f"\n\nSkipped/failed: {len(failures)}\n" + "\n".join(failures[:5])
-                showInfo(summary)
-            else:
-                detail = "\n".join(failures[:8]) if failures else "No image source was found."
-                showWarning(f"Image OCR generation produced no content.\n\n{detail}")
-            print(f"[AINotePro] Text batch complete provider={pv} successful_writes={updated} "
-                  f"failed={len(failures)} cancelled=0 unexecuted={max(0, len(note_ids) - updated - len(failures))} "
-                  f"total_ms={(time.perf_counter() - batch_started) * 1000:.1f}")
-            return
-
-        # Batch mode for plain text generation: collect inputs
-        items: list[tuple[int, str]] = []
-        for nid in note_ids:
-            note = mw.col.get_note(nid)
-            if src not in note:
-                continue
-            user_text = (note[src] or "").strip()
-            if not user_text:
-                continue
-            items.append((nid, user_text))
+                    self._generation_failures.append(f"Note {nid}: {image_error or 'No image found in source field'}")
+            generation_mode = "ocr"
+        else:
+            items: list[tuple[int, str]] = []
+            for nid in note_ids:
+                note = mw.col.get_note(nid)
+                if src not in note:
+                    continue
+                user_text = (note[src] or "").strip()
+                if user_text:
+                    items.append((nid, user_text))
 
         if not items:
             showWarning("No valid source text to process.")
@@ -2178,6 +2109,9 @@ class TextTab(QWidget):
             "dst": dst,
             "provider_name": pv,
             "base_cfg": dict(request_cfg),
+            "mode": generation_mode,
+            "gate": BatchRequestGate(),
+            "collection": mw.col,
         }
         self.worker = GenerationWorker(params)
         self.worker.moveToThread(self.thread)
@@ -2189,7 +2123,7 @@ class TextTab(QWidget):
         self.thread.finished.connect(self.thread.deleteLater)
         self.worker.progressUpdated.connect(progress.setValue)
         self.worker.resultReady.connect(self._apply_generated_text_result)
-        progress.canceled.connect(self.worker.cancel)
+        progress.canceled.connect(params["gate"].set)
         create_undo_checkpoint("AINotePro text generation")
 
         def on_finish(message):
@@ -2220,6 +2154,7 @@ class TextTab(QWidget):
         self._generation_success_count = 0
         self._generation_failure_count = 0
         self._generation_failures = []
+        self._generation_collection = params["collection"]
         self.thread.start()
 
     def _start_advanced_generation(self) -> None:
@@ -2310,6 +2245,7 @@ class TextTab(QWidget):
         self._advanced_results = []
         self._advanced_phase = "GENERATING"
         self._advanced_ledger = AdvancedBatchLedger.for_notes(snapshot.note_id for snapshot in snapshots)
+        self._advanced_collection = mw.col
         self._advanced_started_at = time.perf_counter()
         self._set_advanced_ui_busy(True)
         self._advanced_progress = QProgressDialog("Generating structured responses…", "Cancel", 0,
@@ -2370,6 +2306,7 @@ class TextTab(QWidget):
             run_id, batch_result, self._advanced_ledger,
             self._advanced_sources, self._advanced_destinations,
             self._advanced_cancel, write_safety_stop=self._advanced_write_safety, tab=self,
+            expected_collection=getattr(self, "_advanced_collection", None),
         )
         self._advanced_coordinator = coordinator
         coordinator.start()
@@ -2430,9 +2367,13 @@ class TextTab(QWidget):
                 button.setEnabled(not self._github_busy)
 
     def _set_provider_controls_busy(self, busy: bool) -> None:
-        for widget in (self.service_combo, self.base_url_edit, self.api_key_edit,
-                       self.model_combo, self.temperature_edit, self.reasoning_combo,
-                       self.refresh_button, self.test_button):
+        widgets = (self.service_combo, self.base_url_edit, self.api_key_edit,
+                   self.model_combo, self.temperature_edit, self.reasoning_combo,
+                   self.refresh_button, self.test_button)
+        schema_control = getattr(self, "json_schema_checkbox", None)
+        if schema_control is not None:
+            widgets = widgets + (schema_control,)
+        for widget in widgets:
             widget.setEnabled(not busy)
         generate = getattr(self.window(), "generate_button", None)
         if generate is not None:
@@ -2459,6 +2400,7 @@ class TextTab(QWidget):
             return False
         self._advanced_closing = True
         self._advanced_cancel.set()
+        self._advanced_write_safety.set()
         return True
 
     # Helpers
@@ -2485,6 +2427,10 @@ class TextTab(QWidget):
     def _apply_generated_text_result(self, payload) -> None:
         nid, dst, result = payload
         try:
+            if mw.col is not getattr(self, "_generation_collection", mw.col):
+                self._generation_failure_count += 1
+                self._generation_failures.append(f"Note {nid}: collection changed; result was not written")
+                return
             if self._is_generation_failure(result):
                 self._generation_failure_count += 1
                 result_text = str(result or "").strip() or "empty response"

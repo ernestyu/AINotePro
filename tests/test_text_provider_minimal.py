@@ -430,8 +430,7 @@ class TextProviderMinimalTests(unittest.TestCase):
         with redirect_stdout(out), patch("ainotepro.services.text.ollama_text.requests.post", return_value=response) as post:
             provider.generate("p", config)
         self.assertIs(post.call_args.kwargs["json"]["think"], False)
-        self.assertIn("temperature=0.7", out.getvalue())
-        self.assertIn("reasoning=think=False", out.getvalue())
+        self.assertNotIn("body=", out.getvalue())
         with patch("ainotepro.services.text.ollama_text.requests.post", return_value=response) as post:
             provider.generate("p", {**config, "reasoning_by_model": {"m": "default"}})
         self.assertNotIn("think", post.call_args.kwargs["json"])
@@ -480,11 +479,7 @@ class TextProviderMinimalTests(unittest.TestCase):
         self.assertEqual(post.call_args.args[0], url)
         self.assertNotIn("SECRET", out.getvalue())
         self.assertIn("input_tokens=2", out.getvalue())
-        self.assertIn("response-processed", out.getvalue())
-        self.assertIn("temperature=0.7", out.getvalue())
-        self.assertIn("reasoning=server_default", out.getvalue())
-        self.assertIn("max_tokens='server_default'", out.getvalue())
-        self.assertIn("stream=True", out.getvalue())
+        self.assertNotIn("prompt\",", out.getvalue())
 
     def test_text_source_uses_full_temperature_label(self):
         source = (Path(__file__).resolve().parents[1] / "ainotepro/ui/text_tab.py").read_text(encoding="utf-8-sig")

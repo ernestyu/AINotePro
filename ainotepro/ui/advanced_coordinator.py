@@ -17,7 +17,8 @@ _CONTEXT_HELP = "超出模型上下文或输出限制时，请减小 Batch Size�
 
 class AdvancedCommitCoordinator:
     def __init__(self, run_id, batch_result, ledger, sources, destinations,
-                 cancel_event, *, write_safety_stop=None, tab=None, collection_parent=None):
+                 cancel_event, *, write_safety_stop=None, tab=None, collection_parent=None,
+                 expected_collection=None):
         self.run_id = run_id
         self.batch_result = batch_result
         self.ledger = ledger
@@ -27,6 +28,7 @@ class AdvancedCommitCoordinator:
         self.write_safety_stop = write_safety_stop or threading.Event()
         self._tab_ref = weakref.ref(tab) if tab is not None else lambda: None
         self._collection_parent = collection_parent
+        self.expected_collection = expected_collection
         self.phase = "FINALIZING"
         self._settled = False
         self._submission_possible = False
@@ -34,10 +36,16 @@ class AdvancedCommitCoordinator:
     def start(self):
         _ACTIVE_ADVANCED_COMMITS.add(self)
         tab = self._tab_ref()
+        try:
+            from aqt import mw
+            if self.expected_collection is not None and mw.col is not self.expected_collection:
+                self.write_safety_stop.set()
+        except Exception:
+            self.write_safety_stop.set()
         if (self.write_safety_stop.is_set() or
                 (tab is not None and getattr(tab, "_advanced_closing", False))):
-            self.ledger.stage_batch_result(self.batch_result, cancelled=True)
-            self._settle("Generation cancelled.")
+            self.ledger.stage_batch_result(self.batch_result, cancelled=True, write_safety=True)
+            self._settle("Writing validated results was unsafe.")
             return
         self.ledger.stage_batch_result(self.batch_result)
         if not self.batch_result.accepted:
@@ -50,6 +58,8 @@ class AdvancedCommitCoordinator:
             from anki.collection import OpChanges
 
             def operation(col):
+                if self.expected_collection is not None and col is not self.expected_collection:
+                    self.write_safety_stop.set()
                 records = [(snapshot, values, None)
                            for snapshot, values in self.batch_result.accepted]
                 return commit_validated_results(

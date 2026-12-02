@@ -34,10 +34,10 @@ def debug_enabled(config: dict) -> bool:
         from ...config.manager import ConfigManager, _CONFIG_LOCK
         with _CONFIG_LOCK:
             raw = ConfigManager._read_raw()
-        return bool(isinstance(raw, dict) and raw.get("text", {}).get("debug_logging", False)) or bool((config or {}).get("debug_logging"))
+        return bool(isinstance(raw, dict) and raw.get("text", {}).get("debug_logging", False))
     except Exception:
-        # Tests and pre-config startup retain the supplied immutable snapshot.
-        return bool((config or {}).get("debug_logging"))
+        print("[AINotePro] Debug configuration read failed; detailed logging is disabled.")
+        return False
 
 
 def start_gate(config: dict) -> bool:

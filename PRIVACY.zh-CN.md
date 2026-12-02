@@ -32,7 +32,7 @@ GitHub 同步日志位于 `user_files/logs/github_sync.log`，并同步输出到
 
 ## 诊断日志
 
-启用 DEBUG 后，插件记录 Provider、模型、经过脱敏的 Endpoint URL、实际发出的 Temperature 与 Reasoning 请求参数、可获取的 Token 统计及耗时等元数据。目前的日志实现不打印完整 Prompt、生成响应或 API Key。
+启用 Debug Logging 后，插件会在 Anki 启动终端记录 Provider、模型、经过脱敏的 Endpoint URL、实际发出的 Temperature 与 Reasoning 请求参数、可获取的 Token 统计及耗时，也可能记录完整 Prompt、生成响应和请求体。日志副本会脱敏已知 API Key 和图片 Base64 数据；分享终端记录前仍应审查内容。
 
 日志不影响外部服务接收处理所需的笔记字段数据；请依据实际使用的服务判断是否适合处理敏感信息。
 
