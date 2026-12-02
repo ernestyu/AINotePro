@@ -9,6 +9,7 @@ from typing import Any, Callable, Sequence
 
 from .advanced_text import AdvancedRequest, compile_prompt, parse_response
 from ..services.base import TextResponse
+from ..services.base import remove_think_tags
 
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
@@ -389,6 +390,8 @@ def generate_batches(
                 structured = getattr(provider, "generate_response", None)
                 response_obj = structured(prompt, active_config) if callable(structured) else provider.generate(prompt, active_config)
                 response = response_obj.content if isinstance(response_obj, TextResponse) else response_obj
+                if not active_config.get("json_schema_enabled"):
+                    response = remove_think_tags(response)
                 if isinstance(response_obj, TextResponse) and (not response_obj.protocol_complete or response_obj.finish == "other"):
                     raise ValueError("Incomplete or rejected text response")
                 if batch_size == 1:
