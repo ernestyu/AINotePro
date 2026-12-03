@@ -2,7 +2,7 @@
 
 [English](changelog.md) | [简体中文](changelog.zh-CN.md)
 
-## Unreleased — Text Streaming, structured output and safer cancellation (Issue #4)
+## v1.3.0 — Text Streaming, structured output and safer cancellation (2026-12-03)
 
 - Stream Text responses with SSE or native Ollama NDJSON; use 15-second connect and 300-second idle read timeouts (900 seconds for the one permitted non-streaming compatibility retry).
 - Cancel stops future requests and retains valid in-flight results. Easy/OCR perform background generation and main-thread per-note writes; Advanced keeps validated results and grouped Undo, subject to collection safety checks.
@@ -10,9 +10,9 @@
 - Optional local Debug Logging in Anki Add-ons Config, with actual request body, reasoning, answer, errors, request IDs, timing and available usage; default Off. Basic per-fragment credential redaction and image payload omission replace complex buffering.
 - Remove deprecated Anki checkpoint calls from Text and Remove; retain native per-note Undo and existing Advanced/Audio grouping.
 - Conservative defaults: Temperature 0.5, Reasoning Model Default, JSON Schema Off, Advanced Batch Size 1. Saved preferences are not reset on upgrade.
-- Source candidate only; see the [Issue #4 implementation record](docs/reports/2026-12-03-issue-4-implementation-record.md) for verified scope and remaining acceptance. No new release number or publication authorized.
+- Final architecture review and user acceptance are complete as reported by the user. See the [Issue #4 implementation record](docs/reports/2026-12-03-issue-4-implementation-record.md) for evidence and verification limits. Version and distribution preparation are authorized; AnkiWeb upload has not yet been performed.
 
-## v1.2.1 — Advanced field selection and Easy OCR fixes (source release candidate)
+## v1.2.1 — Advanced field selection and Easy OCR fixes (historical source release)
 
 - Fixed **Advanced** source/destination multi-field selection: checkboxes, multiple selections, and selected-field summaries now stay consistent.
 - Replaced the GitHub settings gear with a standard **Settings** text button.

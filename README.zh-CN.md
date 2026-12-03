@@ -4,7 +4,7 @@
 
 AINotePro 是一款 Anki 插件，可根据笔记字段内容生成 AI 文本或语音，并写入指定字段。可从浏览器（Browse）菜单或笔记编辑器工具栏打开。
 
-**当前源码版本为 1.2.1（候选版本，尚未发布）。** 插件窗口标题从 `manifest.json` 读取版本号，不再硬编码。顶部 `Model` 用于选择大模型，底部 `Mode` 用于选择 Easy 或 Advanced 工作模式。源码合并到 GitHub 不等于 AnkiWeb 已发布新版；真实 Anki/Qt 验收与 AnkiWeb 发布仍是独立步骤。
+**当前源码版本为 1.3.0（用户最终验收已完成，待上传 AnkiWeb）。** 插件窗口标题从 `manifest.json` 读取版本号，不再硬编码。顶部 `Model` 用于选择大模型，底部 `Mode` 用于选择 Easy 或 Advanced 工作模式。窗口标题为 `AINotePro — v1.3.0`。本版用户最终验收已完成；源码合并、分发打包与 AnkiWeb 发布仍为独立步骤。
 
 ## 功能
 

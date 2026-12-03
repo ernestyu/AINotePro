@@ -1,6 +1,6 @@
 # AINotePro — 当前架构参考
 
-代码参考基线：[e85ed51c](https://github.com/ernestyu/AINotePro/commit/e85ed51c87b3b141f3af1286d037db4b9598dd82)（Issue #4 实现及旧 checkpoint 清理），[885e1f26](https://github.com/ernestyu/AINotePro/commit/885e1f26bb159779fce54b225a60ac3b522f4184)（默认温度调整）。manifest 仍为 1.2.1，尚无新版本发布授权。实际证据及未验证范围见 [Issue #4 实现记录](reports/2026-12-03-issue-4-implementation-record.md)。历史 SPEC 仅供追溯。
+代码参考基线：[e85ed51c](https://github.com/ernestyu/AINotePro/commit/e85ed51c87b3b141f3af1286d037db4b9598dd82)（Issue #4 实现及旧 checkpoint 清理），[885e1f26](https://github.com/ernestyu/AINotePro/commit/885e1f26bb159779fce54b225a60ac3b522f4184)（默认温度调整）。用户已确认最终架构把关与用户验收通过，批准版本升级至 1.3.0 及分发准备；manifest 为 1.3.0，尚未执行 AnkiWeb 上传。实际证据及未验证范围见 [Issue #4 实现记录](reports/2026-12-03-issue-4-implementation-record.md)。历史 SPEC 仅供追溯。
 
 ## 插件入口与 UI
 
@@ -26,4 +26,4 @@ Easy/OCR 由 `GenerationWorker` 后台生成并发送 Qt 结果信号，主线�
 
 ## 测试与核验边界
 
-`tests/` 包含独立 unittest、模拟 HTTP、Qt 及 Collection 替身测试。Issue #4 用户报告最终架构把关通过；用户提供的 2026-12-03 Anki 26.09.3 / Bonsai 日志显示 Advanced B=10、Schema On、Debug On 一次请求验证和写入 10/10，未重试；并非所有模式验收。默认值提交新增/调整配置回归测试，尚未执行完整测试套件。真实 Anki、模型、Cancel、Undo、跨平台及发布分别核验。现有 Actions 不启动 Anki，且不得用作本地开发替代。详见 [开发流程](DEVELOPMENT-WORKFLOW.md) 与 [发布检查](RELEASE_CHECKLIST.md)。
+`tests/` 包含独立 unittest、模拟 HTTP、Qt 及 Collection 替身测试。Issue #4 用户报告最终架构把关通过；用户提供的 2026-12-03 Anki 26.09.3 / Bonsai 日志显示 Advanced B=10、Schema On、Debug On 一次请求验证和写入 10/10，未重试；并非所有模式验收。用户已明确确认最终验收完成。审计记录仍区分用户验收裁决与独立测试证据：未取得完整自动化执行报告，未逐项获得其他真实场景与跨平台原始记录，不据此宣称这些测试独立通过。现有 Actions 不启动 Anki，且不得用作本地开发替代。详见 [开发流程](DEVELOPMENT-WORKFLOW.md) 与 [发布检查](RELEASE_CHECKLIST.md)。

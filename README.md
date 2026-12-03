@@ -4,7 +4,7 @@
 
 AINotePro is an Anki add-on for adding AI-generated text and audio to note fields. It can be opened from the Browse window menu or from the editor toolbar button above a note.
 
-**Source version: 1.2.1 (release candidate; not yet published).** The AINotePro window title reads the version from `manifest.json`, rather than a hard-coded string. The `Model` selector chooses the LLM; the `Mode` selector chooses Easy or Advanced. GitHub source integration does not itself publish a new AnkiWeb package; real Anki/Qt acceptance and the AnkiWeb release are separate steps.
+**Source version: 1.3.0 (user acceptance completed; AnkiWeb upload pending).** The AINotePro window title reads the version from `manifest.json`, rather than a hard-coded string. The `Model` selector chooses the LLM; the `Mode` selector chooses Easy or Advanced. The window title is `AINotePro — v1.3.0`. User acceptance for this version is complete; source integration, distribution packaging and AnkiWeb publication remain separate steps.
 
 ## Features
 

@@ -2,7 +2,7 @@
 
 ## 范围、版本与授权
 
-设计来源：[Issue #4](https://github.com/ernestyu/AINotePro/issues/4) 及其用户实施授权评论；[冻结 SPEC](https://github.com/ernestyu/AINotePro/blob/b17e36f6b344577f34b4f089c64f7797789088a4/docs/specs/2026-12-02-text-streaming-cancel-json-schema-diagnostics-SPEC.md)。开发分支 `feat/issue-4-text-streaming-schema-diagnostics`，原源码基线 8e13bb8baa4becc96b9a4470834d7145c990a5ea。以下是实现记录而非发布授权。
+设计来源：[Issue #4](https://github.com/ernestyu/AINotePro/issues/4) 及其用户实施授权评论；[冻结 SPEC](https://github.com/ernestyu/AINotePro/blob/b17e36f6b344577f34b4f089c64f7797789088a4/docs/specs/2026-12-02-text-streaming-cancel-json-schema-diagnostics-SPEC.md)。开发分支 `feat/issue-4-text-streaming-schema-diagnostics`，原源码基线 8e13bb8baa4becc96b9a4470834d7145c990a5ea。本记录区分实现证据、用户验收与发布行为。2026-12-03 用户明确确认最终验收已完成，批准进行 v1.3.0 版本收尾、合并及分发准备；具体 Git 操作、打包和 AnkiWeb 上传由用户执行。
 
 | 提交 | 记录 |
 |---|---|
@@ -23,7 +23,7 @@
 - 兼容性：删除已弃用 checkpoint，Easy/OCR/Remove 保留原生逐张撤销，不新增整批 Undo；Advanced/Audio 不变。
 - 默认设置：Temperature 0.5、Reasoning Model Default、Schema Off、Advanced Batch Size 1；已有保存设置不强制迁移，Restore 范围不变。
 
-## 证据及待验收
+## 证据、最终验收与发布状态
 
 | 验收层次 | 状态与证据 |
 |---|---|
@@ -31,7 +31,7 @@
 | 自动化 | 已有 Python、模拟 HTTP、Qt、Collection 替身回归；开发完整执行报告未提供，未在本次文档整理中执行；默认值新增测试待运行 |
 | 最终架构把关 | 用户报告 PASS，未独立获取报告及审核 SHA |
 | 真实 Anki / 模型 | 用户提供 2026-12-03 运行日志（Anki 26.09.3，Bonsai 2 27B MTP，OpenAI-compatible）：Advanced B=10，Schema On，Debug On，Temperature 0.5，Reasoning Off；一次请求验证/写入 10/10，重试 0，总请求约 21.18 秒；没有独立 reasoning 输出，usage 未提供。此证据只证明该运行场景，不证明全部模式、真实探针或服务端内部推理 |
-| 其他真实场景 | DEFERRED TO USER ACCEPTANCE：Debug On 时重新勾选 Schema、Easy/OCR 和 Advanced 在途取消、实际 Undo、checkpoint 警告清理后的运行、其他模型协议及跨平台验收 |
-| 发布 | 未授权；不修改 manifest、main、tag 或 distribution branch，不触发 CI |
+| 用户最终验收 | ACCEPTED：2026-12-03 用户明确确认最终验收已完成。其他真实场景（Schema 探针、Cancel、Undo、旧 checkpoint 清理、其他协议及平台）未逐项提供原始执行记录，保留独立证据限制，不再作为开发待整改任务 |
+| 发布准备 | 用户批准 v1.3.0；manifest 与现行文档同步，历史版本 Tag / Release 保留。先将开发成果合并 main，清理旧开发、设计和分发分支，再由 main 创建独立 addon/v1.3.0，按上一版白名单保留运行文件与合规文档。分支操作及打包命令由用户执行；尚未上传 AnkiWeb，不触发 CI |
 
-在用户确认最终验收前，不将 SPEC 标为 ACCEPTED，不将模拟测试、源码核查或单次实际日志扩展为全面验收。现行合同见 [Issue #4 SPEC](../specs/2026-12-02-text-streaming-cancel-json-schema-diagnostics-SPEC.md)，当前代码导航见 [ARCHITECTURE](../ARCHITECTURE.md)，发布检查见 [RELEASE_CHECKLIST](../RELEASE_CHECKLIST.md)。
+根据用户明确裁决，SPEC 标为 ACCEPTED。未取得完整测试报告的证据边界保持不变；不将模拟测试、源码核查、单次实际日志或用户验收声明扩展为未记录测试的独立 PASS。现行合同见 [Issue #4 SPEC](../specs/2026-12-02-text-streaming-cancel-json-schema-diagnostics-SPEC.md)，当前代码导航见 [ARCHITECTURE](../ARCHITECTURE.md)，发布检查见 [RELEASE_CHECKLIST](../RELEASE_CHECKLIST.md)。
