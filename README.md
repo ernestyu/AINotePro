@@ -8,7 +8,7 @@ AINotePro is an Anki add-on for adding AI-generated text and audio to note field
 
 ## Features
 
-- Generate text in **Easy** mode (single source/destination) or **Advanced** mode (multiple source/destination fields with checkable multi-select lists, batch size 1–99, and independently validated JSONL output for multiple notes).
+- Generate text in **Easy** mode (single source/destination) or **Advanced** mode (multiple source/destination fields with checkable multi-select lists, batch size 1–99, and independently validated JSONL or Schema-constrained JSON records for multiple notes).
 - Use saved prompt templates with `{Source Field}` or `{Source}` placeholders.
 - Save, load, and delete prompt templates; import/export a complete library containing both Text prompt modes and saved Audio Profiles in one JSON file.
 - Manually save/load that library to GitHub using the HTTPS Contents API. GitHub tokens are kept in the operating system credential store; sync is not automatic.
@@ -66,7 +66,8 @@ that the selected and declared source/destination sets match before it sends a
 request. **Batch Size** is a compact editable selector with dropdown choices 1–10, default 1, and manual entry of 1–99 (two digits maximum). At size 1,
 Advanced uses the original single-note JSON object protocol. At sizes 2–99,
 Advanced sends several notes per model request and accepts independently
-validated JSONL records identified by Note ID. If 10 notes yield 8 valid
+validated records identified by Note ID: JSONL with JSON Schema Off, or a single
+JSON object containing a records array with JSON Schema On. If 10 notes yield 8 valid
 records, only the other 2 are retried; the following fresh batch again uses
 the selected size. Three consecutive requests with no new valid record stop
 the entire task. A confirmed context/output limit error stops immediately
@@ -77,10 +78,12 @@ field HTML to text, rejects empty or media-only sources for the whole batch,
 and asks before replacing non-empty targets. There is no fixed 100-note limit;
 all selected notes still undergo the same batch-wide preflight before requests.
 Valid model outputs are held until one final Anki CollectionOp checks note
-snapshots and writes fields under the existing Undo protocol. Cancel before
-commit discards uncommitted outputs; a non-cancel generation failure commits
-only validated outputs. Easy prompts, OCR behavior, and saved Easy prompts
-remain separate from Advanced prompts. Literal prompt braces
+snapshots and writes fields under the existing grouped Undo protocol. Cancel
+stops new HTTP attempts, waits for the current attempt, and retains validated
+results, including the current response. A collection/lifecycle safety stop can
+prevent further writes. Easy/OCR generate in the background and apply valid
+results one note at a time on the main thread, with native per-note Undo.
+Easy and Advanced prompts remain separate. Literal prompt braces
 must be escaped as `{{` and `}}`.
 
 Before Text Easy or Audio generation, all selected notes are checked for a single **Note Type** and valid Source/Destination fields. A mixed selection is rejected before any model or TTS request or note write. Different card templates of the same Note Type are allowed; Text Advanced already performs its own full-batch validation.
@@ -175,7 +178,13 @@ The built-in **Default** is protected from Save, Delete and Import overwrites. Y
 
 AINotePro uses OpenAI-compatible HTTP requests for most text providers. A provider entry is a convenience preset for **Chat Endpoint**, model discovery and default model; it does not guarantee that every account, region or server exposes the same model list. In Text, the **Temperature** field is next to API Key, and the footer places the GitHub link, **Restore Default LLM Parameters**, and Help on the left; Close and Generate remain on the right. Restore affects only the selected Text provider and preserves its API key (and the current local server address).
 
+**Defaults:** Temperature 0.5, Reasoning Model Default, JSON Schema Off, and Advanced Batch Size 1. Existing saved preferences are preserved during upgrades. Restore Default LLM Parameters resets the current provider's temperature to 0.5 and reasoning preferences within its existing scope.
+
 **Reasoning:** Off, Low, Medium, High, and Model Default are selectable for every built-in provider, with preferences saved per model. **Model Default** sends no reasoning control field and uses the server default. Explicit selections send `reasoning_effort` on OpenAI-compatible Chat endpoints (Off = `none`, Low/Medium/High = `low`/`medium`/`high`); whether the backend honors it depends on its API and model. For native Ollama, Off sends `think: false` and Low/Medium/High send `think: true` without a guaranteed strength difference. Unsupported values can fail on some services; use Model Default when you do not need a manual override. A custom OpenAI-compatible NInfer server can be used through an editable Chat Endpoint even when a cloud preset is selected.
+
+**JSON Schema:** Optional, off by default. Enable it next to Reasoning; the plugin performs a live structured-output capability check for the current provider, endpoint and model. A failed check leaves it Off. Changing the endpoint invalidates prior verification. Easy/OCR request a content object; Advanced uses the declared fields or a records array. Schema constrains output structure, not factual or semantic quality.
+
+**Streaming and Cancel:** Text requests normally use SSE (OpenAI-compatible) or NDJSON (native Ollama). Connection timeout is 15 seconds and streaming read timeout is 300 seconds of inactivity, not a total generation limit. Only an explicit unsupported-stream response permits one non-streaming retry (900-second read timeout). Cancel stops new requests and retains valid in-flight results; it does not abort HTTP already in progress.
 
 **Diagnostics:** Enable Debug Logging in Anki's Add-ons → AINotePro → Config. It is off by default and is read again for every HTTP attempt. When enabled, terminal diagnostics can include the actual prompt, serialized request body and model output; complete known API keys in each log fragment and image payloads are redacted in the log copy; credentials split across fragments or encoded differently may appear. Protect terminal output before sharing it.
 

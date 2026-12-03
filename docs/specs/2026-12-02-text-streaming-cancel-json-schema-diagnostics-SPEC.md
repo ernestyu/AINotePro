@@ -1,6 +1,7 @@
 # Text Streaming、取消、JSON Schema 与诊断技术 SPEC
 
-**状态：PENDING IMPLEMENTATION AUDIT**
+**状态：PENDING IMPLEMENTATION AUDIT（源码整改核查通过；用户已报告最终架构把关通过；完整自动化执行报告及用户最终验收待确认）**
+**实现及收尾记录：** [2026-12-03 Issue #4 实现记录](../reports/2026-12-03-issue-4-implementation-record.md)。用户明确批准默认值调整：Temperature 0.5、Reasoning Model Default、JSON Schema Off、Advanced Batch Size 1；升级保留已保存偏好。Temperature 的预设、UI、请求缺省及 Restore 同步为 0.5；不改变 Restore 范围。该参数修订替代历史 SPEC 中 0.7 的默认值要求。
 **源码基线：** `main` / `8e13bb8baa4becc96b9a4470834d7145c990a5ea`（以下简称基线）。  
 **设计来源及实施授权：** [Issue #4 v2](https://github.com/ernestyu/AINotePro/issues/4)，[用户原始授权评论](https://github.com/ernestyu/AINotePro/issues/4#issuecomment-7348460776)（“同意实施并转写为SPEC”）。用户在设计交接对话中进一步明确同意生成 Cancel 后保留有效结果，并指示核查通过后发布代码开发任务。2026-12-02 独立架构复审 PASS，R01–R06 均已关闭，无阻断事项。技术设计冻结基准为 [1488a6f9d70edeafe59f796dec843a1fc413858c](https://github.com/ernestyu/AINotePro/commit/1488a6f9d70edeafe59f796dec843a1fc413858c)；本次只同步授权、冻结状态及相应历史合同表述，不改变技术设计。架构 PASS 不等于实现审计、真实运行验收或发布授权。  
 **证据：** 本文的现状是固定源码静态阅读；未运行真实 Anki 或真实模型。API 参数、结束标记及 GUI 行为均需下文验收，不把设计写成现有功能。  
@@ -116,7 +117,7 @@ Schema Off 正常完成的响应保留现有 JSONL 逐行规则，明确 output_
 | 真实 Anki | 在独立 Profile 和合成笔记/媒体验证插件加载、Add-ons Config、Qt Cancel 事件实际可达、OCR 第 8 张在途取消、Easy 与 Advanced 结果、窗口关闭/collection 切换、CollectionOp、Undo、终端和配置持久化。不得操作用户正式库。 |
 | 真实模型 | 分别记录 llama.cpp OpenAI 路径、Ollama 原生及其 OpenAI 视觉路径实际版本、请求/finish 形状；测试 streaming、length、Schema 探针和四模式实际能力；不把文本探针作为视觉证明。Bonsai 实际提供哪些 reasoning/usage 需另记录。 |
 
-本轮没有执行上述实现测试；均为未来验收要求，状态 **NOT_VERIFIED**。既有 GitHub Actions 不启动 Anki，不能代替后两层；不得创建、修改或主动触发工作流。网络/真实服务不可用时按 BLOCKED/NOT_VERIFIED 报告，不虚报通过。
+本节原始矩阵为验收要求，不是执行报告。当前证据及未验证范围见实现记录；真实 Anki/模型验证由用户负责（DEFERRED TO USER ACCEPTANCE），不得以模拟测试替代。既有 GitHub Actions 不启动 Anki，不能代替后两层；不得创建、修改或主动触发工作流。网络/真实服务不可用时按 BLOCKED/NOT_VERIFIED 报告，不虚报通过。
 
 ## 8. 独立判断与待核查
 

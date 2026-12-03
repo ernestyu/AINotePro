@@ -11,13 +11,15 @@
 - 选择一条笔记生成 Text，确认输出写入目标字段；再验证选择多条笔记时的生成与写入。
 - 在 Advanced 中验证来源/目标字段与 `{OUT:字段名}` 声明、严格 JSON 格式以及整批预检。选中**超过 100 条有效笔记**时，不应再因固定条数限制拒绝；不合格笔记仍须在发出请求前拒绝整批。
 - **v1.2.1 候选版：** 验证 Advanced 多字段复选框、已选字段摘要、来源/目标互斥和弹窗跟随选择器；GitHub 设置按钮显示为标准 **Settings** 文字；Easy OCR 不受 Provider 名称白名单限制，明确不支持图像输入时弹窗并停止剩余请求；窗口标题显示 `AINotePro — v1.2.1`。
-- **v1.2.0 历史验收项目：** 检查 Advanced Batch Size 可编辑下拉框（预设 1–10、默认 1、可输入 1–99，最多两位，可保存），灰色 Resolve 按钮已移除且失效字段仍可取消勾选，Easy OCR 显示及行为不变；B=1 原单 JSON、B=10 JSONL 的 10→2→下一批 10、重复/未知 ID、截断与损坏行、连续三次零进展终止、明确上下文超限弹窗，以及非取消部分成功安全提交。
-- 在 Windows/Linux 等上位 SPEC 要求的平台，用真实 Anki 检查多次请求最后只有一个 Undo、写入前快照冲突、提交前 Cancel 不写入、提交排队/运行中 Cancel 及关闭 TextTab 后后台协调对象正确结算。自动化 Mock 测试不能替代这些实机验收。
+- **v1.2.0 历史验收项目（JSONL 适用于 Schema Off；取消及超限合同以 Issue #4 为准）：** 检查 Advanced Batch Size 可编辑下拉框（预设 1–10、默认 1、可输入 1–99，最多两位，可保存），灰色 Resolve 按钮已移除且失效字段仍可取消勾选，Easy OCR 显示及行为不变；B=1 原单 JSON、B=10 JSONL 的 10→2→下一批 10、重复/未知 ID、截断与损坏行、连续三次零进展终止、明确上下文超限弹窗，以及非取消部分成功安全提交。
+- 使用真实 Anki 检查 Advanced 整批 Undo、快照冲突、生成 Cancel 保留合法结果，以及 Collection/生命周期安全停止阻止不安全写入；关闭 TextTab 后后台协调对象正确结算。Easy/OCR 与 Remove 使用原生逐张撤销且不再出现旧 checkpoint 警告，Audio 原分组不变。Mock 测试不能替代用户实机验收。
 - 核查 `.github/workflows/advanced-batch-tests.yml` 在候选 Commit 的四平台 CI；失败或未运行不得记为通过。
 - 测试提示词 New、Save、Save As、Delete、Import、Export。确认已删除的 Online 提示词按钮不再显示，Default 保护仍有效。
 - 至少对一个远程 Provider 使用 Check；确认关闭并重新打开后模型选择保持不变。
 - 确认 13 个 Provider 的 Reasoning 均可选择。Model Default 不向请求加入推理覆盖字段；对自定义 OpenAI-compatible NInfer，验证 Off 发送 `reasoning_effort: "none"`，并通过服务器日志判断实际行为。不能将不支持该字段的官方平台视为已经生效。
-- 确认界面显示完整 **Temperature**。打开 DEBUG 时，终端记录最终发出的 Temperature、Reasoning、输出 Token 上限和 Stream，且不泄露 API Key、Prompt 或完整响应。
+- 新配置默认 Temperature 0.5、Reasoning Model Default、JSON Schema 关闭、Advanced Batch Size 1；升级保留已保存偏好，Restore Default LLM Parameters 按原有范围恢复温度 0.5。
+- 验证 SSE/NDJSON、超时及明确拒绝 Streaming 时的兼容重发。Easy/OCR 20 张任务在第 8 次请求中取消，保留其合法结果且不发送第 9 次；Advanced 分别验证 Schema Off/On、部分结果及重试边界。Debug On 时执行 Schema 探针，核查失败及 Endpoint/Model 状态保存。
+- Debug Off 仅摘要；On 输出实际请求体、Prompt、推理、答案、错误、请求 ID、耗时和可用 Usage，替换单片段完整已知凭据并隐藏图片数据。普通文本 JSON 转义不丢失；诊断异常不影响请求与写入。
 - 检查底部左侧 GitHub → Restore Default LLM Parameters → Help，以及右侧 Close → Generate。Restore 仅恢复当前 Text Provider，保留 API Key 和本地服务器地址，在 Audio 标签隐藏。
 - **Mac mini 实机**检查 Audio 所有 Speed/Volume 滑杆两端的 Qt 左右箭头可见；每次点击调整 1%，边界及不支持的控件保持正确禁用。
 - 使用 Edge TTS 和可用的本地 Kokoro 测试 Audio Profile、Voice、生成及 `[sound:...]` 字段写入，确认切换 Profile 不错误保存草稿。Edge 音色列表显示地区代码加人名（如 `US-AriaNeural`、`GB-SoniaNeural`）；Voice ID 与筛选逻辑不变。

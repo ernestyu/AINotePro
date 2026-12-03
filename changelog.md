@@ -2,6 +2,16 @@
 
 [English](changelog.md) | [简体中文](changelog.zh-CN.md)
 
+## Unreleased — Text Streaming, structured output and safer cancellation (Issue #4)
+
+- Stream Text responses with SSE or native Ollama NDJSON; use 15-second connect and 300-second idle read timeouts (900 seconds for the one permitted non-streaming compatibility retry).
+- Cancel stops future requests and retains valid in-flight results. Easy/OCR perform background generation and main-thread per-note writes; Advanced keeps validated results and grouped Undo, subject to collection safety checks.
+- Optional per-provider/endpoint/model JSON Schema with a live capability probe, strict record validation and retries of missing Advanced records; explicit output-limit truncation can recover fully validated records.
+- Optional local Debug Logging in Anki Add-ons Config, with actual request body, reasoning, answer, errors, request IDs, timing and available usage; default Off. Basic per-fragment credential redaction and image payload omission replace complex buffering.
+- Remove deprecated Anki checkpoint calls from Text and Remove; retain native per-note Undo and existing Advanced/Audio grouping.
+- Conservative defaults: Temperature 0.5, Reasoning Model Default, JSON Schema Off, Advanced Batch Size 1. Saved preferences are not reset on upgrade.
+- Source candidate only; see the [Issue #4 implementation record](docs/reports/2026-12-03-issue-4-implementation-record.md) for verified scope and remaining acceptance. No new release number or publication authorized.
+
 ## v1.2.1 — Advanced field selection and Easy OCR fixes (source release candidate)
 
 - Fixed **Advanced** source/destination multi-field selection: checkboxes, multiple selections, and selected-field summaries now stay consistent.

@@ -9,7 +9,7 @@ AINotePro 是一款 Anki 插件，可根据笔记字段内容生成 AI 文本或
 ## 功能
 
 - **Text Easy**：从一个来源字段生成文本，写入一个目标字段；支持已保存的提示词和可选图像识别。Image Recognition 不再受 Provider 名称白名单限制；用户可针对实际支持视觉输入的模型与自定义接口主动勾选。如果模型或接口明确拒绝图像输入，插件弹窗提示并停止后续 OCR 笔记请求；Advanced 仍不支持图像识别。
-- **Text Advanced**：支持带复选框的来源/目标字段多选；Batch Size 1–99，多个笔记通过 JSONL 独立验证，生成前对全部选中笔记统一预检。
+- **Text Advanced**：支持带复选框的来源/目标字段多选；Batch Size 1–99，多个笔记通过 JSONL 或 Schema 约束的 JSON 记录独立验证，生成前对全部选中笔记统一预检。
 - 保存、加载和删除提示词，支持受保护的 Default；Import/Export 一次处理 Easy、Advanced 提示词和全部 Audio Profile 的统一 JSON。
 - GitHub 手动 Save/Load 可同步完整 Library；通过 HTTPS API 工作，Token 保存在系统凭据库，不需要 Git、gh 或 SSH。
 - 13 个内置文本 Provider：OpenAI、Anthropic、DeepSeek、OpenRouter、DashScope/Qwen、Moonshot/Kimi、Zhipu GLM、SiliconFlow、Groq、Gemini、llama.cpp、vLLM 和 Ollama。
@@ -49,9 +49,9 @@ Advanced 支持来自同一 Note Type 的多个来源字段、多个目标字段
 {OUT:Translation} Translate naturally.
 ```
 
-来源/目标选择必须与 Prompt 声明双向一致。**Batch Size** 是底部紧凑的可编辑下拉框，预设选项 1–10，默认 1，可手工输入 1–99（最多两位）。原先显灰的 Resolve 独立按钮已移除，失效字段可在来源/目标字段下拉中取消勾选。选 1 时继续使用原 Advanced 的单笔记 JSON 对象协议；选择 2–99 时，一次请求处理多条笔记，以独立 JSONL 记录按 Note ID 关联结果。若一批 10 条只有 8 条有效，便接收这 8 条，仅重试未完成的 2 条；当前批全部完成后再开启新的 10 条。连续三次没有新有效记录则停止整个任务；服务端明确报告上下文或输出限制时立即停止并提示减小 Batch Size，不自动查询上下文。所有笔记在请求前经过统一预检：字段定义、来源文本是否为空或仅有媒体内容等；任意笔记不合格时整批拒绝。写入非空目标字段前会询问确认。
+来源/目标选择必须与 Prompt 声明双向一致。**Batch Size** 是底部紧凑的可编辑下拉框，预设选项 1–10，默认 1，可手工输入 1–99（最多两位）。原先显灰的 Resolve 独立按钮已移除，失效字段可在来源/目标字段下拉中取消勾选。选 1 时继续使用原 Advanced 的单笔记 JSON 对象协议；选择 2–99 时，一次请求处理多条笔记，按 Note ID 独立验证记录：JSON Schema 关闭时使用 JSONL，开启时使用包含 records 数组的 JSON 对象。若一批 10 条只有 8 条有效，便接收这 8 条，仅重试未完成的 2 条；当前批全部完成后再开启新的 10 条。连续三次没有新有效记录则停止整个任务；服务端明确报告上下文或输出限制时立即停止并提示减小 Batch Size，不自动查询上下文。所有笔记在请求前经过统一预检：字段定义、来源文本是否为空或仅有媒体内容等；任意笔记不合格时整批拒绝。写入非空目标字段前会询问确认。
 
-Advanced 不进行 OCR；Easy 和 Advanced 的提示词分别保存。Prompt 中需要字面花括号时使用 `{{` 和 `}}` 转义。**不存在固定的每批 100 条笔记限制**；Batch Size 只是单次 LLM 请求包含的笔记数量，不限制整个选择集。生成阶段累计已验证结果，正常完成或非取消故障停止时通过一次 Anki CollectionOp 复查并写入，保留 Undo；提交前取消则丢弃尚未写入的结果。Easy 的 1 Worker 和 OCR 不变。
+Advanced 不进行 OCR；Easy 和 Advanced 的提示词分别保存。Prompt 中需要字面花括号时使用 `{{` 和 `}}` 转义。**不存在固定的每批 100 条笔记限制**；Batch Size 只是单次 LLM 请求包含的笔记数量，不限制整个选择集。生成阶段累计已验证结果，停止生成后通过一次 Anki CollectionOp 复查并写入，保留 Advanced 整批 Undo。Cancel 停止新请求，等待在途请求结束并保留合法结果；窗口关闭或 Collection 生命周期失效等写入安全条件可以阻止后续写入。Easy/OCR 在后台生成，在主线程逐张写入，保留 Anki 原生单张撤销。
 
 ### 提示词管理
 
@@ -63,12 +63,18 @@ Advanced 不进行 OCR；Easy 和 Advanced 的提示词分别保存。Prompt 中
 
 大多数文本 Provider 使用 OpenAI-compatible Chat Completions 接口。预设仅提供便捷的默认接口和模型，不保证所有模型或账号的 API 能力相同。
 
+**默认设置：** Temperature 0.5，Reasoning 为 Model Default，JSON Schema 不勾选，Advanced Batch Size 为 1。升级保留用户已经保存的设置。Restore Default LLM Parameters 按原有范围将当前 Provider 的温度恢复为 0.5，并清除其推理偏好。
+
 **Reasoning：** 所有 13 个 Provider 都可以选择 Off、Low、Medium、High 和 **Model Default**，并分别保存当前模型的选择。
 
 - **Model Default**：不发送覆盖服务器推理设置的字段，由服务器默认行为决定。不同平台兼容性不确定时应使用此选项。
 - **Off / Low / Medium / High**：OpenAI-compatible 请求分别发送 `reasoning_effort: none / low / medium / high`。例如通过 DeepSeek 预设连接自定义 NInfer Endpoint 时，Off 会发送 `reasoning_effort: "none"`，以请求关闭 Thinking。服务器是否接受及执行取决于实际接口和模型；不支持的参数可能返回错误。
 - **原生 Ollama**：Off 发送 `think: false`；Low、Medium、High 发送 `think: true`，**不保证存在三级强度差异**。
 - **Temperature** 位于 API Key 右侧。插件将当前值写入请求，但具体模型是否采用该设置由服务端决定。
+
+**JSON Schema：** 默认关闭。勾选 Reasoning 旁的复选框会对当前 Provider、Endpoint 和 Model 执行实际能力探针，失败则保持关闭。修改 Endpoint 后原验证失效。Easy/OCR 请求 content 对象，Advanced 根据目标字段生成单对象或 records 数组。Schema 约束的是输出结构，不保证语义质量。
+
+**流式请求与取消：** Text 默认使用 SSE（OpenAI-compatible）或 NDJSON（原生 Ollama）。连接超时 15 秒，流式读取无数据超时 300 秒，不限制整个生成总时长。仅服务端明确拒绝 Streaming 时允许一次非流式兼容重发（读取超时 900 秒）。Cancel 停止新请求，不强行中断在途 HTTP，并保留合法结果。
 
 **调试日志：** 在 Anki 的“附加组件 → AINotePro → 配置”中开启 Debug Logging。它默认关闭，并在每次 HTTP 请求前重新读取。开启后终端可能显示完整 Prompt、序列化请求体和模型输出；日志副本会替换单个日志片段中完整出现的已知 API Key 并隐藏图片数据；跨片段或以其他编码形式出现的凭据可能未被识别，分享前请保护终端输出。
 

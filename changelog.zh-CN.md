@@ -2,6 +2,16 @@
 
 [English](changelog.md) | [简体中文](changelog.zh-CN.md)
 
+## 尚未发布 — Text 流式生成、结构化输出与取消安全（Issue #4）
+
+- Text 默认通过 SSE 或原生 Ollama NDJSON 流式接收；连接超时 15 秒、流式读取无数据超时 300 秒，明确拒绝 Streaming 时允许一次非流式重发（读取超时 900 秒）。
+- Cancel 停止后续请求并保留在途合法结果。Easy/OCR 后台生成、主线程逐张写入；Advanced 保留合法结果及整批 Undo，仍受 Collection 写入安全检查约束。
+- 可选 JSON Schema，按 Provider、Endpoint、Model 进行能力验证；Advanced 严格验证记录，仅重试缺失记录，明确输出截断时可恢复完整合法记录。
+- Anki 附加组件 Config 新增默认关闭的本地 Debug Logging，记录实际请求体、推理、答案、错误、请求 ID、耗时和可用 Usage；简化为单片段完整凭据替换及图片数据隐藏。
+- 移除 Text 和 Remove 的弃用 checkpoint 调用；保留原生逐张撤销及 Advanced/Audio 已有撤销分组。
+- 默认 Temperature 0.5、Reasoning Model Default、JSON Schema 关闭、Advanced Batch Size 1；升级不重置已保存偏好。
+- 当前为源码候选变更，核验范围及待验收事项见 [Issue #4 实现记录](docs/reports/2026-12-03-issue-4-implementation-record.md)。尚未授权新版本号或发布。
+
 ## v1.2.1 — Advanced 字段选择与 Easy OCR 修复（源码候选版）
 
 - 修复 **Advanced 多字段选择**：复选框、多选操作及已选字段摘要恢复一致。
