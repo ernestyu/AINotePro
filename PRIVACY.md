@@ -30,7 +30,7 @@ GitHub sync logs at `user_files/logs/github_sync.log` and the Anki launch termin
 
 ## Diagnostic logging
 
-When Debug Logging is explicitly enabled through Anki's Add-ons → AINotePro → Config, AINotePro writes diagnostic output to Anki's launch terminal, including complete prompts, serialized request bodies and model responses. It redacts known API keys and image Base64 payloads in this log copy, but cannot guarantee that user-provided note text is non-sensitive. Debug Logging is off by default; protect or clear terminal output before sharing it. The remote provider still receives the selected note data needed for processing.
+When Debug Logging is explicitly enabled through Anki's Add-ons → AINotePro → Config, AINotePro writes diagnostic output to Anki's launch terminal, including complete prompts, serialized request bodies and model responses. It replaces complete known API keys within each log fragment and hides image Base64 payloads in this log copy; credentials split across fragments or encoded differently may remain visible, and note text may contain sensitive information. Debug Logging is off by default; protect or clear terminal output before sharing it. The remote provider still receives the selected note data needed for processing.
 
 ## Sensitive data
 

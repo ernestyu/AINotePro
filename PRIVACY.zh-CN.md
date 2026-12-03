@@ -32,12 +32,12 @@ GitHub 同步日志位于 `user_files/logs/github_sync.log`，并同步输出到
 
 ## 诊断日志
 
-启用 Debug Logging 后，插件会在 Anki 启动终端记录 Provider、模型、经过脱敏的 Endpoint URL、实际发出的 Temperature 与 Reasoning 请求参数、可获取的 Token 统计及耗时，也可能记录完整 Prompt、生成响应和请求体。日志副本会脱敏已知 API Key 和图片 Base64 数据；分享终端记录前仍应审查内容。
+启用 Debug Logging 后，插件会在 Anki 启动终端记录 Provider、模型、经过脱敏的 Endpoint URL、实际发出的 Temperature 与 Reasoning 请求参数、可获取的 Token 统计及耗时，也可能记录完整 Prompt、生成响应和请求体。日志副本会替换单个片段中完整出现的已知 API Key 并隐藏图片 Base64 数据；跨片段或以其他编码形式出现的凭据可能未被识别，分享终端记录前仍应审查内容。
 
 日志不影响外部服务接收处理所需的笔记字段数据；请依据实际使用的服务判断是否适合处理敏感信息。
 
 ## 敏感信息
 
-“附加组件 → AINotePro → 配置”中的 Debug Logging 默认关闭。开启后，Anki 启动终端会输出完整提示词、序列化请求体和模型回复；日志副本会脱敏已知 API Key 与图片 Base64 数据，但无法保证用户笔记文本不含敏感信息。分享前请保护或清理终端记录。
+“附加组件 → AINotePro → 配置”中的 Debug Logging 默认关闭。开启后，Anki 启动终端会输出完整提示词、序列化请求体和模型回复；日志副本会替换单个片段中完整出现的已知 API Key 并隐藏图片 Base64 数据；跨片段或以其他编码形式出现的凭据可能未被识别，用户笔记文本也可能含敏感信息。分享前请保护或清理终端记录。
 
 如果不信任所使用的服务或不了解其隐私及数据保留政策，请勿使用 AINotePro 处理隐私、医疗、法律或其他保密笔记。

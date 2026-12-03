@@ -177,7 +177,7 @@ AINotePro uses OpenAI-compatible HTTP requests for most text providers. A provid
 
 **Reasoning:** Off, Low, Medium, High, and Model Default are selectable for every built-in provider, with preferences saved per model. **Model Default** sends no reasoning control field and uses the server default. Explicit selections send `reasoning_effort` on OpenAI-compatible Chat endpoints (Off = `none`, Low/Medium/High = `low`/`medium`/`high`); whether the backend honors it depends on its API and model. For native Ollama, Off sends `think: false` and Low/Medium/High send `think: true` without a guaranteed strength difference. Unsupported values can fail on some services; use Model Default when you do not need a manual override. A custom OpenAI-compatible NInfer server can be used through an editable Chat Endpoint even when a cloud preset is selected.
 
-**Diagnostics:** Enable Debug Logging in Anki's Add-ons → AINotePro → Config. It is off by default and is read again for every HTTP attempt. When enabled, terminal diagnostics can include the actual prompt, serialized request body and model output; known API keys and image payloads are redacted in the log copy. Protect terminal output before sharing it.
+**Diagnostics:** Enable Debug Logging in Anki's Add-ons → AINotePro → Config. It is off by default and is read again for every HTTP attempt. When enabled, terminal diagnostics can include the actual prompt, serialized request body and model output; complete known API keys in each log fragment and image payloads are redacted in the log copy; credentials split across fragments or encoded differently may appear. Protect terminal output before sharing it.
 
 Provider URL examples (the UI edits **Chat Endpoint**, not these base URLs, for cloud providers):
 

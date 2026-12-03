@@ -43,20 +43,27 @@ class DiagnosticRedactionTests(unittest.TestCase):
                 values.append((match.group(1), json.loads(match.group(2))))
         return values
 
-    def test_encoded_redaction_preserves_valid_json_escape_units(self):
-        for chunks in (("\n", "z"), ("\nabc123",)):
-            output = io.StringIO()
-            with self.subTest(chunks=chunks), redirect_stdout(output):
-                log = StreamLog("id", "nabc123")
-                for chunk in chunks: log.feed("answer", chunk)
-                log.close()
-            values = self._text_log_values(output.getvalue())
-            self.assertTrue(values)
-            self.assertNotIn("nabc123", output.getvalue())
-            if chunks == ("\n", "z"):
-                self.assertEqual("".join(text for _, text in values), "\nz")
-            else:
-                self.assertIn("<redacted-api-key>", "".join(text for _, text in values))
+    def test_stream_fragments_are_immediate_and_redact_complete_credentials(self):
+        output = io.StringIO(); secret = "synthetic-key"
+        with redirect_stdout(output):
+            log = StreamLog("id", secret)
+            for category in ("reasoning", "answer", "error"):
+                log.feed(category, "visible " + secret)
+                self.assertEqual(len(self._text_log_values(output.getvalue())),
+                                 ("reasoning", "answer", "error").index(category) + 1)
+            log.close()
+        entries = self._text_log_values(output.getvalue())
+        self.assertEqual(entries, [(category, "visible <redacted-api-key>") for category in ("reasoning", "answer", "error")])
+        self.assertNotIn(secret, output.getvalue())
+
+    def test_request_log_hides_vision_payload_and_preserves_media_type(self):
+        body = {"image_url": "data:image/png;base64,QUJDREVGRw==", "images": ["QUJDREVGRw=="]}
+        output = redacted_body(body, {})
+        self.assertNotIn("QUJDREVGRw==", output)
+        self.assertIn("type=image/png", output)
+        self.assertIn("length=", output)
+        self.assertEqual(body["images"], ["QUJDREVGRw=="])
+
 
     def test_text_log_fragments_round_trip_unicode_and_escapes(self):
         output = io.StringIO(); expected = 'line\nquote " slash \\ unicode é中'
@@ -67,65 +74,9 @@ class DiagnosticRedactionTests(unittest.TestCase):
         self.assertEqual("".join(value for _, value in self._text_log_values(output.getvalue())), expected)
         self.assertNotIn(r"test\u00e9key", output.getvalue())
 
-    def test_encoded_secret_and_pending_prefix_flush_have_valid_json(self):
-        for secret, chunks in ((r"test\u00e9key", [("answer", "testékey")]),
-                               ('key"part', [("reasoning", "key"), ("answer", '"part')]),
-                               ("back\\slash", [("answer", "back\\"), ("error", "slash")])):
-            output = io.StringIO()
-            with self.subTest(secret=secret), redirect_stdout(output):
-                log = StreamLog("id", secret)
-                try:
-                    for category, chunk in chunks: log.feed(category, chunk)
-                    raise RuntimeError("synthetic disconnect")
-                except RuntimeError:
-                    log.close()
-            entries = self._text_log_values(output.getvalue())
-            self.assertTrue(entries)
-            self.assertNotIn(secret, output.getvalue())
-            self.assertIn("<redacted-api-key>", "".join(text for _, text in entries))
 
-    def test_structured_error_redaction_is_independent_of_field_order(self):
-        for error in ({"code": "internal_error", "message": "abcdef", "count": 3, "retry": False, "detail": None},
-                      {"message": "abcdef", "code": "internal_error", "count": 3, "retry": False, "detail": None},
-                      {"error": {"code": "internal_error", "message": "abcdef"}, "count": 3, "retry": False, "detail": None}):
-            output = io.StringIO()
-            with self.subTest(error=error), redirect_stdout(output):
-                log = StreamLog("id", "sk-abcdef")
-                log.feed("reasoning", "sk-")
-                log.feed("error", json.dumps(error))
-                log.close()
-            entries = self._text_log_values(output.getvalue())
-            self.assertNotIn("sk-", "".join(value for _, value in entries))
-            serialized = "".join(value for category, value in entries if category == "error")
-            logged = json.loads(serialized)
-            self.assertEqual((logged["count"], logged["retry"], logged["detail"]), (3, False, None))
-            inner = logged.get("error", logged)
-            self.assertEqual(inner["code"], "internal_error")
-            self.assertEqual(inner["message"], "<redacted-api-key>")
 
-    def test_encoded_output_and_overlapping_credentials_are_redacted(self):
-        for secrets, chunks in (([r"test\u00e9key"], ["testé", "key"]),
-                                (["short", "short-long"], ["short", "-long"]),
-                                (['key"part'], ["key", '"part'])):
-            output = io.StringIO()
-            with self.subTest(secrets=secrets), redirect_stdout(output):
-                log = StreamLog("id", secrets)
-                log.feed("reasoning", chunks[0]); log.feed("answer", chunks[1]); log.close()
-            for secret in secrets:
-                self.assertNotIn(secret, output.getvalue())
-            self.assertIn("<redacted-api-key>", output.getvalue())
 
-    def test_structured_error_is_emitted_once_across_category_boundary(self):
-        output = io.StringIO()
-        log = StreamLog("id", 'key"part')
-        chunks = [b'data: {"choices":[{"delta":{"reasoning_content":"key"}}]}\n\n',
-                  b'event: error\ndata: {"message":"\\"part", "count":7, "ok":false}\n\n']
-        with redirect_stdout(output), self.assertRaises(ValueError):
-            try: parse_sse(chunks, "id", log.feed)
-            finally: log.close()
-        self.assertNotIn('key\\"part', output.getvalue())
-        self.assertEqual(output.getvalue().count("count"), 1)
-        self.assertIn("false", output.getvalue())
 
     def test_error_response_body_read_failure_classifies_transport(self):
         class ReadTimeout(Exception): pass
@@ -239,53 +190,16 @@ class DiagnosticRedactionTests(unittest.TestCase):
         self.assertNotIn('key\\"\\\\part', output)
         self.assertEqual(body["messages"][0]["content"], "before " + secret + " after")
 
-    def test_request_body_redacts_preescaped_unicode_credential(self):
-        secret = "clé"
-        body = {"content": "before cl\\u00e9 after"}
-        output = redacted_body(body, {"api_key": secret})
-        self.assertIn("<redacted-api-key>", output)
-        self.assertNotIn("cl\\\\u00e9", output)
-        self.assertEqual(body["content"], "before cl\\u00e9 after")
 
-    def test_response_redacts_credential_crossing_reasoning_answer(self):
-        class Response:
-            status_code = 200
-            def raise_for_status(self): pass
-            def close(self): pass
-            def iter_content(self, chunk_size):
-                yield b'data: {"choices":[{"delta":{"reasoning_content":"visible se"}}]}\n\n'
-                yield b'data: {"choices":[{"delta":{"content":"cret answer"},"finish_reason":"stop"}]}\n\n'
-                yield b'data: [DONE]\n\n'
-        out = io.StringIO()
-        cfg = {"chat_endpoint": "https://example.test/chat", "api_key": "secret"}
-        with redirect_stdout(out), patch("ainotepro.services.text._diagnostics.debug_enabled", return_value=True), patch("ainotepro.services.text.openai_text.requests.post", return_value=Response()):
-            result = OpenAITextProvider().generate_response("hello", cfg)
-        self.assertNotIn("secret", out.getvalue())
-        self.assertIn("visible", out.getvalue())
-        self.assertIn("answer", out.getvalue())
-        self.assertIn("<redacted-api-key>", out.getvalue())
-        self.assertEqual((result.reasoning, result.content), ("visible se", "cret answer"))
-        self.assertIn("id=" + result.request_id, out.getvalue())
 
-    def test_stream_redacts_across_categories_and_flushes_on_failure(self):
-        out = io.StringIO()
-        log = StreamLog("request", "secret")
-        with redirect_stdout(out):
-            log.feed("reasoning", "se")
-            log.feed("answer", "cret!")
-            log.feed("answer", "se")
-            log.close()
-        self.assertIn("<redacted-api-key>", out.getvalue())
-        self.assertNotIn("secret", out.getvalue())
-        self.assertIn('answer="!"', out.getvalue())
 
     def test_concurrent_streams_redact_independently(self):
         barrier = threading.Barrier(2); output = io.StringIO()
         def produce(request_id):
             log = StreamLog(request_id, "secret")
-            log.feed("reasoning", request_id + " se")
+            log.feed("reasoning", request_id + " secret")
             barrier.wait()
-            log.feed("answer", "cret end")
+            log.feed("answer", "end")
             log.close()
         with redirect_stdout(output):
             workers = [threading.Thread(target=produce, args=(name,)) for name in ("one", "two")]
@@ -297,18 +211,6 @@ class DiagnosticRedactionTests(unittest.TestCase):
         for line in output.getvalue().splitlines():
             self.assertTrue("id=one " in line or "id=two " in line)
 
-    def test_sse_error_decodes_before_cross_category_redaction(self):
-        out = io.StringIO()
-        log = StreamLog("id", 'key"part')
-        chunks = [b'data: {"choices":[{"delta":{"reasoning_content":"key"}}]}\n\n',
-                  b'event: error\ndata: {"message":"\\\"part"}\n\n']
-        with redirect_stdout(out), self.assertRaises(ValueError):
-            try:
-                parse_sse(chunks, "id", log.feed)
-            finally:
-                log.close()
-        self.assertIn("<redacted-api-key>", out.getvalue())
-        self.assertNotIn('key\\"part', out.getvalue())
 
     def test_structured_stream_error_preserves_full_json_and_redacts(self):
         from ainotepro.services.text._protocol import _log_error
@@ -700,11 +602,11 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(caught.exception.category, "schema-unsupported")
         self.assertEqual(post.call_count, 1)
 
-    def test_disconnect_flushes_redacted_stream_before_failure_summary(self):
+    def test_disconnect_logs_redacted_fragment_before_failure_summary(self):
         class Disconnect(self.Response):
             def iter_content(self, chunk_size):
-                yield b'data: {"choices":[{"delta":{"reasoning_content":"se"}}]}\n\n'
-                yield b'data: {"choices":[{"delta":{"content":"cret se"}}]}\n\n'
+                yield b'data: {"choices":[{"delta":{"reasoning_content":"reason"}}]}\n\n'
+                yield b'data: {"choices":[{"delta":{"content":"secret text"}}]}\n\n'
                 raise ConnectionError("disconnected")
             def json(self): raise AssertionError("must not reread stream")
         output = io.StringIO(); config = {"chat_endpoint": "https://example.test/chat", "api_key": "secret"}
@@ -715,8 +617,8 @@ class CompatibilityTests(unittest.TestCase):
         log = output.getvalue()
         self.assertNotIn("secret", log)
         self.assertIn("<redacted-api-key>", log)
-        self.assertIn('answer="se"', log)
-        self.assertLess(log.index('answer="se"'), log.index("LLM request failed"))
+        self.assertIn('answer="<redacted-api-key> text"', log)
+        self.assertLess(log.index('answer="<redacted-api-key> text"'), log.index("LLM request failed"))
         self.assertEqual(caught.exception.request_id, config["_request_id"])
 
     def test_timeouts_never_trigger_stream_fallback(self):
