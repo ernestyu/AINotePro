@@ -344,8 +344,9 @@ class TextProviderMinimalTests(unittest.TestCase):
         mod = ast.Module(body=[ast.ClassDef(name="Tab", bases=[], keywords=[],
                                             body=methods, decorator_list=[])], type_ignores=[])
         from typing import Any, Dict
+        from ainotepro.services.text._diagnostics import diagnostic_call
         warnings = []
-        ns = {"Optional": Optional, "Dict": Dict, "Any": Any, "ConfigManager": manager.ConfigManager,
+        ns = {"Optional": Optional, "Dict": Dict, "Any": Any, "ConfigManager": manager.ConfigManager, "diagnostic_call": diagnostic_call,
               "local_chat_endpoint": local_chat_endpoint,
               "normalize_local_server_address": normalize_local_server_address,
               "showWarning": lambda msg: warnings.append(msg)}

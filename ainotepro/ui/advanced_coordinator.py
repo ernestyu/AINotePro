@@ -10,6 +10,7 @@ import weakref
 import threading
 
 from ..core.advanced_commit import commit_validated_results
+from ..services.text._diagnostics import diagnostic_call
 
 _ACTIVE_ADVANCED_COMMITS: set["AdvancedCommitCoordinator"] = set()
 _CONTEXT_HELP = "请求因上下文或参数限制被拒绝时，请检查模型设置或减小 Batch Size。"
@@ -112,7 +113,7 @@ class AdvancedCommitCoordinator:
                     "unclassified writes may already be persisted.")
             except Exception:
                 # Even a broken ledger must not retain the coordinator forever.
-                print("[AINotePro] Advanced commit ledger recovery failed.")
+                diagnostic_call(print, "[AINotePro] Advanced commit ledger recovery failed.")
             self._settle("Advanced commit result could not be verified.")
             return
         try:
@@ -175,7 +176,7 @@ class AdvancedCommitCoordinator:
                 # presentation fails. The authoritative commit is never retried.
                 summary = prefix + "\nCommit accounting unavailable; inspect Anki before retrying."
                 updated = "unknown"
-            print("[AINotePro] Advanced commit settled "
+            diagnostic_call(print, "[AINotePro] Advanced commit settled "
                   f"updated={updated} "
                   f"validated={result.accepted_count} "
                   f"requests={result.request_count} retries={result.retry_count}")
@@ -187,7 +188,7 @@ class AdvancedCommitCoordinator:
                 except Exception:
                     # Any UI-only failure, not just a destroyed native QWidget,
                     # must not affect the authoritative settled result.
-                    print("[AINotePro] Advanced UI observer notification failed.")
+                    diagnostic_call(print, "[AINotePro] Advanced UI observer notification failed.")
         finally:
             # The coordinator is retained by a process-global strong-ref set.
             # A UI callback is untrusted and may never prevent its release.

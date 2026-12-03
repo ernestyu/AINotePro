@@ -220,6 +220,7 @@ class ActualQtControlsTests(unittest.TestCase):
         from PyQt6.QtWidgets import QProgressDialog, QPushButton
         from ainotepro.core.advanced_batch import BatchRequestGate
         from ainotepro.services.base import TextResponse, clean_html_output, remove_think_tags
+        from ainotepro.services.text._diagnostics import diagnostic_call
         tree = ast.parse(SOURCE)
         tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
         wanted = {"on_generate_text", "_apply_generated_text_result", "_is_generation_failure",
@@ -248,7 +249,7 @@ class ActualQtControlsTests(unittest.TestCase):
                 return self.generate_response(prompt, cfg)
         def update(note, field, value):
             col.assert_main(); note[field] = value; writes.append(value)
-        scope = {"QObject": QObject, "QDialog": QDialog, "QThread": QThread, "pyqtSignal": pyqtSignal,
+        scope = {"diagnostic_call": diagnostic_call, "QObject": QObject, "QDialog": QDialog, "QThread": QThread, "pyqtSignal": pyqtSignal,
                  "QProgressDialog": QProgressDialog, "Qt": Qt, "Dict": dict, "Any": object, "Optional": __import__("typing").Optional,
                  "BatchRequestGate": BatchRequestGate, "_ADVANCED_THREADS": workers, "mw": mw, "time": time,
                  "clean_html_output": clean_html_output, "remove_think_tags": remove_think_tags,
@@ -260,12 +261,14 @@ class ActualQtControlsTests(unittest.TestCase):
         owner = scope["TextOwner"](); owner._advanced_closing = False; owner._schema_config_unavailable = False
         owner._collection_hooks_available = True; owner._generation_active = False; owner._schema_probe_active = False
         owner._advanced_active = False; owner._field_mode = "easy"; owner._generation_run_id = 0
+        owner.json_schema_checkbox = QCheckBox()
         owner.browser = None; owner.editor = None; owner.note_ids = list(range(1, 21))
         owner._selected_note_ids = lambda: owner.note_ids
         owner._temperature_value = lambda: 0.7; owner._confirm_write_risk = lambda *_: True
         owner._model_selection_changed = lambda: True; owner._current_provider_config = lambda: {"model": "model", "chat_endpoint": "https://example.test/chat"}
         owner._service_map = lambda: "openai"; owner._valid_endpoint = lambda *_args, **_kwargs: True
-        owner._set_provider_controls_busy = lambda _busy: None
+        busy_states = []
+        owner._set_provider_controls_busy = busy_states.append
         owner.model_combo = QComboBox(); owner.model_combo.addItem("model")
         owner.prompt_edit = type("Prompt", (), {"toPlainText": lambda _self: "{Source}"})()
         owner.source_field_combo = QComboBox(); owner.source_field_combo.addItem("Text")
@@ -281,6 +284,7 @@ class ActualQtControlsTests(unittest.TestCase):
             self.assertIsNotNone(progress)
             cancel = next(button for button in progress.findChildren(QPushButton) if button.text() == "Cancel")
             QTest.mouseClick(cancel, Qt.MouseButton.LeftButton)
+            scope["print"] = lambda *_a, **_kw: (_ for _ in ()).throw(OSError("terminal unavailable"))
             release.set()
             for _ in range(200):
                 QTest.qWait(5)
@@ -290,6 +294,10 @@ class ActualQtControlsTests(unittest.TestCase):
             self.assertEqual(len(writes), 8)
             self.assertIn("updated 8", summaries[-1])
             self.assertIn("Not sent: 12", summaries[-1])
+            self.assertEqual(owner._generation_failure_count, 0)
+            self.assertFalse(owner._generation_active)
+            self.assertFalse(busy_states[-1])
+            scope.pop("print")
             calls.clear(); writes.clear(); summaries.clear(); reached.clear(); release.clear()
             owner.image_checkbox.setChecked(True)
             owner._extract_image_reference = lambda _text: ("data:image/png;base64,AAAA", None)
@@ -302,6 +310,7 @@ class ActualQtControlsTests(unittest.TestCase):
             progress = next(item for item in owner.findChildren(QProgressDialog) if item.isVisible())
             cancel = next(button for button in progress.findChildren(QPushButton) if button.text() == "Cancel")
             QTest.mouseClick(cancel, Qt.MouseButton.LeftButton)
+            scope["print"] = lambda *_a, **_kw: (_ for _ in ()).throw(OSError("terminal unavailable"))
             release.set()
             for _ in range(200):
                 QTest.qWait(5)
@@ -310,6 +319,9 @@ class ActualQtControlsTests(unittest.TestCase):
             self.assertEqual(len(writes), 8)
             self.assertIn("updated 8", summaries[-1])
             self.assertIn("Not sent: 12", summaries[-1])
+            self.assertEqual(owner._generation_failure_count, 0)
+            self.assertFalse(owner._generation_active)
+            self.assertFalse(busy_states[-1])
         finally:
             release.set()
             if owner._generation_active: owner.thread.quit(); owner.thread.wait(5000)
@@ -553,6 +565,74 @@ class ActualQtControlsTests(unittest.TestCase):
                     if not success and mode != "closed": self.assertTrue(warnings)
                     if success: bodies.append(captured[0])
             self.assertTrue(all(body == bodies[0] for body in bodies))
+
+    def test_schema_probe_reads_real_cross_window_debug_configuration(self):
+        import io, json, tempfile
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from ainotepro.config import manager
+        from ainotepro.config.manager import ConfigManager
+        from ainotepro.core.advanced_batch import BatchRequestGate
+        from ainotepro.services.provider_factory import create_provider
+        from ainotepro.services.text._diagnostics import ProviderRequestError
+        tree = ast.parse(SOURCE)
+        tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
+        method = next(n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name == "_json_schema_toggled")
+        cls = ast.ClassDef(name="SchemaOwner", bases=[], keywords=[], body=[method], decorator_list=[])
+        class Signal:
+            def __init__(self): self.slots = []
+            def connect(self, fn): self.slots.append(fn)
+            def emit(self, *args):
+                for fn in self.slots: fn(*args)
+        class Task:
+            def __init__(self, target):
+                self.target = target; self.finished = Signal(); self.finished_ok = Signal(); self.failed = Signal()
+            def start(self):
+                try: self.finished_ok.emit(self.target())
+                except Exception as exc: self.failed.emit(str(exc))
+                self.finished.emit()
+        class Response:
+            status_code = 200
+            def __init__(self, body): self.body = body
+            def raise_for_status(self): pass
+            def close(self): pass
+            def iter_content(self, chunk_size):
+                token = self.body["response_format"]["json_schema"]["schema"]["properties"]["value"]["enum"][0]
+                answer = json.dumps({"value": token})
+                yield ("data: " + json.dumps({"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]}) + "\n\ndata: [DONE]\n\n").encode()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(manager, "USER_FILES_DIR", tmp), \
+             patch.object(manager, "CONFIG_FILE", str(Path(tmp) / "config.json")), \
+             patch.object(manager, "LEGACY_USER_DATA_DIR", str(Path(tmp) / "missing")):
+            cfg = ConfigManager(); other = ConfigManager()
+            settings = {"chat_endpoint": "https://example.test/chat", "model": "model", "api_key": "synthetic-key"}
+            cfg.set_provider_config("text", "openai", settings)
+            warnings = []; captured = []; output = io.StringIO()
+            scope = {"showWarning": warnings.append, "BatchRequestGate": BatchRequestGate, "AsyncTask": Task,
+                     "ProviderRequestError": ProviderRequestError, "create_provider": create_provider, "_SCHEMA_CHECK_WORKERS": set(),
+                     "json": json, "uuid": SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fixed_nonce"))}
+            exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<schema>", "exec"), scope)
+            owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._schema_check_serial = 0
+            owner.cfg = cfg; owner._service_map = lambda: "openai"; owner._current_provider_config = lambda: dict(settings)
+            owner.json_schema_checkbox = QCheckBox()
+            owner._set_provider_controls_busy = lambda busy: owner.json_schema_checkbox.setEnabled(not busy)
+            def post(_url, **kwargs):
+                captured.append(kwargs["json"]); return Response(kwargs["json"])
+            with patch("ainotepro.services.text.openai_text.requests.post", side_effect=post), redirect_stdout(output):
+                for debug in (False, True, False):
+                    other.set_debug_logging(debug)
+                    owner._json_schema_toggled(True)
+                    self.assertTrue(owner.json_schema_checkbox.isChecked(), warnings)
+                    self.assertTrue(cfg.schema_model_state("openai", settings, "model")[0]["verified"])
+                    other.set_debug_logging(not debug)
+                    self.assertTrue(cfg.schema_model_state("openai", settings, "model")[0]["enabled"])
+                    owner._json_schema_toggled(False)
+                    self.assertFalse(cfg.schema_model_state("openai", settings, "model")[0]["enabled"])
+            self.assertEqual(len(captured), 3)
+            self.assertTrue(all(body == captured[0] for body in captured))
+            self.assertIn("schema_test_fixed_nonce", json.dumps(captured[0]))
+            self.assertEqual(output.getvalue().count("request-body"), 1)
+            self.assertNotIn("synthetic-key", output.getvalue())
 
     def test_stale_probe_cannot_restore_controls_or_save_new_probe(self):
         import json, uuid

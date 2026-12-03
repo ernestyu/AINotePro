@@ -10,6 +10,7 @@ from typing import Any, Callable, Sequence
 from .advanced_text import AdvancedRequest, compile_prompt, parse_response
 from ..services.base import TextResponse
 from ..services.base import remove_think_tags
+from ..services.text._diagnostics import diagnostic_call
 
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
@@ -447,7 +448,7 @@ def generate_batches(
             def register_request():
                 nonlocal first_call, offset, requests_sent, retries, attempts_in_batch, pending_retry_log
                 if pending_retry_log is not None:
-                    print(pending_retry_log + " retry=yes")
+                    registered_retry_logs.append(pending_retry_log + " retry=yes")
                     pending_retry_log = None
                 if first_call:
                     current_ids[:] = [item.snapshot.note_id for item in planned]
@@ -461,6 +462,7 @@ def generate_batches(
                     retries += 1
                 attempts_in_batch += 1
 
+            registered_retry_logs = []
             # Real providers own the gate immediately beside requests.post.
             # Compatibility test doubles use this local registration boundary.
             active_config = dict(config)
@@ -519,9 +521,12 @@ def generate_batches(
                 if category in {"context-or-output-limit", "request-limit", "invalid-request", "auth", "schema-unsupported",
                                 "invalid-model-or-endpoint"}:
                     if request_id:
-                        print(f"[AINotePro] LLM validation id={request_id} requested={len(call_ids)} validated=0 pending={len(call_ids)} retry=no reason={category}")
+                        diagnostic_call(print, f"[AINotePro] LLM validation id={request_id} requested={len(call_ids)} validated=0 pending={len(call_ids)} retry=no reason={category}")
                     stop_reason = category
                     break
+            finally:
+                for retry_log in registered_retry_logs:
+                    diagnostic_call(print, retry_log)
             valid_new = {note_id: fields for note_id, fields in new.items()
                          if note_id in call_ids and note_id not in accepted}
             for item in pending:
@@ -538,7 +543,7 @@ def generate_batches(
                 if retry:
                     pending_retry_log = diagnostic
                 else:
-                    print(diagnostic + " retry=no")
+                    diagnostic_call(print, diagnostic + " retry=no")
             # Cancel never discards the response already fully parsed and
             # validated; it only stops retries and future HTTP attempts.
             if cancel_event.is_set():
@@ -562,7 +567,7 @@ def generate_batches(
                 current_pending = []
                 break
         if pending_retry_log is not None:
-            print(pending_retry_log + " retry=no")
+            diagnostic_call(print, pending_retry_log + " retry=no")
         if stop_reason != "complete":
             break
 

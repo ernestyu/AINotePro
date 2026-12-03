@@ -153,6 +153,16 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(len(tab.finished), 1)
         self.assertEqual(len(_ACTIVE_ADVANCED_COMMITS), 0)
 
+    def test_terminal_failure_does_not_prevent_commit_or_observer(self):
+        note, result = fixture(); col = Collection(note)
+        modules, store = fake_modules(); store.append(col)
+        tab = Tab(); ledger = AdvancedBatchLedger.for_notes([1])
+        with patch.dict(sys.modules, modules), patch("builtins.print", side_effect=OSError("terminal unavailable")):
+            coordinator = AdvancedCommitCoordinator(10, result, ledger, ("Text",), ("Out",), threading.Event(), tab=tab)
+            coordinator.start()
+        self.assertEqual((coordinator.phase, ledger.count("updated"), col.writes, len(tab.finished)), ("SETTLED", 1, 1, 1))
+        self.assertEqual(len(_ACTIVE_ADVANCED_COMMITS), 0)
+
     def test_cancel_while_queued_produces_explicit_prewrite_status(self):
         note, result = fixture()
         col = Collection(note)

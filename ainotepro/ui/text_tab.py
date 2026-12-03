@@ -21,7 +21,7 @@ from aqt.utils import showInfo, showWarning
 
 from ..config.manager import ConfigManager, CONFIG_FILE, USER_FILES_DIR, migrate_legacy_user_data
 from ..services.provider_factory import create_provider
-from ..services.text._diagnostics import ProviderRequestError
+from ..services.text._diagnostics import ProviderRequestError, diagnostic_call
 from ..services.base import clean_html_output, remove_think_tags
 from ..provider_presets import PROVIDER_PRESETS, NO_MODELS_ENDPOINT_PROVIDERS
 from ..core.endpoint_urls import (
@@ -525,7 +525,7 @@ class GenerationWorker(QObject):
                                "Generation complete.")
 
         except Exception:
-            print("[AINotePro] Unhandled error in text generation worker.")
+            diagnostic_call(print, "[AINotePro] Unhandled error in text generation worker.")
             self.finished.emit("An error occurred in the generation worker.")
 
 
@@ -1820,7 +1820,7 @@ class TextTab(QWidget):
             config = self._current_provider_config(provider_key=pv)
             config.pop("provider_key", None)
             if self.cfg.set_provider_config("text", pv, config):
-                print(f"[AINotePro] Saved settings for Text/{pv}")
+                diagnostic_call(print, f"[AINotePro] Saved settings for Text/{pv}")
             return True
         except Exception:
             showWarning("Could not save Text provider settings.")
@@ -1954,6 +1954,13 @@ class TextTab(QWidget):
                 self.cfg.confirm_schema_model_state(provider_key, latest, model, identity, generation)
                 self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(True); self.json_schema_checkbox.blockSignals(False)
             except Exception:
+                try:
+                    state, _ = self.cfg.schema_model_state(provider_key, self._current_provider_config(), model)
+                    self.json_schema_checkbox.blockSignals(True)
+                    self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
+                    self.json_schema_checkbox.blockSignals(False)
+                except Exception:
+                    self._schema_config_unavailable = True
                 showWarning("JSON Schema passed but could not be saved.")
             finally:
                 self._schema_probe_active = False
@@ -2242,6 +2249,9 @@ class TextTab(QWidget):
             self._schema_config_unavailable = True
             showWarning("Could not read the saved JSON Schema setting.")
             return
+        self.json_schema_checkbox.blockSignals(True)
+        self.json_schema_checkbox.setChecked(bool(request_cfg.get("json_schema_enabled")))
+        self.json_schema_checkbox.blockSignals(False)
         if request_cfg.get("json_schema_enabled"):
             request_cfg["json_schema"] = {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"], "additionalProperties": False}
             prompt_tpl += "\nReturn only a JSON object with exactly one string field named content."
@@ -2354,7 +2364,7 @@ class TextTab(QWidget):
             unsent = max(0, len(items) - self._generation_result_count)
             if unsent:
                 summary += f"\nNot sent: {unsent}."
-            print(f"[AINotePro] Text batch complete provider={pv} successful_writes={self._generation_update_count} "
+            diagnostic_call(print, f"[AINotePro] Text batch complete provider={pv} successful_writes={self._generation_update_count} "
                   f"failed={self._generation_failure_count} not_sent={unsent} "
                   f"total_ms={(time.perf_counter() - batch_started) * 1000:.1f}")
             self._generation_active = False
@@ -2447,6 +2457,9 @@ class TextTab(QWidget):
             self._schema_config_unavailable = True
             showWarning("Could not read the saved JSON Schema setting.")
             return
+        self.json_schema_checkbox.blockSignals(True)
+        self.json_schema_checkbox.setChecked(bool(request_cfg.get("json_schema_enabled")))
+        self.json_schema_checkbox.blockSignals(False)
         if (not self._service_map()
                 or not self._valid_endpoint(request_cfg.get("chat_endpoint") or request_cfg.get("base_url", ""), required=True)
                 or not request_cfg["model"]):
@@ -2569,7 +2582,7 @@ class TextTab(QWidget):
             failed = sum(count for status, count in
                          ((status, ledger.count(status)) for status in set(ledger.states.values()))
                          if status not in {"updated", "cancelled", "not-started", "not-submitted"})
-            print(f"[AINotePro] Advanced batch complete provider={getattr(self, '_advanced_provider_key', '')} "
+            diagnostic_call(print, f"[AINotePro] Advanced batch complete provider={getattr(self, '_advanced_provider_key', '')} "
                   f"successful_writes={ledger.count('updated')} failed={failed} cancelled={cancelled} "
                   f"unexecuted={unexecuted} total_ms={(time.perf_counter() - getattr(self, '_advanced_started_at', time.perf_counter())) * 1000:.1f}")
         if self._advanced_closing:
@@ -2673,19 +2686,19 @@ class TextTab(QWidget):
                 self._generation_failure_count += 1
                 result_text = str(result or "").strip() or "empty response"
                 self._generation_failures.append(f"Note {nid}: {result_text}")
-                print(f"[AINotePro] Skipped note {nid}; generation returned no usable content.")
+                diagnostic_call(print, f"[AINotePro] Skipped note {nid}; generation returned no usable content.")
                 return
             editor_note = self._editor_note_for_id(nid)
             note = editor_note or mw.col.get_note(nid)
             update_field_content(note, dst, result)
             self._generation_update_count += 1
             self._generation_success_count += 1
-            print(f"[AINotePro] Updated note {nid} field '{dst}' on main thread.")
-            self._refresh_editor_note(nid)
+            diagnostic_call(print, f"[AINotePro] Updated note {nid} field '{dst}' on main thread.")
+            diagnostic_call(self._refresh_editor_note, nid)
         except Exception as e:
             self._generation_failure_count += 1
             self._generation_failures.append(f"Note {nid}: write failed")
-            print(f"[AINotePro] Failed to update note {nid} field '{dst}': {e}")
+            diagnostic_call(print, f"[AINotePro] Failed to update note {nid} field '{dst}'.")
 
     def _editor_note_for_id(self, nid: int):
         editor = self.editor

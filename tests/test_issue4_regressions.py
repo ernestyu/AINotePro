@@ -33,6 +33,50 @@ from ainotepro.services.base import TextResponse, clean_html_output, remove_thin
 
 
 class DiagnosticRedactionTests(unittest.TestCase):
+    def test_encoded_output_and_overlapping_credentials_are_redacted(self):
+        for secrets, chunks in (([r"test\u00e9key"], ["testé", "key"]),
+                                (["short", "short-long"], ["short", "-long"]),
+                                (['key"part'], ["key", '"part'])):
+            output = io.StringIO()
+            with self.subTest(secrets=secrets), redirect_stdout(output):
+                log = StreamLog("id", secrets)
+                log.feed("reasoning", chunks[0]); log.feed("answer", chunks[1]); log.close()
+            for secret in secrets:
+                self.assertNotIn(secret, output.getvalue())
+            self.assertIn("<redacted-api-key>", output.getvalue())
+
+    def test_structured_error_is_emitted_once_across_category_boundary(self):
+        output = io.StringIO()
+        log = StreamLog("id", 'key"part')
+        chunks = [b'data: {"choices":[{"delta":{"reasoning_content":"key"}}]}\n\n',
+                  b'event: error\ndata: {"message":"\\"part", "count":7, "ok":false}\n\n']
+        with redirect_stdout(output), self.assertRaises(ValueError):
+            try: parse_sse(chunks, "id", log.feed)
+            finally: log.close()
+        self.assertNotIn('key\\"part', output.getvalue())
+        self.assertEqual(output.getvalue().count("count"), 1)
+        self.assertIn("false", output.getvalue())
+
+    def test_error_response_body_read_failure_classifies_transport(self):
+        class ReadTimeout(Exception): pass
+        class ConnectionError(Exception): pass
+        for error, expected in ((ReadTimeout(), "read-timeout"), (ConnectionError(), "network-error")):
+            class Response:
+                status_code = 400
+                @property
+                def content(self): raise error
+            with redirect_stdout(io.StringIO()):
+                result = request_failed("p", "m", "http://example.test", 1, ValueError(), False, Response(), request_id="id")
+            self.assertEqual((result.category, result.http_status, result.request_id), (expected, 400, "id"))
+
+    def test_invalid_debug_config_is_off_and_warns(self):
+        from ainotepro.services.text._diagnostics import debug_enabled
+        for raw in (None, {"text": {"debug_logging": "false"}}, {"text": {"debug_logging": 1}}):
+            output = io.StringIO()
+            with patch.object(ConfigManager, "_read_raw", return_value=raw), redirect_stdout(output):
+                self.assertFalse(debug_enabled({}))
+            self.assertIn("configuration read failed", output.getvalue())
+
     def test_external_usage_and_error_code_do_not_leak_secrets(self):
         out = io.StringIO()
         class ErrorResponse:
@@ -373,6 +417,26 @@ class SchemaBatchParsingTests(unittest.TestCase):
 
 
 class CompatibilityTests(unittest.TestCase):
+    def test_batch_diagnostics_failures_preserve_results_and_request_counts(self):
+        parsed = validate_prompt("{Text} {OUT:Out} Translate.", ["Text"], ["Out"], ["Text", "Out"])
+        batch = [AdvancedRequest(build_snapshot(i, 9, ["Text", "Out"], {"Text": "input", "Out": ""}, ["Text"], ["Out"]), "") for i in range(1, 5)]
+        gate = BatchRequestGate()
+        class Provider:
+            calls = 0
+            def generate_response(self, _prompt, config):
+                self.assert_registered = gate.try_start(config["_request_register"])
+                self.calls += 1
+                ids = config["json_schema"]["properties"]["records"]["items"]["properties"]["note_id"]["enum"]
+                selected = ids[:1] if self.calls == 1 else ids
+                content = json.dumps({"records": [{"note_id": i, "fields": {"Out": "ok"}} for i in selected]})
+                return TextResponse(content, True, "normal", request_id=f"request-{self.calls}")
+        provider = Provider()
+        with patch("builtins.print", side_effect=OSError("terminal unavailable")):
+            result = generate_batches(batch, parsed, 2, provider, {"json_schema_enabled": True}, gate)
+        self.assertEqual((result.accepted_count, result.request_count, result.retry_count), (4, 3, 1))
+        self.assertEqual(provider.calls, 3)
+        self.assertTrue(provider.assert_registered)
+
     class Response:
         def __init__(self, status, data): self.status_code, self.data = status, data
         def raise_for_status(self):
@@ -766,6 +830,24 @@ class SchemaGenerationTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         for item in self.patches: self.addCleanup(item.stop)
         self.config = ConfigManager()
+
+    def test_stale_probe_cannot_override_other_window_off(self):
+        cfg = {"chat_endpoint": "https://example.test/chat", "model": "model"}
+        self.config.set_provider_config("text", "openai", cfg)
+        other = ConfigManager()
+        identity = self.config._schema_endpoint_identity("openai", cfg)
+        old_generation = self.config.schema_generation()
+        other.confirm_schema_model_state("openai", cfg, "model", identity, old_generation)
+        other.set_schema_model_state("openai", cfg, "another", enabled=True, verified=True)
+        other.set_schema_model_state("openai", cfg, "model", enabled=False, verified=False)
+        with self.assertRaises(RuntimeError):
+            self.config.confirm_schema_model_state("openai", cfg, "model", identity, old_generation)
+        self.assertFalse(self.config.schema_model_state("openai", cfg, "model")[0]["enabled"])
+        self.assertTrue(self.config.schema_model_state("openai", cfg, "another")[0]["enabled"])
+        generation = self.config.schema_generation()
+        other.set_debug_logging(True); other.set_debug_logging(False)
+        self.assertEqual(self.config.schema_generation(), generation)
+        self.assertTrue(self.config.schema_model_state("openai", cfg, "another")[0]["enabled"])
 
     def test_a_to_b_to_a_invalidates_probe_across_windows(self):
         a = {"chat_endpoint": "https://example.test/chat?deployment=A", "model": "model"}

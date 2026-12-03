@@ -62,12 +62,49 @@ class StreamLog:
                                      (value, json.dumps(value, ensure_ascii=False)[1:-1],
                                       json.dumps(value, ensure_ascii=True)[1:-1]) if form}, key=len, reverse=True))
         self.pending = []
+        self.encoded_pending = []
 
     def feed(self, category, value):
         if not value:
             return
         if category == "reasoning": self.reasoning_seen = True
         emitted = []
+        if category == "error" and self.pending:
+            try:
+                obj = json.loads(value)
+                def strings(item):
+                    if isinstance(item, str): yield item
+                    elif isinstance(item, dict):
+                        for child in item.values(): yield from strings(child)
+                    elif isinstance(item, list):
+                        for child in item: yield from strings(child)
+                first = next(strings(obj), "")
+                prefix = "".join(char for _, char in self.pending)
+                for secret in self.secrets:
+                    if secret.startswith(prefix) and first.startswith(secret[len(prefix):]) and len(secret) > len(prefix):
+                        remainder = secret[len(prefix):]
+                        def replace_first(item):
+                            if isinstance(item, str):
+                                return "<redacted-api-key>" + item[len(remainder):], True
+                            if isinstance(item, dict):
+                                result = dict(item)
+                                for key, child in item.items():
+                                    result[key], done = replace_first(child)
+                                    if done: return result, True
+                            elif isinstance(item, list):
+                                result = list(item)
+                                for index, child in enumerate(item):
+                                    result[index], done = replace_first(child)
+                                    if done: return result, True
+                            return item, False
+                        obj, replaced = replace_first(obj)
+                        if replaced:
+                            value = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+                            emitted.append((self.pending[0][0], "<redacted-api-key>"))
+                            self.pending.clear()
+                            break
+            except (TypeError, ValueError, RecursionError):
+                pass
         for char in value:
             self.pending.append((category, char))
             self._flush(False, emitted)
@@ -85,7 +122,7 @@ class StreamLog:
         self.closed = True
         emitted = []
         self._flush(True, emitted)
-        self._write(emitted)
+        self._write(emitted, final=True)
         if self.first_event is None and self.started is not None:
             with _LOG_LOCK:
                 print(f"[AINotePro] LLM debug id={self.request_id} first_event_ms=N/A")
@@ -96,6 +133,8 @@ class StreamLog:
     def _flush(self, final, emitted):
         while self.pending:
             text = "".join(char for _category, char in self.pending)
+            if not final and any(len(secret) > len(text) and secret.startswith(text) for secret in self.secrets):
+                break
             match = next((secret for secret in self.secrets if text.startswith(secret)), None)
             if match:
                 category = self.pending[0][0]
@@ -107,16 +146,34 @@ class StreamLog:
             category, char = self.pending.pop(0)
             emitted.append((category, char))
 
-    def _write(self, emitted):
-        grouped = []
+    def _write(self, emitted, final=False):
+        encoded = []
         for category, value in emitted:
-            if grouped and grouped[-1][0] == category:
-                grouped[-1][1].append(value)
-            else:
-                grouped.append((category, [value]))
+            for char in json.dumps(value, ensure_ascii=True)[1:-1]:
+                self.encoded_pending.append((category, char))
+                self._flush_encoded(False, encoded)
+        if final:
+            self._flush_encoded(True, encoded)
+        grouped = []
+        for category, value in encoded:
+            if grouped and grouped[-1][0] == category: grouped[-1][1].append(value)
+            else: grouped.append((category, [value]))
         with _LOG_LOCK:
             for category, values in grouped:
-                print(f"[AINotePro] LLM debug id={self.request_id} {category}={json.dumps(''.join(values), ensure_ascii=True)}")
+                print(f'[AINotePro] LLM debug id={self.request_id} {category}="{"".join(values)}"')
+
+    def _flush_encoded(self, final, emitted):
+        while self.encoded_pending:
+            text = "".join(char for _, char in self.encoded_pending)
+            if not final and any(len(secret) > len(text) and secret.startswith(text) for secret in self.secrets):
+                break
+            match = next((secret for secret in self.secrets if text.startswith(secret)), None)
+            if match:
+                category = self.encoded_pending[0][0]
+                del self.encoded_pending[:len(match)]
+                emitted.append((category, "<redacted-api-key>"))
+            else:
+                emitted.append(self.encoded_pending.pop(0))
 
 
 def safe_url(url: str) -> str:
@@ -152,12 +209,10 @@ def debug_enabled(config: dict) -> bool:
     """Read the authoritative flag at HTTP-start time, never an env override."""
     try:
         # Import lazily: ConfigManager itself imports Text-adjacent modules.
-        from ...config.manager import ConfigManager, _CONFIG_LOCK
-        with _CONFIG_LOCK:
-            raw = ConfigManager._read_raw()
-        return bool(isinstance(raw, dict) and raw.get("text", {}).get("debug_logging", False))
+        from ...config.manager import ConfigManager
+        return ConfigManager.read_debug_logging()
     except Exception:
-        print("[AINotePro] Debug configuration read failed; detailed logging is disabled.")
+        diagnostic_call(print, "[AINotePro] Debug configuration read failed; detailed logging is disabled.")
         return False
 
 
@@ -419,8 +474,10 @@ def request_failed(provider: str, model: str, url: str, started: float,
                 except (ValueError, TypeError, UnicodeError): error_body = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
             else:
                 error_body = response.json()
-        except Exception:
+        except Exception as read_exc:
             error_body = None
+            if status not in (401, 403, 404) and not (status is not None and status >= 500):
+                exc = read_exc
     code = _structured_error_code(error_body)
     if log is not None and inspect_response and error_body is not None:
         from ._protocol import _log_error

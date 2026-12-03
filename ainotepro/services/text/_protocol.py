@@ -22,16 +22,6 @@ def _log_error(value, on_fragment):
         if isinstance(value, str):
             on_fragment("error", value)
         else:
-            # Feed decoded values before the encoded object so redaction can
-            # span a previous reasoning/answer fragment and an error value.
-            def strings(item):
-                if isinstance(item, str):
-                    on_fragment("error", item)
-                elif isinstance(item, dict):
-                    for child in item.values(): strings(child)
-                elif isinstance(item, list):
-                    for child in item: strings(child)
-            strings(value)
             on_fragment("error", json.dumps(value, ensure_ascii=False, separators=(",", ":")))
     except Exception:
         # Error rendering is diagnostic only; never output a raw fallback.

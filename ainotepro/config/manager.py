@@ -433,6 +433,7 @@ class ConfigManager:
             states = text.setdefault("schema_models", {})
             states[key] = {"provider": str(provider_name), "endpoint": identity,
                            "model": str(model), "enabled": bool(enabled), "verified": bool(verified)}
+            text["schema_generation"] = int(text.get("schema_generation", 0)) + 1
         self._replace_raw(update)
         return key
 
@@ -460,13 +461,24 @@ class ConfigManager:
             key = hashlib.sha256((str(provider_name) + "\0" + expected_identity + "\0" + str(model)).encode()).hexdigest()
             text.setdefault("schema_models", {})[key] = {"provider": str(provider_name), "endpoint": expected_identity,
                 "model": str(model), "enabled": True, "verified": True}
+            text["schema_generation"] = int(text.get("schema_generation", 0)) + 1
         self._replace_raw(update)
 
     @staticmethod
     def read_debug_logging() -> bool:
-        with _CONFIG_LOCK:
-            raw = ConfigManager._read_raw()
-            return bool(isinstance(raw, dict) and raw.get("text", {}).get("debug_logging", False))
+        try:
+            with _CONFIG_LOCK:
+                raw = ConfigManager._read_raw()
+                if not isinstance(raw, dict) or not isinstance(raw.get("text", {}), dict):
+                    raise ValueError("Invalid debug configuration")
+                value = raw.get("text", {}).get("debug_logging", False)
+                if type(value) is not bool:
+                    raise ValueError("Invalid debug configuration")
+                return value
+        except Exception:
+            try: print("[AINotePro] Debug configuration read failed; detailed logging is disabled.")
+            except Exception: pass
+            return False
 
     def set_debug_logging(self, enabled: bool) -> None:
         self._replace_raw(lambda raw: raw.setdefault("text", {}).__setitem__("debug_logging", bool(enabled)))
