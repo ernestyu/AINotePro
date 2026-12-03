@@ -72,37 +72,39 @@ class StreamLog:
         if category == "error" and self.pending:
             try:
                 obj = json.loads(value)
-                def strings(item):
-                    if isinstance(item, str): yield item
-                    elif isinstance(item, dict):
-                        for child in item.values(): yield from strings(child)
-                    elif isinstance(item, list):
-                        for child in item: yield from strings(child)
-                first = next(strings(obj), "")
                 prefix = "".join(char for _, char in self.pending)
-                for secret in self.secrets:
-                    if secret.startswith(prefix) and first.startswith(secret[len(prefix):]) and len(secret) > len(prefix):
-                        remainder = secret[len(prefix):]
-                        def replace_first(item):
-                            if isinstance(item, str):
-                                return "<redacted-api-key>" + item[len(remainder):], True
-                            if isinstance(item, dict):
-                                result = dict(item)
-                                for key, child in item.items():
-                                    result[key], done = replace_first(child)
-                                    if done: return result, True
-                            elif isinstance(item, list):
-                                result = list(item)
-                                for index, child in enumerate(item):
-                                    result[index], done = replace_first(child)
-                                    if done: return result, True
-                            return item, False
-                        obj, replaced = replace_first(obj)
-                        if replaced:
-                            value = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-                            emitted.append((self.pending[0][0], "<redacted-api-key>"))
-                            self.pending.clear()
-                            break
+                suffixes = [secret[len(prefix):] for secret in self.secrets
+                            if secret.startswith(prefix) and len(secret) > len(prefix)]
+                suffix_pattern = re.compile("|".join(re.escape(suffix) for suffix in suffixes)) if suffixes else None
+                def redact_values(item):
+                    if isinstance(item, str):
+                        original = item
+                        if suffix_pattern:
+                            item = suffix_pattern.sub("<redacted-api-key>", item)
+                        return item, item != original
+                    if isinstance(item, dict):
+                        result = {}; changed = False
+                        for key, child in item.items():
+                            clean_key, key_changed = redact_values(key)
+                            unique_key = clean_key
+                            index = 2
+                            while unique_key in result:
+                                unique_key = f"{clean_key}#{index}"; index += 1
+                            result[unique_key], done = redact_values(child)
+                            changed |= done or key_changed
+                        return result, changed
+                    if isinstance(item, list):
+                        result = []; changed = False
+                        for child in item:
+                            cleaned, done = redact_values(child)
+                            result.append(cleaned); changed |= done
+                        return result, changed
+                    return item, False
+                redacted, replaced = redact_values(obj)
+                if replaced:
+                    value = json.dumps(redacted, ensure_ascii=False, separators=(",", ":"))
+                    emitted.append((self.pending[0][0], "<redacted-api-key>"))
+                    self.pending.clear()
             except (TypeError, ValueError, RecursionError):
                 pass
         for char in value:
@@ -149,8 +151,8 @@ class StreamLog:
     def _write(self, emitted, final=False):
         encoded = []
         for category, value in emitted:
-            for char in json.dumps(value, ensure_ascii=True)[1:-1]:
-                self.encoded_pending.append((category, char))
+            for char in value:
+                self.encoded_pending.append((category, char, json.dumps(char, ensure_ascii=True)[1:-1]))
                 self._flush_encoded(False, encoded)
         if final:
             self._flush_encoded(True, encoded)
@@ -160,20 +162,33 @@ class StreamLog:
             else: grouped.append((category, [value]))
         with _LOG_LOCK:
             for category, values in grouped:
-                print(f'[AINotePro] LLM debug id={self.request_id} {category}="{"".join(values)}"')
+                print(f"[AINotePro] LLM debug id={self.request_id} {category}={json.dumps(''.join(values), ensure_ascii=True)}")
 
     def _flush_encoded(self, final, emitted):
         while self.encoded_pending:
-            text = "".join(char for _, char in self.encoded_pending)
-            if not final and any(len(secret) > len(text) and secret.startswith(text) for secret in self.secrets):
+            text = "".join(unit for _, _, unit in self.encoded_pending)
+            matches = [(text.find(secret), len(secret)) for secret in self.secrets if secret in text]
+            first = min((pos for pos, _ in matches), default=len(text))
+            partial = len(text)
+            if not final:
+                for secret in self.secrets:
+                    for size in range(1, min(len(secret) - 1, len(text)) + 1):
+                        if text.endswith(secret[:size]): partial = min(partial, len(text) - size)
+                first = min(first, partial)
+            category, char, unit = self.encoded_pending[0]
+            if first >= len(unit):
+                self.encoded_pending.pop(0); emitted.append((category, char)); continue
+            covering = [(pos, length) for pos, length in matches if pos < len(unit)]
+            if not covering:
                 break
-            match = next((secret for secret in self.secrets if text.startswith(secret)), None)
-            if match:
-                category = self.encoded_pending[0][0]
-                del self.encoded_pending[:len(match)]
-                emitted.append((category, "<redacted-api-key>"))
-            else:
-                emitted.append(self.encoded_pending.pop(0))
+            start = min(pos for pos, _ in covering)
+            if partial <= start:
+                break
+            end = max(pos + length for pos, length in covering if pos == start)
+            consumed = 0
+            while self.encoded_pending and consumed < end:
+                consumed += len(self.encoded_pending.pop(0)[2])
+            emitted.append((category, "<redacted-api-key>"))
 
 
 def safe_url(url: str) -> str:

@@ -33,6 +33,76 @@ from ainotepro.services.base import TextResponse, clean_html_output, remove_thin
 
 
 class DiagnosticRedactionTests(unittest.TestCase):
+    @staticmethod
+    def _text_log_values(output):
+        import re
+        values = []
+        for line in output.splitlines():
+            match = re.search(r' (reasoning|answer|error)=(".*")$', line)
+            if match:
+                values.append((match.group(1), json.loads(match.group(2))))
+        return values
+
+    def test_encoded_redaction_preserves_valid_json_escape_units(self):
+        for chunks in (("\n", "z"), ("\nabc123",)):
+            output = io.StringIO()
+            with self.subTest(chunks=chunks), redirect_stdout(output):
+                log = StreamLog("id", "nabc123")
+                for chunk in chunks: log.feed("answer", chunk)
+                log.close()
+            values = self._text_log_values(output.getvalue())
+            self.assertTrue(values)
+            self.assertNotIn("nabc123", output.getvalue())
+            if chunks == ("\n", "z"):
+                self.assertEqual("".join(text for _, text in values), "\nz")
+            else:
+                self.assertIn("<redacted-api-key>", "".join(text for _, text in values))
+
+    def test_text_log_fragments_round_trip_unicode_and_escapes(self):
+        output = io.StringIO(); expected = 'line\nquote " slash \\ unicode é中'
+        with redirect_stdout(output):
+            log = StreamLog("id", [r"test\u00e9key", "short", "short-long"])
+            for char in expected: log.feed("answer", char)
+            log.close()
+        self.assertEqual("".join(value for _, value in self._text_log_values(output.getvalue())), expected)
+        self.assertNotIn(r"test\u00e9key", output.getvalue())
+
+    def test_encoded_secret_and_pending_prefix_flush_have_valid_json(self):
+        for secret, chunks in ((r"test\u00e9key", [("answer", "testékey")]),
+                               ('key"part', [("reasoning", "key"), ("answer", '"part')]),
+                               ("back\\slash", [("answer", "back\\"), ("error", "slash")])):
+            output = io.StringIO()
+            with self.subTest(secret=secret), redirect_stdout(output):
+                log = StreamLog("id", secret)
+                try:
+                    for category, chunk in chunks: log.feed(category, chunk)
+                    raise RuntimeError("synthetic disconnect")
+                except RuntimeError:
+                    log.close()
+            entries = self._text_log_values(output.getvalue())
+            self.assertTrue(entries)
+            self.assertNotIn(secret, output.getvalue())
+            self.assertIn("<redacted-api-key>", "".join(text for _, text in entries))
+
+    def test_structured_error_redaction_is_independent_of_field_order(self):
+        for error in ({"code": "internal_error", "message": "abcdef", "count": 3, "retry": False, "detail": None},
+                      {"message": "abcdef", "code": "internal_error", "count": 3, "retry": False, "detail": None},
+                      {"error": {"code": "internal_error", "message": "abcdef"}, "count": 3, "retry": False, "detail": None}):
+            output = io.StringIO()
+            with self.subTest(error=error), redirect_stdout(output):
+                log = StreamLog("id", "sk-abcdef")
+                log.feed("reasoning", "sk-")
+                log.feed("error", json.dumps(error))
+                log.close()
+            entries = self._text_log_values(output.getvalue())
+            self.assertNotIn("sk-", "".join(value for _, value in entries))
+            serialized = "".join(value for category, value in entries if category == "error")
+            logged = json.loads(serialized)
+            self.assertEqual((logged["count"], logged["retry"], logged["detail"]), (3, False, None))
+            inner = logged.get("error", logged)
+            self.assertEqual(inner["code"], "internal_error")
+            self.assertEqual(inner["message"], "<redacted-api-key>")
+
     def test_encoded_output_and_overlapping_credentials_are_redacted(self):
         for secrets, chunks in (([r"test\u00e9key"], ["testé", "key"]),
                                 (["short", "short-long"], ["short", "-long"]),

@@ -2181,15 +2181,15 @@ class TextTab(QWidget):
             showWarning("Select a provider before checking."); return
         _base_url, model, _temp = cfg.get("chat_endpoint") or cfg["base_url"], cfg["model"], cfg["temperature"]
         st = "text"; pv = self._service_map()
-        print(f"[AINotePro] Check clicked. service={pv}, model={model}")
+        diagnostic_call(print, f"[AINotePro] Check clicked. service={pv}, model={model}")
         provider = create_provider(st, pv, cfg)
         try:
             content = provider.generate("hello", cfg)
-            print("[AINotePro] Check OK. Got response length:", len(content or ""))
+            diagnostic_call(print, "[AINotePro] Check OK. Got response length:", len(content or ""))
             self._save_current_provider_config()
             showInfo(f"Test result:\n{content[:200]}")
         except Exception:
-            print("[AINotePro] Check failed; see terminal diagnostics.")
+            diagnostic_call(print, "[AINotePro] Check failed; see terminal diagnostics.")
             showWarning("Test failed; see terminal diagnostics.")
 
     # Public slot called by parent dialog

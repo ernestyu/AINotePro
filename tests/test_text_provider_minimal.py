@@ -136,6 +136,43 @@ class TextProviderMinimalTests(unittest.TestCase):
                     OpenAITextProvider(key).list_models(config)
                 get.assert_not_called()
 
+    def test_check_model_survives_terminal_failure_on_success_and_error(self):
+        from ainotepro.services.text._diagnostics import diagnostic_call
+        source = (Path(__file__).resolve().parents[1] / "ainotepro/ui/text_tab.py").read_text(encoding="utf-8-sig")
+        tab = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
+        method = next(n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name == "_test_model")
+        module = ast.Module(body=[ast.ClassDef(name="Tab", bases=[], keywords=[], body=[method], decorator_list=[])], type_ignores=[])
+        info = []; warnings = []; calls = []
+        class Provider:
+            def generate(self, prompt, cfg):
+                calls.append((prompt, cfg))
+                if len(calls) == 2: raise ValueError("failure")
+                return "model result"
+        scope = {"diagnostic_call": diagnostic_call, "print": lambda *_a, **_kw: (_ for _ in ()).throw(OSError()),
+                 "create_provider": lambda *_: Provider(), "showInfo": info.append, "showWarning": warnings.append}
+        exec(compile(ast.fix_missing_locations(module), "<model check>", "exec"), scope)
+        owner = scope["Tab"](); owner._model_selection_changed = lambda: True
+        owner._current_provider_config = lambda: {"base_url": "https://example.test", "model": "model", "temperature": .7}
+        owner._service_map = lambda: "openai"; saved = []
+        owner._save_current_provider_config = lambda: saved.append(True)
+        owner._test_model(); owner._test_model()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(saved, [True])
+        self.assertEqual(info, ["Test result:\nmodel result"])
+        self.assertEqual(warnings, ["Test failed; see terminal diagnostics."])
+
+    def test_undo_checkpoint_failure_survives_terminal_failure(self):
+        from ainotepro.services.text._diagnostics import diagnostic_call
+        source = (Path(__file__).resolve().parents[1] / "ainotepro/core/utils.py").read_text()
+        method = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "create_undo_checkpoint")
+        calls = []
+        def checkpoint(label): calls.append(label); raise RuntimeError("failed")
+        scope = {"mw": type("MW", (), {"checkpoint": staticmethod(checkpoint)})(), "diagnostic_call": diagnostic_call,
+                 "print": lambda *_a, **_kw: (_ for _ in ()).throw(OSError())}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])), "<checkpoint>", "exec"), scope)
+        self.assertIsNone(scope["create_undo_checkpoint"]("synthetic"))
+        self.assertEqual(calls, ["synthetic"])
+
     def test_old_cloud_base_url_keeps_refresh_enabled_and_uses_legacy_models_route(self):
         source = (Path(__file__).resolve().parents[1] / "ainotepro/ui/text_tab.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(source)
