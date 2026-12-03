@@ -6,19 +6,19 @@ DEFAULTS = {
             "base_url": "https://api.openai.com",
             "api_key": "",
             "model": "gpt-4o-mini",
-            "temperature": 0.7,
+            "temperature": 0.5,
         },
         "deepseek": {
             "base_url": "https://api.deepseek.com",
             "api_key": "",
             "model": "deepseek-chat",
-            "temperature": 0.7,
+            "temperature": 0.5,
         },
         "ollama": {
             "base_url": "http://localhost:11434",
             "api_key": "ollama",
             "model": "llama3",
-            "temperature": 0.7,
+            "temperature": 0.5,
         },
         "prompts": {
             "Default": "Translate the following text to English: {Source Field}"

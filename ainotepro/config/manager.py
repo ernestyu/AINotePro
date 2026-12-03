@@ -500,10 +500,10 @@ class ConfigManager:
                 # Keep the server chosen by the user; the request adapter derives
                 # both /v1 routes from it.
                 current["model"] = defaults["model"]
-                current["temperature"] = 0.7
+                current["temperature"] = defaults["temperature"]
             else:  # Ollama
                 current["model"] = defaults["model"]
-                current["temperature"] = 0.7
+                current["temperature"] = defaults["temperature"]
             current["api_key"] = api_key
             if previous_identity != self._schema_endpoint_identity(provider_name, current):
                 text["schema_generation"] = int(text.get("schema_generation", 0)) + 1

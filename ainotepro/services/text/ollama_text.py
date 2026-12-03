@@ -105,7 +105,7 @@ class OllamaTextProvider(TextProvider):
             if callable(close): close()
 
     def generate_response(self, prompt: str, config: Dict) -> TextResponse:
-        body = {"model": (config or {}).get("model") or "llama3", "messages": [{"role": "user", "content": prompt}], "stream": True, "options": {"temperature": (config or {}).get("temperature", .7)}}
+        body = {"model": (config or {}).get("model") or "llama3", "messages": [{"role": "user", "content": prompt}], "stream": True, "options": {"temperature": (config or {}).get("temperature", .5)}}
         if (config or {}).get("json_schema"): body["format"] = config["json_schema"]
         self._apply_reasoning(body, config)
         return self._with_fallback(self._native, f"{self._base(config)}/api/chat", body, config)
@@ -142,12 +142,12 @@ class OllamaTextProvider(TextProvider):
     def generate_image_response(self, image_url: str, prompt: str, config: Dict) -> TextResponse:
         base = self._base(config)
         if image_url.startswith("data:image/") and ";base64," in image_url:
-            body = {"model": (config or {}).get("model") or "llava", "messages": [{"role": "user", "content": prompt, "images": [image_url.split(";base64,", 1)[1]]}], "stream": True, "options": {"temperature": (config or {}).get("temperature", .7)}}
+            body = {"model": (config or {}).get("model") or "llava", "messages": [{"role": "user", "content": prompt, "images": [image_url.split(";base64,", 1)[1]]}], "stream": True, "options": {"temperature": (config or {}).get("temperature", .5)}}
             if (config or {}).get("json_schema"): body["format"] = config["json_schema"]
             self._apply_reasoning(body, config)
             result = self._with_fallback(self._native, f"{base}/api/chat", body, config, vision=True)
         else:
-            body = {"model": (config or {}).get("model") or "llava", "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_url}}]}], "stream": True, "temperature": (config or {}).get("temperature", .7)}
+            body = {"model": (config or {}).get("model") or "llava", "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_url}}]}], "stream": True, "temperature": (config or {}).get("temperature", .5)}
             if (config or {}).get("json_schema"): body["response_format"] = {"type": "json_schema", "json_schema": {"name": "ainotepro_output", "strict": True, "schema": config["json_schema"]}}
             self._apply_reasoning(body, config); result = self._with_fallback(self._openai_vision, base + "/v1/chat/completions", body, config)
         return result

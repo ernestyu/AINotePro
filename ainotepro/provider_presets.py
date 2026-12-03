@@ -27,7 +27,7 @@ NO_MODELS_ENDPOINT_PROVIDERS = frozenset({"anthropic", "zhipu"})
 def default_provider_config(key: str):
     label, _group, chat, model = PROVIDER_PRESETS[key]
     if key == "ollama":
-        return {"base_url": chat, "api_key": "ollama", "model": model, "temperature": 0.7}
+        return {"base_url": chat, "api_key": "ollama", "model": model, "temperature": 0.5}
     return {"base_url": chat.rsplit("/v1/chat/completions", 1)[0] if "/v1/chat/completions" in chat else chat.rsplit("/chat/completions", 1)[0],
             "chat_endpoint": chat, "api_key": "", "model": model,
-            "temperature": 0.7}
+            "temperature": 0.5}

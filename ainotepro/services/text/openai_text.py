@@ -133,14 +133,14 @@ class OpenAITextProvider(TextProvider):
             config.pop("_fallback_from", None)
 
     def generate_response(self, prompt: str, config: Dict) -> TextResponse:
-        body = {"model": (config or {}).get("model") or "gpt-4o-mini", "temperature": (config or {}).get("temperature", .7), "messages": [{"role": "user", "content": prompt}]}
+        body = {"model": (config or {}).get("model") or "gpt-4o-mini", "temperature": (config or {}).get("temperature", .5), "messages": [{"role": "user", "content": prompt}]}
         if (config or {}).get("json_schema"):
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "ainotepro_output", "strict": True, "schema": config["json_schema"]}}
         self._apply_reasoning(body, config)
         return self._response(body, config)
 
     def generate_image_response(self, image_url: str, prompt: str, config: Dict) -> TextResponse:
-        body = {"model": (config or {}).get("model") or "gpt-4o-mini", "temperature": (config or {}).get("temperature", .7), "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_url}}]}]}
+        body = {"model": (config or {}).get("model") or "gpt-4o-mini", "temperature": (config or {}).get("temperature", .5), "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_url}}]}]}
         if (config or {}).get("json_schema"):
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "ainotepro_output", "strict": True, "schema": config["json_schema"]}}
         self._apply_reasoning(body, config)

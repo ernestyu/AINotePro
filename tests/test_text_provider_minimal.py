@@ -70,6 +70,21 @@ class TextProviderMinimalTests(unittest.TestCase):
         for removed in ("together", "perplexity", "lmstudio", "localai", "custom_providers"):
             self.assertNotIn(removed, raw["text"])
 
+    def test_conservative_defaults_and_existing_preferences_are_preserved(self):
+        cfg = manager.ConfigManager()
+        raw = self.raw()["text"]
+        self.assertEqual(raw["advanced_batch_size"], 1)
+        self.assertEqual(raw["schema_models"], {})
+        for key in PROVIDER_PRESETS:
+            self.assertEqual(raw[key]["temperature"], 0.5)
+            self.assertFalse(raw[key].get("reasoning_by_model"))
+        cfg.set_provider_config("text", "openai", {"temperature": 0.9, "reasoning_by_model": {"custom": "high"}, "model": "custom"})
+        cfg.update_text_fields({"advanced_batch_size": 5})
+        reopened = manager.ConfigManager()
+        self.assertEqual(reopened.get_provider_config("text", "openai")["temperature"], 0.9)
+        self.assertEqual(reopened.get_provider_config("text", "openai")["reasoning_by_model"], {"custom": "high"})
+        self.assertEqual(reopened.get_all()["text"]["advanced_batch_size"], 5)
+
     def test_legacy_models_urls_are_pruned_without_touching_chat_credentials_or_prompts(self):
         defaults = manager._get_default_config()
         raw = {"text": {"provider": "openai", "prompts": {"Keep": "unchanged"},
@@ -473,7 +488,7 @@ class TextProviderMinimalTests(unittest.TestCase):
         self.assertEqual(raw["deepseek"]["api_key"], "keep")
         self.assertEqual(raw["deepseek"]["chat_endpoint"], PROVIDER_PRESETS["deepseek"][2])
         self.assertNotIn("models_endpoint", raw["deepseek"])
-        self.assertEqual(raw["deepseek"]["temperature"], 0.7)
+        self.assertEqual(raw["deepseek"]["temperature"], 0.5)
         self.assertNotIn("reasoning_by_model", raw["deepseek"])
         self.assertEqual(raw["openai"]["model"], "untouched")
         cfg.set_provider_config("text", "anthropic", {"models_endpoint": "https://private/models"})
@@ -485,7 +500,7 @@ class TextProviderMinimalTests(unittest.TestCase):
         vllm = self.raw()["text"]["vllm"]
         self.assertEqual(vllm["base_url"], "http://server-b:9000")
         self.assertEqual(vllm["api_key"], "local-key")
-        self.assertEqual(vllm["temperature"], 0.7)
+        self.assertEqual(vllm["temperature"], 0.5)
         self.assertNotIn("reasoning_by_model", vllm)
 
     def test_factory_has_no_removed_or_custom_routes(self):

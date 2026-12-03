@@ -686,9 +686,9 @@ class TextTab(QWidget):
         grid.addWidget(api_wrap, 1, 1, 1, 3)
         grid.addWidget(QLabel("<b>Temperature:</b>"), 1, 4)
         self.temperature_edit = QLineEdit()
-        self.temperature_edit.setText("0.70")
+        self.temperature_edit.setText("0.50")
         self.temperature_edit.setFixedWidth(48)
-        self.temperature_edit.setToolTip("Sampling temperature. Default: 0.70")
+        self.temperature_edit.setToolTip("Sampling temperature. Default: 0.50")
         grid.addWidget(self.temperature_edit, 1, 5)
 
         # Row 2: Model + actions
@@ -1809,7 +1809,7 @@ class TextTab(QWidget):
         try:
             value = float(self.temperature_edit.text().strip())
         except Exception:
-            value = 0.7
+            value = 0.5
         return max(0.0, min(value, 2.0))
 
     def _save_current_provider_config(self, provider_key: Optional[str] = None) -> bool:
@@ -2013,11 +2013,11 @@ class TextTab(QWidget):
             self.base_url_edit.setPlaceholderText("http://server:port" if local else "https://api.example.com/v1/chat/completions")
             self.api_key_edit.setText(cfg.get("api_key", ""))
             self.model_combo.setEditText(cfg.get("model", ""))
-            temp = cfg.get("temperature", 0.7)
+            temp = cfg.get("temperature", 0.5)
             try:
                 temp = float(temp)
             except Exception:
-                temp = 0.7
+                temp = 0.5
             self.temperature_edit.setText(f"{temp:.2f}")
             stored = cfg.get("reasoning_by_model", {})
             self._reasoning_by_model = dict(stored) if isinstance(stored, dict) else {}
@@ -2432,7 +2432,7 @@ class TextTab(QWidget):
             parsed, snapshots = preflight_requests(records, sources, destinations, prompt,
                                                    records[0]["field_names"])
         except Exception as exc:
-            # Zero provider calls, writes, undo checkpoints, and config saves.
+            # Zero provider calls, writes, or config saves.
             showWarning(str(exc))
             return
         overwrites = [f"Note {snapshot.note_id}: {name}" for snapshot in snapshots
