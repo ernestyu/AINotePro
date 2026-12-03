@@ -508,7 +508,7 @@ class GenerationWorker(QObject):
                     # failed generation and must not consume progress.
                     if getattr(exc, "category", "") == "cancelled" and not started["value"]:
                         break
-                    fatal_request_error = getattr(exc, "category", "") in {"vision-unsupported", "schema-unsupported", "auth", "invalid-model-or-endpoint"}
+                    fatal_request_error = getattr(exc, "category", "") in {"vision-unsupported", "schema-unsupported", "auth", "invalid-model-or-endpoint", "request-limit", "invalid-request"}
                     detail = getattr(exc, "safe_summary", None)
                     result = f"[Error] {detail}" if isinstance(detail, str) else "[Error] Generation failed; see terminal diagnostics."
                 # A cancel after this request started may not discard it.
@@ -1801,6 +1801,7 @@ class TextTab(QWidget):
         elif self._stored_chat_endpoint or displayed_chat != self._shown_chat_endpoint:
             config["chat_endpoint"] = displayed_chat
         state, _state_key = self.cfg.schema_model_state(key, config, model)
+        self._schema_config_unavailable = False
         config["json_schema_enabled"] = bool(state.get("enabled") and state.get("verified"))
         return config
 
@@ -1855,6 +1856,7 @@ class TextTab(QWidget):
             self.json_schema_checkbox.blockSignals(False)
             showWarning("Could not read the saved JSON Schema setting.")
             return False
+        self._schema_config_unavailable = False
         self.json_schema_checkbox.blockSignals(True)
         self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
         self.json_schema_checkbox.blockSignals(False)
@@ -1912,6 +1914,8 @@ class TextTab(QWidget):
                 response = create_provider("text", provider_key, {}).generate_response('Return {"value":"hello"}.', {**cfg, "json_schema": schema, "_request_gate": probe_gate})
             except ProviderRequestError as exc:
                 return exc.category
+            except Exception:
+                return "probe-start-failed"
             def unique_pairs(items):
                 result = {}
                 for name, item in items:
@@ -1919,10 +1923,15 @@ class TextTab(QWidget):
                         raise ValueError("duplicate key")
                     result[name] = item
                 return result
-            value = json.loads(response.content, object_pairs_hook=unique_pairs,
-                               parse_constant=lambda _v: (_ for _ in ()).throw(ValueError("constant")))
-            if not response.protocol_complete or response.finish not in {"normal", "unknown"} or not isinstance(value, dict) or set(value) != {"value"} or value["value"] != token:
-                raise ValueError("Schema response did not match the requested value")
+            try:
+                value = json.loads(response.content, object_pairs_hook=unique_pairs,
+                                   parse_constant=lambda _v: (_ for _ in ()).throw(ValueError("constant")))
+                if not response.protocol_complete or response.finish not in {"normal", "unknown"}:
+                    return "protocol-error"
+                if not isinstance(value, dict) or set(value) != {"value"} or value["value"] != token:
+                    return "constraint-validation"
+            except (ValueError, TypeError, RecursionError):
+                return "constraint-validation"
             return "ok"
         task = AsyncTask(check); self._schema_check_task = task
         _SCHEMA_CHECK_WORKERS.add(task)
@@ -1931,7 +1940,14 @@ class TextTab(QWidget):
             if serial != self._schema_check_serial or self._advanced_closing: return
             try:
                 if value != "ok":
-                    showWarning(f"JSON Schema check failed ({value}); it remains Off.")
+                    messages = {"schema-unsupported": "The endpoint does not support JSON Schema.",
+                                "auth": "Authentication or permission failed.",
+                                "cancelled": "The check was cancelled before a request started.",
+                                "protocol-error": "The streaming response was incomplete or invalid.",
+                                "constraint-validation": "The model response did not satisfy the Schema constraint.",
+                                "connect-timeout": "The connection timed out.", "read-timeout": "The response timed out.",
+                                "network-error": "The network request failed.", "probe-start-failed": "The capability check could not start."}
+                    showWarning(messages.get(value, "The model request failed.") + " JSON Schema remains Off.")
                     return
                 latest = self._current_provider_config()
                 if self._service_map() != provider_key or latest.get("model") != model: return
@@ -1945,8 +1961,15 @@ class TextTab(QWidget):
         def failed(_message):
             if serial == self._schema_check_serial and not self._advanced_closing:
                 self._schema_probe_active = False
-                self._set_provider_controls_busy(False); showWarning("JSON Schema response failed constraint validation; it remains Off.")
-        task.finished_ok.connect(okay); task.failed.connect(failed); task.start()
+                self._set_provider_controls_busy(False); showWarning("The JSON Schema check could not start; it remains Off.")
+        task.finished_ok.connect(okay); task.failed.connect(failed)
+        try:
+            task.start()
+        except Exception:
+            _SCHEMA_CHECK_WORKERS.discard(task)
+            self._schema_probe_active = False
+            self._set_provider_controls_busy(False)
+            showWarning("The JSON Schema check could not start; it remains Off.")
 
     def _populate_provider_cfg(self, *_):
         if self._provider_switching:
@@ -2168,8 +2191,15 @@ class TextTab(QWidget):
             showWarning("This window is no longer connected to an active collection.")
             return
         if getattr(self, "_schema_config_unavailable", False):
-            showWarning("Saved provider settings are unavailable; resolve the Endpoint before generating.")
-            return
+            try:
+                recovered = self._current_provider_config()
+                self._schema_config_unavailable = False
+                self.json_schema_checkbox.blockSignals(True)
+                self.json_schema_checkbox.setChecked(bool(recovered.get("json_schema_enabled")))
+                self.json_schema_checkbox.blockSignals(False)
+            except Exception:
+                showWarning("Saved provider settings are unavailable; restore the configuration before generating.")
+                return
         if not self._collection_hooks_available:
             showWarning("Collection lifecycle protection is unavailable; text generation cannot safely write results.")
             return

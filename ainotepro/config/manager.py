@@ -413,9 +413,17 @@ class ConfigManager:
         identity = self._schema_endpoint_identity(provider_name, provider_cfg)
         key = hashlib.sha256((str(provider_name) + "\0" + identity + "\0" + str(model)).encode()).hexdigest()
         with _CONFIG_LOCK:
-            raw = self._read_raw() or {}
-            value = raw.get("text", {}).get("schema_models", {}).get(key, {})
-            return dict(value) if isinstance(value, dict) else {"enabled": False, "verified": False}, key
+            raw = self._read_raw()
+            if raw is None: raise ValueError("Configuration file disappeared")
+            text = raw.get("text")
+            if not isinstance(text, dict): raise ValueError("Invalid Text configuration")
+            states = text.get("schema_models", {})
+            if not isinstance(states, dict): raise ValueError("Invalid Schema configuration")
+            value = states.get(key, {})
+            if not isinstance(value, dict): raise ValueError("Invalid Schema model state")
+            if any(name in value and type(value[name]) is not bool for name in ("enabled", "verified")):
+                raise ValueError("Invalid Schema model state")
+            return dict(value) if value else {"enabled": False, "verified": False}, key
 
     def set_schema_model_state(self, provider_name, provider_cfg, model, *, enabled, verified):
         identity = self._schema_endpoint_identity(provider_name, provider_cfg)
@@ -430,8 +438,13 @@ class ConfigManager:
 
     def schema_generation(self):
         with _CONFIG_LOCK:
-            raw = self._read_raw() or {}
-            return int(raw.get("text", {}).get("schema_generation", 0))
+            raw = self._read_raw()
+            if raw is None: raise ValueError("Configuration file disappeared")
+            text = raw.get("text")
+            if not isinstance(text, dict): raise ValueError("Invalid Text configuration")
+            generation = text.get("schema_generation", 0)
+            if type(generation) is not int or generation < 0: raise ValueError("Invalid Schema generation")
+            return generation
 
     def confirm_schema_model_state(self, provider_name, provider_cfg, model, expected_identity, expected_generation):
         """Atomically enable only if the tested endpoint is still current."""

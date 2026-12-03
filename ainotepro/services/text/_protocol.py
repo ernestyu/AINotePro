@@ -8,18 +8,34 @@ from typing import Any, Iterable
 from ..base import TextResponse
 
 
+class StreamServiceError(ValueError):
+    """A service error event; untrusted details stay out of exception text."""
+    def __init__(self, value):
+        super().__init__("Streaming service error")
+        self.error_body = value
+
+
 def _log_error(value, on_fragment):
-    """Feed decoded strings before log encoding, including nested error data."""
+    """Preserve complete error structure in the redacted log stream."""
     if on_fragment is None: return
-    if isinstance(value, str):
-        on_fragment("error", value)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _log_error(item, on_fragment)
-        for key in value:
-            _log_error(key, on_fragment)
-    elif isinstance(value, list):
-        for item in value: _log_error(item, on_fragment)
+    try:
+        if isinstance(value, str):
+            on_fragment("error", value)
+        else:
+            # Feed decoded values before the encoded object so redaction can
+            # span a previous reasoning/answer fragment and an error value.
+            def strings(item):
+                if isinstance(item, str):
+                    on_fragment("error", item)
+                elif isinstance(item, dict):
+                    for child in item.values(): strings(child)
+                elif isinstance(item, list):
+                    for child in item: strings(child)
+            strings(value)
+            on_fragment("error", json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    except Exception:
+        # Error rendering is diagnostic only; never output a raw fallback.
+        pass
 
 
 def _finish(value: Any) -> str:
@@ -71,7 +87,7 @@ def parse_sse(chunks: Iterable[Any], request_id: str = "", on_fragment=None, on_
             except (TypeError, ValueError):
                 error = data
             _log_error(error, on_fragment)
-            raise ValueError("SSE service error")
+            raise StreamServiceError(error)
         if data == "[DONE]":
             done = True
             return
@@ -83,7 +99,7 @@ def parse_sse(chunks: Iterable[Any], request_id: str = "", on_fragment=None, on_
             raise ValueError("Invalid SSE event")
         if "error" in obj and obj["error"] is not None:
             _log_error(obj["error"], on_fragment)
-            raise ValueError("SSE service error")
+            raise StreamServiceError(obj["error"])
         if isinstance(obj.get("usage"), dict):
             usage = obj["usage"]
         choices = obj.get("choices")
@@ -167,7 +183,7 @@ def parse_ndjson(chunks: Iterable[Any], request_id: str = "", on_fragment=None, 
                     raise ValueError("Invalid NDJSON event")
                 if "error" in obj and obj["error"] is not None:
                     _log_error(obj["error"], on_fragment)
-                    raise ValueError("NDJSON service error")
+                    raise StreamServiceError(obj["error"])
                 message = obj.get("message")
                 if message is not None and not isinstance(message, dict): raise ValueError("Invalid NDJSON message")
                 message = message or {}

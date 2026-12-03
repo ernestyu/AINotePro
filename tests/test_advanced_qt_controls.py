@@ -214,6 +214,107 @@ class ActualQtControlsTests(unittest.TestCase):
             thread.quit()
             thread.wait(5000)
 
+    def test_real_text_tab_callbacks_receive_inflight_cancel_result_on_main_thread(self):
+        import threading, time
+        from types import SimpleNamespace
+        from PyQt6.QtWidgets import QProgressDialog, QPushButton
+        from ainotepro.core.advanced_batch import BatchRequestGate
+        from ainotepro.services.base import TextResponse, clean_html_output, remove_think_tags
+        tree = ast.parse(SOURCE)
+        tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
+        wanted = {"on_generate_text", "_apply_generated_text_result", "_is_generation_failure",
+                  "_editor_note_for_id", "_refresh_editor_note"}
+        methods = [n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+        owner_node = ast.ClassDef(name="TextOwner", bases=[ast.Name(id="QDialog", ctx=ast.Load())], keywords=[], body=methods, decorator_list=[])
+        worker_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "GenerationWorker")
+        reached = threading.Event(); release = threading.Event(); calls = []; writes = []; summaries = []; workers = set()
+        class Collection:
+            def __init__(self): self.notes = {i: {"Text": f"input-{i}", "Out": ""} for i in range(1, 21)}
+            def get_note(self, nid):
+                self.assert_main()
+                return self.notes[nid]
+            def assert_main(self):
+                if QThread.currentThread() != QApplication.instance().thread(): raise AssertionError("Collection accessed off main thread")
+        col = Collection(); mw = SimpleNamespace(col=col, reset=lambda: col.assert_main())
+        class Provider:
+            def generate_response(self, _prompt, cfg):
+                if not cfg["_request_gate"].try_start(cfg["_request_register"]): raise AssertionError("unexpected gate rejection")
+                calls.append(QThread.currentThread())
+                if len(calls) == 8:
+                    reached.set()
+                    if not release.wait(5): raise AssertionError("test release timed out")
+                return TextResponse("answer", True, "normal")
+            def generate_image_response(self, _image, prompt, cfg):
+                return self.generate_response(prompt, cfg)
+        def update(note, field, value):
+            col.assert_main(); note[field] = value; writes.append(value)
+        scope = {"QObject": QObject, "QDialog": QDialog, "QThread": QThread, "pyqtSignal": pyqtSignal,
+                 "QProgressDialog": QProgressDialog, "Qt": Qt, "Dict": dict, "Any": object, "Optional": __import__("typing").Optional,
+                 "BatchRequestGate": BatchRequestGate, "_ADVANCED_THREADS": workers, "mw": mw, "time": time,
+                 "clean_html_output": clean_html_output, "remove_think_tags": remove_think_tags,
+                 "create_provider": lambda *_: Provider(), "validate_batch_note_types": lambda *_: None,
+                 "create_undo_checkpoint": lambda *_: col.assert_main(), "update_field_content": update,
+                 "showWarning": lambda text: summaries.append("warning:" + text), "showInfo": summaries.append}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[worker_node, owner_node], type_ignores=[])), "<production callbacks>", "exec"), scope)
+        scope["GenerationWorker"] = scope["GenerationWorker"]
+        owner = scope["TextOwner"](); owner._advanced_closing = False; owner._schema_config_unavailable = False
+        owner._collection_hooks_available = True; owner._generation_active = False; owner._schema_probe_active = False
+        owner._advanced_active = False; owner._field_mode = "easy"; owner._generation_run_id = 0
+        owner.browser = None; owner.editor = None; owner.note_ids = list(range(1, 21))
+        owner._selected_note_ids = lambda: owner.note_ids
+        owner._temperature_value = lambda: 0.7; owner._confirm_write_risk = lambda *_: True
+        owner._model_selection_changed = lambda: True; owner._current_provider_config = lambda: {"model": "model", "chat_endpoint": "https://example.test/chat"}
+        owner._service_map = lambda: "openai"; owner._valid_endpoint = lambda *_args, **_kwargs: True
+        owner._set_provider_controls_busy = lambda _busy: None
+        owner.model_combo = QComboBox(); owner.model_combo.addItem("model")
+        owner.prompt_edit = type("Prompt", (), {"toPlainText": lambda _self: "{Source}"})()
+        owner.source_field_combo = QComboBox(); owner.source_field_combo.addItem("Text")
+        owner.destination_field_combo = QComboBox(); owner.destination_field_combo.addItem("Out")
+        owner.image_checkbox = QCheckBox(); owner.image_checkbox.setChecked(False)
+        try:
+            owner.on_generate_text()
+            for _ in range(200):
+                QTest.qWait(5)
+                if reached.is_set(): break
+            self.assertTrue(reached.is_set())
+            progress = owner.findChild(QProgressDialog)
+            self.assertIsNotNone(progress)
+            cancel = next(button for button in progress.findChildren(QPushButton) if button.text() == "Cancel")
+            QTest.mouseClick(cancel, Qt.MouseButton.LeftButton)
+            release.set()
+            for _ in range(200):
+                QTest.qWait(5)
+                if summaries: break
+            self.assertEqual(len(calls), 8)
+            self.assertTrue(all(thread != QApplication.instance().thread() for thread in calls))
+            self.assertEqual(len(writes), 8)
+            self.assertIn("updated 8", summaries[-1])
+            self.assertIn("Not sent: 12", summaries[-1])
+            calls.clear(); writes.clear(); summaries.clear(); reached.clear(); release.clear()
+            owner.image_checkbox.setChecked(True)
+            owner._extract_image_reference = lambda _text: ("data:image/png;base64,AAAA", None)
+            owner._html_to_prompt_text = lambda text: text
+            owner.on_generate_text()
+            for _ in range(200):
+                QTest.qWait(5)
+                if reached.is_set(): break
+            self.assertTrue(reached.is_set())
+            progress = next(item for item in owner.findChildren(QProgressDialog) if item.isVisible())
+            cancel = next(button for button in progress.findChildren(QPushButton) if button.text() == "Cancel")
+            QTest.mouseClick(cancel, Qt.MouseButton.LeftButton)
+            release.set()
+            for _ in range(200):
+                QTest.qWait(5)
+                if summaries: break
+            self.assertEqual(len(calls), 8)
+            self.assertEqual(len(writes), 8)
+            self.assertIn("updated 8", summaries[-1])
+            self.assertIn("Not sent: 12", summaries[-1])
+        finally:
+            release.set()
+            if owner._generation_active: owner.thread.quit(); owner.thread.wait(5000)
+            owner.close(); owner.deleteLater()
+
     def test_endpoint_save_updates_real_schema_checkbox(self):
         tree = ast.parse(SOURCE)
         tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
@@ -288,6 +389,11 @@ class ActualQtControlsTests(unittest.TestCase):
         self.assertTrue(owner._schema_config_unavailable)
         self.assertFalse(owner.json_schema_checkbox.isChecked())
         self.assertTrue(warnings)
+        owner.cfg.schema_model_state = lambda *_: ({"enabled": True, "verified": True}, "key")
+        owner._save_current_provider_config = lambda: True
+        self.assertTrue(owner._model_selection_changed())
+        self.assertFalse(owner._schema_config_unavailable)
+        self.assertTrue(owner.json_schema_checkbox.isChecked())
 
     def test_schema_toggle_read_failures_restore_safe_control(self):
         tree = ast.parse(SOURCE)
@@ -360,6 +466,93 @@ class ActualQtControlsTests(unittest.TestCase):
                 self.assertEqual(bool(saved), mode == "success")
                 self.assertEqual(owner.json_schema_checkbox.isChecked(), mode == "success")
                 self.assertFalse(workers)
+
+    def test_schema_probe_uses_real_provider_with_debug_and_diagnostic_faults(self):
+        import json, io
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from ainotepro.core.advanced_batch import BatchRequestGate
+        from ainotepro.services.provider_factory import create_provider
+        from ainotepro.services.text._diagnostics import ProviderRequestError
+        tree = ast.parse(SOURCE)
+        tab = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
+        method = next(n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name == "_json_schema_toggled")
+        cls = ast.ClassDef(name="SchemaOwner", bases=[], keywords=[], body=[method], decorator_list=[])
+        class Signal:
+            def __init__(self): self.slots = []
+            def connect(self, slot): self.slots.append(slot)
+            def emit(self, *args):
+                for slot in self.slots: slot(*args)
+        class Task:
+            def __init__(self, target):
+                self.target = target; self.finished = Signal(); self.finished_ok = Signal(); self.failed = Signal()
+            def start(self):
+                if mode == "cancelled": owner._schema_probe_gate.set()
+                try: self.finished_ok.emit(self.target())
+                except Exception as exc: self.failed.emit(str(exc))
+                self.finished.emit()
+        class Config:
+            def __init__(self): self.saved = []
+            def _schema_endpoint_identity(self, *_): return "identity"
+            def schema_generation(self): return 1
+            def confirm_schema_model_state(self, *_):
+                if mode == "save_failure": raise OSError("save failed")
+                self.saved.append(True)
+        class Response:
+            status_code = 200
+            def __init__(self, body, native): self.body, self.native = body, native
+            def raise_for_status(self): pass
+            def close(self): pass
+            def iter_content(self, chunk_size):
+                schema = self.body["format"] if self.native else self.body["response_format"]["json_schema"]["schema"]
+                answer = json.dumps({"value": "wrong" if mode == "wrong_nonce" else schema["properties"]["value"]["enum"][0]})
+                if mode == "unsupported":
+                    error = json.dumps({"error": {"code": "schema_unsupported"}})
+                    yield ((error + "\n") if self.native else ("data: " + error + "\n\n")).encode()
+                    return
+                if self.native:
+                    yield (json.dumps({"message": {"content": answer}, "done": True, "done_reason": "stop"}) + "\n").encode()
+                else:
+                    yield ("data: " + json.dumps({"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]}) + "\n\ndata: [DONE]\n\n").encode()
+        for provider in ("llama_cpp", "ollama"):
+            bodies = []
+            for mode in ("off", "on", "off", "body_failure", "init_failure", "stream_failure", "finish_failure", "wrong_nonce", "unsupported", "save_failure", "cancelled", "closed"):
+                with self.subTest(provider=provider, mode=mode):
+                    warnings = []; cfg = Config(); captured = []
+                    owner_scope = {"showWarning": warnings.append, "BatchRequestGate": BatchRequestGate, "AsyncTask": Task,
+                        "ProviderRequestError": ProviderRequestError, "create_provider": create_provider, "_SCHEMA_CHECK_WORKERS": set(),
+                        "json": json, "uuid": SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fixed_nonce"))}
+                    exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<schema>", "exec"), owner_scope)
+                    owner = owner_scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._schema_check_serial = 0
+                    owner.cfg = cfg; owner._service_map = lambda: provider
+                    owner._current_provider_config = lambda: {"provider_key": provider, "base_url": "http://example.test", "model": "model", "api_key": "secret"}
+                    owner.json_schema_checkbox = QCheckBox()
+                    owner._set_provider_controls_busy = lambda busy: owner.json_schema_checkbox.setEnabled(not busy)
+                    def post(_url, **kwargs):
+                        captured.append(kwargs["json"])
+                        if mode == "closed": owner._advanced_closing = True
+                        return Response(kwargs["json"], provider == "ollama")
+                    target = "ainotepro.services.text.ollama_text.requests.post" if provider == "ollama" else "ainotepro.services.text.openai_text.requests.post"
+                    fault = {"body_failure": "redacted_body", "init_failure": "StreamLog", "stream_failure": "StreamLog.feed", "finish_failure": "request_finished"}.get(mode)
+                    log = io.StringIO()
+                    with patch("ainotepro.services.text._diagnostics.debug_enabled", return_value=mode != "off"), patch(target, side_effect=post), redirect_stdout(log):
+                        if fault:
+                            fault_target = (target.rsplit(".requests.post", 1)[0] + ".request_finished" if fault == "request_finished"
+                                            else "ainotepro.services.text._diagnostics." + fault)
+                            with patch(fault_target, side_effect=RuntimeError("SECRET raw")):
+                                owner._json_schema_toggled(True)
+                        else:
+                            owner._json_schema_toggled(True)
+                    self.assertEqual(len(captured), 0 if mode == "cancelled" else 1)
+                    self.assertNotIn("SECRET raw", log.getvalue())
+                    self.assertNotIn("secret", log.getvalue())
+                    success = mode not in {"wrong_nonce", "unsupported", "save_failure", "cancelled", "closed"}
+                    self.assertEqual(owner.json_schema_checkbox.isChecked(), success, warnings)
+                    self.assertEqual(cfg.saved, [True] if success else [])
+                    if not success and mode != "closed": self.assertTrue(warnings)
+                    if success: bodies.append(captured[0])
+            self.assertTrue(all(body == bodies[0] for body in bodies))
 
     def test_stale_probe_cannot_restore_controls_or_save_new_probe(self):
         import json, uuid

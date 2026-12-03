@@ -13,6 +13,41 @@ from urllib.parse import urlsplit, urlunsplit, parse_qsl, unquote
 _LOG_LOCK = threading.Lock()
 
 
+def diagnostic_call(function, *args, default=None, **kwargs):
+    """Diagnostics must never change request or response semantics.
+
+    Do not print exception text: it can contain prompts or credentials. If
+    output itself is broken, even the fixed warning must be best-effort.
+    """
+    try:
+        return function(*args, **kwargs)
+    except Exception:
+        try:
+            print("[AINotePro] Diagnostic output failed; continuing without that diagnostic.")
+        except Exception:
+            pass
+        return default
+
+
+class SafeStreamLog:
+    """Disable an individual log after any redaction/output failure."""
+    def __init__(self, request_id, secrets, started, *, streaming):
+        self.log = diagnostic_call(StreamLog, request_id, secrets, started, streaming=streaming)
+
+    def _invoke(self, method, *args):
+        if self.log is None:
+            return
+        try:
+            getattr(self.log, method)(*args)
+        except Exception:
+            self.log = None
+            diagnostic_call(print, "[AINotePro] Diagnostic stream disabled after an output failure.")
+
+    def feed(self, category, value): self._invoke("feed", category, value)
+    def event(self): self._invoke("event")
+    def close(self): self._invoke("close")
+
+
 class StreamLog:
     """Redact secrets across event categories before emitting log fragments."""
     def __init__(self, request_id, secret, started=None, *, streaming=True):
@@ -201,6 +236,8 @@ def request_started(provider: str, model: str, method: str, url: str, config: di
     safe_model = _safe_metadata(model, config.get("_log_secrets", ()))
     print(f"[AINotePro] LLM request start id={request_id} provider={provider} model={safe_model} method={method} "
           f"url={_safe_metadata(safe_url(url), config.get('_log_secrets', ()))} started_at={stamp}")
+    if config.get("_fallback_from"):
+        print(f"[AINotePro] LLM compatibility fallback id={request_id} previous_id={config['_fallback_from']} started=yes")
     if debug:
         print(f"[AINotePro] LLM debug id={request_id} request-dispatch t={started:.6f}")
         temperature = body.get("temperature", (body.get("options") or {}).get("temperature", "server_default"))
@@ -278,16 +315,16 @@ _VISION_UNSUPPORTED_CODES = frozenset({
 })
 _STREAM_UNSUPPORTED_CODES = frozenset({"stream_unsupported", "stream_not_supported", "unsupported_stream"})
 _SCHEMA_UNSUPPORTED_CODES = frozenset({"json_schema_unsupported", "schema_unsupported", "response_format_unsupported"})
+_INVALID_REQUEST_CODES = frozenset({"invalid_request_error", "invalid_parameter", "invalid_parameter_error", "invalid_request", "unsupported_parameter"})
 
 
-def _vision_input_rejected(response: Any, code: str) -> bool:
+def _vision_input_rejected(body: Any, code: str) -> bool:
     """Classify explicit server vision errors; never expose untrusted messages."""
     if code in _VISION_UNSUPPORTED_CODES:
         return True
-    if response is None:
+    if body is None:
         return False
     try:
-        body = response.json()
         if not isinstance(body, dict):
             return False
         error = body.get("error", body)
@@ -313,12 +350,11 @@ def _vision_input_rejected(response: Any, code: str) -> bool:
 
 
 
-def _structured_error_code(response: Any) -> str:
+def _structured_error_code(body: Any) -> str:
     """Only bounded, syntactically safe structured codes are admissible."""
-    if response is None:
+    if body is None:
         return ""
     try:
-        body = response.json()
         if not isinstance(body, dict):
             return ""
         obj = body.get("error")
@@ -342,7 +378,9 @@ def _failure_category(exc: Exception, status: int | None, code: str) -> str:
     if code in _SCHEMA_UNSUPPORTED_CODES:
         return "schema-unsupported"
     if code in _LIMIT_CODES:
-        return "context-or-output-limit"
+        return "request-limit"
+    if code in _INVALID_REQUEST_CODES:
+        return "invalid-request"
     if code in _MODEL_CODES or status == 404:
         return "invalid-model-or-endpoint"
     if status in (408, 425, 429) or (status is not None and 500 <= status < 600):
@@ -371,20 +409,28 @@ def request_failed(provider: str, model: str, url: str, started: float,
         status = getattr(getattr(exc, "response", None), "status_code", None)
     if not isinstance(status, int):
         status = None
-    code = _structured_error_code(response) if inspect_response else ""
-    if log is not None and inspect_response and response is not None:
+    from ._protocol import StreamServiceError
+    error_body = exc.error_body if isinstance(exc, StreamServiceError) else None
+    if inspect_response and response is not None:
         try:
-            from ._protocol import _log_error
-            _log_error(response.json(), log.feed)
-        except (ValueError, TypeError, AttributeError):
-            try:
-                log.feed("error", str(response.text))
-            except Exception:
-                log.feed("error", "<unavailable error response>")
+            if hasattr(type(response), "content"):
+                raw = response.content
+                try: error_body = json.loads(raw)
+                except (ValueError, TypeError, UnicodeError): error_body = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+            else:
+                error_body = response.json()
+        except Exception:
+            error_body = None
+    code = _structured_error_code(error_body)
+    if log is not None and inspect_response and error_body is not None:
+        from ._protocol import _log_error
+        diagnostic_call(_log_error, error_body, log.feed)
     if log is not None:
-        log.close()
+        diagnostic_call(log.close)
     category = _failure_category(exc, status, code)
-    if vision and inspect_response and category != "auth" and _vision_input_rejected(response, code):
+    if category == "unknown" and (status is None or status < 400) and isinstance(exc, ValueError):
+        category = "protocol-error"
+    if vision and category != "auth" and _vision_input_rejected(error_body, code):
         category = "vision-unsupported"
     status_part = f"HTTP {status}" if status is not None else type(exc).__name__
     if type(exc).__name__ == "ConnectTimeout":
@@ -397,10 +443,12 @@ def request_failed(provider: str, model: str, url: str, started: float,
     # Never interpolate an untrusted service message, endpoint query,
     # credentials, request prompt, or model-generated content.
     summary = f"{category}: {status_part}{code_part}"[:160]
-    print(f"[AINotePro] LLM request failed provider={provider} model={_safe_metadata(model, secrets)} "
-          f"id={request_id or 'N/A'} url={_safe_metadata(safe_url(url), secrets)} error={summary} total_ms={elapsed * 1000:.1f}")
+    def report_failure():
+        print(f"[AINotePro] LLM request failed provider={provider} model={_safe_metadata(model, secrets)} "
+              f"id={request_id or 'N/A'} url={_safe_metadata(safe_url(url), secrets)} error={summary} total_ms={elapsed * 1000:.1f}")
+    diagnostic_call(report_failure)
     if debug:
-        print(f"[AINotePro] LLM debug id={request_id or 'N/A'} failure-after-dispatch total_ms={elapsed * 1000:.1f}")
+        diagnostic_call(print, f"[AINotePro] LLM debug id={request_id or 'N/A'} failure-after-dispatch total_ms={elapsed * 1000:.1f}")
     failure = ProviderRequestError(category, status, code, summary)
     failure.request_id = request_id
     return failure

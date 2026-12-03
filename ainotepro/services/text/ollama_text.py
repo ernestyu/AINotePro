@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from typing import Dict
+import time
+import uuid
 import requests
 
 from ..base import TextProvider, TextResponse, clean_html_output, remove_think_tags
-from ._diagnostics import ProviderRequestError, StreamLog, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
+from ._diagnostics import ProviderRequestError, SafeStreamLog, diagnostic_call, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
 from ._protocol import parse_ndjson, parse_sse, _finish
 
 
@@ -25,13 +27,14 @@ class OllamaTextProvider(TextProvider):
     def _native(self, url, body, config, *, vision=False) -> TextResponse:
         if not start_gate(config):
             raise ProviderRequestError("cancelled", None, "", "Generation was cancelled before request start.")
-        model = body["model"]; started, debug = request_started("ollama", model, "POST", url, config, body)
-        log = StreamLog(config.get("_request_id", ""), config.get("_log_secrets", ()), started, streaming=bool(body.get("stream", True))) if debug else None
+        model = body["model"]; config["_request_id"] = uuid.uuid4().hex
+        started, debug = diagnostic_call(request_started, "ollama", model, "POST", url, config, body, default=(time.perf_counter(), False))
+        log = diagnostic_call(SafeStreamLog, config.get("_request_id", ""), config.get("_log_secrets", ()), started, streaming=bool(body.get("stream", True))) if debug else None
         response = None
         try:
             streaming = bool(body.get("stream", True))
             response = requests.post(url, json=body, stream=streaming, timeout=(15, 300 if streaming else 900))
-            elapsed = request_http_returned(started, response, debug, config.get("_request_id", "N/A")); response.raise_for_status()
+            elapsed = diagnostic_call(request_http_returned, started, response, debug, config.get("_request_id", "N/A"), default=time.perf_counter() - started); response.raise_for_status()
             if streaming and hasattr(response, "iter_content"):
                 result = parse_ndjson(response.iter_content(chunk_size=1), str((config or {}).get("_request_id", "")), log.feed if log else None, log.event if log else None)
             else:
@@ -52,7 +55,7 @@ class OllamaTextProvider(TextProvider):
             if not result.protocol_complete: raise ValueError("Streaming protocol ended without done")
             if log:
                 log.close(); log = None
-            request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish, finish_reason=result.finish_reason)
+            diagnostic_call(request_finished, "ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish, finish_reason=result.finish_reason)
             return result
         except Exception as exc:
             raise request_failed("ollama", model, url, started, exc, debug, response, vision=vision,
@@ -66,11 +69,12 @@ class OllamaTextProvider(TextProvider):
     def _openai_vision(self, url, body, config) -> TextResponse:
         # The historical visual fallback is an OpenAI wire protocol, not NDJSON.
         if not start_gate(config): raise ProviderRequestError("cancelled", None, "", "Generation was cancelled before request start.")
-        model = body["model"]; started, debug = request_started("ollama", model, "POST", url, config, body); response = None
-        log = StreamLog(config.get("_request_id", ""), config.get("_log_secrets", ()), started, streaming=bool(body.get("stream", True))) if debug else None
+        model = body["model"]; config["_request_id"] = uuid.uuid4().hex
+        started, debug = diagnostic_call(request_started, "ollama", model, "POST", url, config, body, default=(time.perf_counter(), False)); response = None
+        log = diagnostic_call(SafeStreamLog, config.get("_request_id", ""), config.get("_log_secrets", ()), started, streaming=bool(body.get("stream", True))) if debug else None
         try:
             streaming = bool(body.get("stream", True))
-            response = requests.post(url, json=body, stream=streaming, timeout=(15, 300 if streaming else 900)); elapsed = request_http_returned(started, response, debug, config.get("_request_id", "N/A")); response.raise_for_status()
+            response = requests.post(url, json=body, stream=streaming, timeout=(15, 300 if streaming else 900)); elapsed = diagnostic_call(request_http_returned, started, response, debug, config.get("_request_id", "N/A"), default=time.perf_counter() - started); response.raise_for_status()
             if streaming and hasattr(response, "iter_content"):
                 result = parse_sse(response.iter_content(chunk_size=1), str((config or {}).get("_request_id", "")), log.feed if log else None, log.event if log else None)
             else:
@@ -89,7 +93,7 @@ class OllamaTextProvider(TextProvider):
             if not result.protocol_complete: raise ValueError("Streaming protocol ended without [DONE]")
             if log:
                 log.close(); log = None
-            request_finished("ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish, finish_reason=result.finish_reason)
+            diagnostic_call(request_finished, "ollama", model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish, finish_reason=result.finish_reason)
             return result
         except Exception as exc:
             raise request_failed("ollama", model, url, started, exc, debug, response, vision=True,
@@ -111,11 +115,22 @@ class OllamaTextProvider(TextProvider):
             return call(url, body, config, **kwargs)
         except ProviderRequestError as exc:
             if exc.category != "stream-unsupported":
+                diagnostic_call(print, f"[AINotePro] LLM compatibility decision previous_id={getattr(exc, 'request_id', '') or 'N/A'} category={exc.category} allowed=no")
                 raise
+            previous_id = getattr(exc, "request_id", "")
+        diagnostic_call(print, f"[AINotePro] LLM compatibility decision previous_id={previous_id or 'N/A'} category=stream-unsupported allowed=yes")
         fallback = dict(body)
         fallback["stream"] = False
         config.pop("_request_id", None)
-        return call(url, fallback, config, **kwargs)
+        config["_fallback_from"] = previous_id
+        try:
+            return call(url, fallback, config, **kwargs)
+        except ProviderRequestError as exc:
+            if exc.category == "cancelled":
+                diagnostic_call(print, f"[AINotePro] LLM compatibility fallback previous_id={previous_id or 'N/A'} started=no reason=cancelled")
+            raise
+        finally:
+            config.pop("_fallback_from", None)
 
     def generate(self, prompt: str, config: Dict) -> str:
         response = self.generate_response(prompt, config)

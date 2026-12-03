@@ -375,7 +375,7 @@ def parse_batch_response(response: str, pending_ids: Sequence[int],
 
 def _safe_error(exc: Exception) -> tuple[str, str]:
     category = getattr(exc, "category", "unknown")
-    if category not in {"context-or-output-limit", "auth", "schema-unsupported",
+    if category not in {"context-or-output-limit", "request-limit", "invalid-request", "auth", "schema-unsupported",
                         "invalid-model-or-endpoint", "retryable", "connect-timeout", "read-timeout", "network-error", "unknown"}:
         category = "unknown"
     detail = getattr(exc, "safe_summary", None)
@@ -516,7 +516,7 @@ def generate_batches(
                 failure_category = category
                 request_id = getattr(exc, "request_id", "")
                 safe_error = detail
-                if category in {"context-or-output-limit", "auth", "schema-unsupported",
+                if category in {"context-or-output-limit", "request-limit", "invalid-request", "auth", "schema-unsupported",
                                 "invalid-model-or-endpoint"}:
                     if request_id:
                         print(f"[AINotePro] LLM validation id={request_id} requested={len(call_ids)} validated=0 pending={len(call_ids)} retry=no reason={category}")

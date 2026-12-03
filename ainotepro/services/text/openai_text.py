@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from typing import Dict, List
+import time
+import uuid
 import requests
 
 from ...core.endpoint_urls import legacy_chat_endpoint, local_chat_endpoint, models_endpoint_from_chat, normalize_local_server_address
 from ...provider_presets import NO_MODELS_ENDPOINT_PROVIDERS
 from ..base import TextProvider, TextResponse, clean_html_output, remove_think_tags
-from ._diagnostics import ProviderRequestError, StreamLog, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
+from ._diagnostics import ProviderRequestError, SafeStreamLog, diagnostic_call, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
 from ._protocol import parse_sse, _finish
 
 
@@ -62,13 +64,14 @@ class OpenAITextProvider(TextProvider):
         model = body["model"]
         if not start_gate(config):
             raise ProviderRequestError("cancelled", None, "", "Generation was cancelled before request start.")
-        started, debug = request_started(self.name, model, "POST", url, config, body)
-        log = StreamLog(config.get("_request_id", ""), config.get("_log_secrets", ()), started, streaming=stream) if debug else None
+        config["_request_id"] = uuid.uuid4().hex
+        started, debug = diagnostic_call(request_started, self.name, model, "POST", url, config, body, default=(time.perf_counter(), False))
+        log = diagnostic_call(SafeStreamLog, config.get("_request_id", ""), config.get("_log_secrets", ()), started, streaming=stream) if debug else None
         response = None
         try:
             response = requests.post(url, json=body, headers=self._headers(config), stream=stream,
                                      timeout=(15, 300 if stream else 900))
-            elapsed = request_http_returned(started, response, debug, config.get("_request_id", "N/A"))
+            elapsed = diagnostic_call(request_http_returned, started, response, debug, config.get("_request_id", "N/A"), default=time.perf_counter() - started)
             response.raise_for_status()
             if stream and hasattr(response, "iter_content"):
                 result = parse_sse(response.iter_content(chunk_size=1), str((config or {}).get("_request_id", "")), log.feed if log else None, log.event if log else None)
@@ -95,7 +98,7 @@ class OpenAITextProvider(TextProvider):
                 raise ValueError("Streaming protocol ended without [DONE]")
             if log:
                 log.close(); log = None
-            request_finished(self.name, model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish, finish_reason=result.finish_reason)
+            diagnostic_call(request_finished, self.name, model, url, response, started, elapsed, result.content, {"usage": result.usage}, debug, config=config, reasoning=result.reasoning, finish=result.finish, finish_reason=result.finish_reason)
             return result
         except Exception as exc:
             raise request_failed(self.name, model, url, started, exc, debug, response, vision=vision,
@@ -113,10 +116,21 @@ class OpenAITextProvider(TextProvider):
         except ProviderRequestError as exc:
             # This is intentionally narrower than a generic 400 fallback.
             if exc.category != "stream-unsupported":
+                diagnostic_call(print, f"[AINotePro] LLM compatibility decision previous_id={getattr(exc, 'request_id', '') or 'N/A'} category={exc.category} allowed=no")
                 raise
+            previous_id = getattr(exc, "request_id", "")
+        diagnostic_call(print, f"[AINotePro] LLM compatibility decision previous_id={previous_id or 'N/A'} category=stream-unsupported allowed=yes")
         fallback = dict(body); fallback["stream"] = False
         config.pop("_request_id", None)
-        return self._post(self._chat_endpoint(config), fallback, config, stream=False, vision=vision)
+        config["_fallback_from"] = previous_id
+        try:
+            return self._post(self._chat_endpoint(config), fallback, config, stream=False, vision=vision)
+        except ProviderRequestError as exc:
+            if exc.category == "cancelled":
+                diagnostic_call(print, f"[AINotePro] LLM compatibility fallback previous_id={previous_id or 'N/A'} started=no reason=cancelled")
+            raise
+        finally:
+            config.pop("_fallback_from", None)
 
     def generate_response(self, prompt: str, config: Dict) -> TextResponse:
         body = {"model": (config or {}).get("model") or "gpt-4o-mini", "temperature": (config or {}).get("temperature", .7), "messages": [{"role": "user", "content": prompt}]}

@@ -12,7 +12,7 @@ import threading
 from ..core.advanced_commit import commit_validated_results
 
 _ACTIVE_ADVANCED_COMMITS: set["AdvancedCommitCoordinator"] = set()
-_CONTEXT_HELP = "超出模型上下文或输出限制时，请减小 Batch Size。"
+_CONTEXT_HELP = "请求因上下文或参数限制被拒绝时，请检查模型设置或减小 Batch Size。"
 
 
 def _collection_is_open(col):
@@ -141,6 +141,8 @@ class AdvancedCommitCoordinator:
             "complete": "Advanced generation complete.",
             "no-progress": "Stopped after three requests without a new valid result.",
             "context-or-output-limit": "LLM context/output limit reported.",
+            "request-limit": "LLM rejected the request due to an input or parameter limit.",
+            "invalid-request": "LLM rejected the request parameters.",
             "auth": "LLM authentication or permission failure.",
             "invalid-model-or-endpoint": "LLM model or endpoint is unavailable.",
             "cancelled": "Generation cancelled.",
@@ -149,7 +151,7 @@ class AdvancedCommitCoordinator:
         message = names.get(result.stop_reason, "Advanced generation stopped.")
         if result.safe_error:
             message += " " + result.safe_error
-        if result.stop_reason == "context-or-output-limit":
+        if result.stop_reason in {"context-or-output-limit", "request-limit"}:
             message += "\n" + _CONTEXT_HELP
         return message
 

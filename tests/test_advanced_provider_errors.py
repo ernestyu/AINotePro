@@ -33,7 +33,7 @@ class ProviderErrorsTests(unittest.TestCase):
 
     def test_context_error_requires_structured_code(self):
         self.assertEqual(self.failure(400, "context_length_exceeded").category,
-                         "context-or-output-limit")
+                         "request-limit")
         self.assertEqual(self.failure(400, "anything_else").category, "unknown")
         self.assertEqual(self.failure(400, None).category, "unknown")
 
@@ -93,8 +93,8 @@ class ProviderErrorsTests(unittest.TestCase):
 
     def test_vision_error_not_assumed_for_generic_rejections_or_auth(self):
         for status, code, message, expected in (
-            (400, "invalid_request_error", "Input is not valid", "unknown"),
-            (400, "context_length_exceeded", "Too many tokens", "context-or-output-limit"),
+            (400, "invalid_request_error", "Input is not valid", "invalid-request"),
+            (400, "context_length_exceeded", "Too many tokens", "request-limit"),
             (401, "image_not_supported", "Images not supported", "auth"),
         ):
             with self.subTest(status=status, code=code):

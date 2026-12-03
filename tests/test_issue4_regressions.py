@@ -196,6 +196,21 @@ class DiagnosticRedactionTests(unittest.TestCase):
         self.assertIn("<redacted-api-key>", out.getvalue())
         self.assertNotIn('key\\"part', out.getvalue())
 
+    def test_structured_stream_error_preserves_full_json_and_redacts(self):
+        from ainotepro.services.text._protocol import _log_error
+        value = {"error": {"message": "secret", "attempt": 7, "retry": False, "detail": None}}
+        fragments = []
+        _log_error(value, lambda category, text: fragments.append((category, text)))
+        self.assertEqual(json.loads(fragments[-1][1]), value)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            log = StreamLog("id", "secret")
+            _log_error(value, log.feed)
+            log.close()
+        self.assertNotIn("secret", output.getvalue())
+        self.assertIn("<redacted-api-key>", output.getvalue())
+        self.assertIn('attempt', output.getvalue())
+
     def test_sse_stream_forwards_fragment_and_stops_at_done(self):
         fragments = []
         def chunks():
@@ -441,6 +456,18 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual([call.kwargs["timeout"] for call in post.call_args_list], [(15, 300), (15, 900)])
         self.assertEqual([call.kwargs["json"]["stream"] for call in post.call_args_list], [True, False])
 
+    def test_fallback_log_links_two_real_request_ids(self):
+        import re
+        rejected = self.Response(400, {"error": {"code": "stream_unsupported"}})
+        accepted = self.Response(200, {"message": {"content": "ok"}, "done": True})
+        output = io.StringIO()
+        with patch("ainotepro.services.text.ollama_text.requests.post", side_effect=[rejected, accepted]), redirect_stdout(output):
+            OllamaTextProvider().generate_response("hello", {"base_url": "http://test"})
+        ids = re.findall(r"LLM request start id=([0-9a-f]+)", output.getvalue())
+        self.assertEqual(len(ids), 2)
+        self.assertNotEqual(ids[0], ids[1])
+        self.assertIn(f"fallback id={ids[1]} previous_id={ids[0]} started=yes", output.getvalue())
+
     def test_compatibility_attempts_have_distinct_correlated_ids(self):
         rejected = self.Response(400, {"error": {"code": "stream_unsupported"}})
         accepted = self.Response(200, {"message": {"content": "ok"}, "done": True})
@@ -478,6 +505,65 @@ class CompatibilityTests(unittest.TestCase):
         with patch("ainotepro.services.text.openai_text.requests.post", return_value=Disconnect(200, {})) as post:
             with self.assertRaises(ProviderRequestError):
                 OpenAITextProvider().generate_response("hello", {"chat_endpoint": "https://example.test/chat"})
+        self.assertEqual(post.call_count, 1)
+
+    def test_stream_error_codes_are_classified_without_compatibility_retry(self):
+        for provider, module, config, native in (
+            (OpenAITextProvider(), "openai_text", {"chat_endpoint": "https://example.test/chat"}, False),
+            (OllamaTextProvider(), "ollama_text", {"base_url": "http://test"}, True),
+        ):
+            for code, expected in (("schema_unsupported", "schema-unsupported"),
+                                   ("context_length_exceeded", "request-limit"),
+                                   ("model_not_found", "invalid-model-or-endpoint"),
+                                   ("stream_unsupported", "protocol-error")):
+                class StreamResponse(self.Response):
+                    def iter_content(self, chunk_size):
+                        payload = json.dumps({"error": {"code": code, "message": "private"}})
+                        yield ((payload + "\n") if native else ("data: " + payload + "\n\n")).encode()
+                with self.subTest(module=module, code=code), patch(f"ainotepro.services.text.{module}.requests.post", return_value=StreamResponse(200, {})) as post:
+                    with self.assertRaises(ProviderRequestError) as caught:
+                        provider.generate_response("prompt", dict(config))
+                    self.assertEqual(caught.exception.category, expected)
+                    self.assertNotIn("private", str(caught.exception))
+                    self.assertEqual(post.call_count, 1)
+
+    def test_error_response_read_failure_keeps_status_and_request_id(self):
+        class BrokenResponse(self.Response):
+            def json(self): raise ConnectionError("sensitive response text")
+        with patch("ainotepro.services.text.openai_text.requests.post", return_value=BrokenResponse(401, {})) as post:
+            with self.assertRaises(ProviderRequestError) as caught:
+                OpenAITextProvider().generate_response("prompt", {"chat_endpoint": "https://example.test/chat"})
+        self.assertEqual(caught.exception.category, "auth")
+        self.assertEqual(caught.exception.http_status, 401)
+        self.assertTrue(caught.exception.request_id)
+        self.assertNotIn("sensitive", str(caught.exception))
+        self.assertEqual(post.call_count, 1)
+
+    def test_error_response_body_is_read_once_even_when_read_raises(self):
+        class BrokenResponse(self.Response):
+            reads = 0
+            @property
+            def content(self):
+                self.reads += 1
+                raise ConnectionError("sensitive response text")
+            def json(self): raise AssertionError("must not reread response")
+        response = BrokenResponse(401, {})
+        with patch("ainotepro.services.text._diagnostics.debug_enabled", return_value=True), \
+             patch("ainotepro.services.text.openai_text.requests.post", return_value=response):
+            with self.assertRaises(ProviderRequestError) as caught:
+                OpenAITextProvider().generate_response("prompt", {"chat_endpoint": "https://example.test/chat"})
+        self.assertEqual(response.reads, 1)
+        self.assertEqual(caught.exception.category, "auth")
+        self.assertTrue(caught.exception.request_id)
+
+    def test_ollama_openai_vision_stream_error_is_classified(self):
+        class StreamResponse(self.Response):
+            def iter_content(self, chunk_size):
+                yield b'data: {"error":{"code":"schema_unsupported","message":"private"}}\n\n'
+        with patch("ainotepro.services.text.ollama_text.requests.post", return_value=StreamResponse(200, {})) as post:
+            with self.assertRaises(ProviderRequestError) as caught:
+                OllamaTextProvider().generate_image_response("https://image.test/image.png", "prompt", {"base_url": "http://test"})
+        self.assertEqual(caught.exception.category, "schema-unsupported")
         self.assertEqual(post.call_count, 1)
 
     def test_disconnect_flushes_redacted_stream_before_failure_summary(self):
@@ -694,6 +780,18 @@ class SchemaGenerationTests(unittest.TestCase):
             self.config.confirm_schema_model_state("openai", a, "model", identity, generation)
         state, _key = self.config.schema_model_state("openai", a, "model")
         self.assertFalse(state.get("enabled", False))
+
+    def test_missing_and_invalid_schema_config_are_not_silent_off(self):
+        cfg = {"chat_endpoint": "https://example.test/chat"}
+        with patch.object(ConfigManager, "_read_raw", return_value=None):
+            with self.assertRaises(ValueError): self.config.schema_model_state("openai", cfg, "model")
+            with self.assertRaises(ValueError): self.config.schema_generation()
+        for raw in ({"text": None}, {"text": {"schema_models": []}}, {"text": {"schema_generation": True}}):
+            with self.subTest(raw=raw), patch.object(ConfigManager, "_read_raw", return_value=raw):
+                if isinstance(raw.get("text"), dict) and "schema_generation" in raw["text"]:
+                    with self.assertRaises(ValueError): self.config.schema_generation()
+                else:
+                    with self.assertRaises(ValueError): self.config.schema_model_state("openai", cfg, "model")
 
     def test_latest_provider_config_reads_another_windows_saved_endpoint(self):
         self.config.set_provider_config("text", "openai", {"chat_endpoint": "https://a.test/chat"})
