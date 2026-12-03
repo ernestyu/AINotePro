@@ -1,0 +1,740 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import tempfile
+import threading
+import hashlib
+import copy
+from urllib.parse import urlsplit, urlunsplit, unquote_plus
+
+from .audio_profiles import migrate_audio, validate_audio, new_profile_id, profile_name_key
+from ..core.prompt_bundle import make_bundle, merge_bundles, parse_bundle
+from ..services.github_prompts import validate_settings
+from ..provider_presets import PROVIDER_PRESETS, default_provider_config
+from ..core.endpoint_urls import normalize_local_server_address, legacy_chat_endpoint
+
+_CONFIG_LOCK = threading.RLock()
+from typing import Any, Dict
+
+ADDON_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+USER_FILES_DIR = os.path.join(ADDON_ROOT, "user_files")
+LEGACY_USER_DATA_DIR = os.path.join(ADDON_ROOT, "user_data")
+CONFIG_FILE = os.path.join(USER_FILES_DIR, "user_config.json")
+
+
+def _copy_missing_tree(src: str, dst: str) -> None:
+    for root, dirs, files in os.walk(src):
+        rel = os.path.relpath(root, src)
+        target_root = dst if rel == "." else os.path.join(dst, rel)
+        os.makedirs(target_root, exist_ok=True)
+        for dirname in dirs:
+            os.makedirs(os.path.join(target_root, dirname), exist_ok=True)
+        for filename in files:
+            src_file = os.path.join(root, filename)
+            dst_file = os.path.join(target_root, filename)
+            if not os.path.exists(dst_file):
+                shutil.copy2(src_file, dst_file)
+
+
+def migrate_legacy_user_data() -> None:
+    """Move pre-release user_data files into Anki's upgrade-safe user_files."""
+    os.makedirs(USER_FILES_DIR, exist_ok=True)
+    if not os.path.isdir(LEGACY_USER_DATA_DIR):
+        return
+    try:
+        _copy_missing_tree(LEGACY_USER_DATA_DIR, USER_FILES_DIR)
+    except Exception as e:
+        print(f"[AINotePro] Failed to migrate user_data to user_files: {e}")
+
+
+def _prune_removed_config_keys(data: Dict[str, Any]) -> bool:
+    """Remove pre-1.0 config keys that are no longer public or supported."""
+    if not isinstance(data, dict):
+        return False
+    changed = False
+    for key in ("concurrency", "image"):
+        if key in data:
+            data.pop(key)
+            changed = True
+    text_cfg = data.get("text")
+    if isinstance(text_cfg, dict):
+        for key in ("allow_remote_image_urls", "together", "perplexity", "lmstudio",
+                    "localai", "custom_providers"):
+            if key in text_cfg:
+                text_cfg.pop(key)
+                changed = True
+        for key in PROVIDER_PRESETS:
+            stored = text_cfg.get(key)
+            if isinstance(stored, dict) and "models_endpoint" in stored:
+                stored.pop("models_endpoint")
+                changed = True
+        provider = str(text_cfg.get("provider", ""))
+        if provider in {"together", "perplexity", "lmstudio", "localai"} or provider.startswith("custom:"):
+            text_cfg["provider"] = "openai"
+            changed = True
+    return changed
+
+
+def _get_default_config() -> Dict[str, Any]:
+    """Returns a dictionary with the default configuration."""
+    defaults = {
+        "text": {
+            "provider": "openai",
+            "debug_logging": False,
+            "prompts": {
+                "Default": "Translate the following text to English: {Source Field}",
+            },
+            "last_used_prompt": "Default",
+            "advanced_prompts": {},
+            "advanced_last_used_prompt": "Default",
+            "field_mode": "easy",
+            "advanced_batch_size": 1,
+            "schema_models": {},
+        },
+        "audio": {
+            "provider": "edge_tts",
+            "edge_tts": {"voice": "en-US-AriaNeural", "speed": 0, "volume": 0, "pitch": 0},
+        },
+        "ui": {
+            "last_service_tab": "text",
+        },
+    }
+    defaults["text"].update({key: default_provider_config(key) for key in PROVIDER_PRESETS})
+    return defaults
+
+def _deep_merge_dicts(source: Dict, destination: Dict) -> Dict:
+    """
+    Recursively merges source dict into destination dict.
+    - If a key exists in both and both values are dicts, it merges them recursively.
+    - If a key exists in source but not in destination, it's added to destination.
+    - If a key exists in both but values are not both dicts, destination's value is kept.
+    """
+    for key, value in source.items():
+        if isinstance(value, dict) and key in destination and isinstance(destination[key], dict):
+            _deep_merge_dicts(value, destination.setdefault(key, {}))
+        elif key not in destination:
+            destination[key] = value
+    return destination
+
+def normalize_prompts(raw, mode):
+    if mode not in ("easy", "advanced") or not isinstance(raw, dict):
+        raise ValueError("Invalid prompt configuration")
+    if any(not isinstance(k, str) or not isinstance(v, str) for k, v in raw.items()):
+        raise ValueError("Invalid prompt name or content")
+    if mode == "advanced" and "Default" in raw:
+        raise ValueError("Advanced Default must be virtual")
+    return dict(sorted(raw.items()))
+
+
+def prompt_digest(raw, mode):
+    data = normalize_prompts(raw, mode)
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+class ConfigManager:
+    """Single writer for settings; Audio profiles are always replaced, never deep-merged."""
+
+    def __init__(self):
+        self.config = self._load_config()
+        self._baseline = copy.deepcopy(self.config)
+
+    @staticmethod
+    def _atomic_write(data):
+        os.makedirs(USER_FILES_DIR, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".ainotepro-", suffix=".json", dir=USER_FILES_DIR)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, CONFIG_FILE)
+            try:
+                dfd = os.open(USER_FILES_DIR, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    @staticmethod
+    def _revision():
+        if not os.path.exists(CONFIG_FILE):
+            return None
+        with open(CONFIG_FILE, "rb") as stream:
+            return hashlib.sha256(stream.read()).hexdigest()
+
+    @staticmethod
+    def _read_raw():
+        if not os.path.exists(CONFIG_FILE):
+            return None
+        with open(CONFIG_FILE, "r", encoding="utf-8") as stream:
+            raw = json.load(stream)
+        if not isinstance(raw, dict):
+            raise ValueError("AINotePro config root must be a JSON object")
+        return raw
+
+    @staticmethod
+    def _audio_digest(audio):
+        """Hash only the Audio domain; Text/UI saves are unrelated changes."""
+        return hashlib.sha256(
+            json.dumps(audio, sort_keys=True, ensure_ascii=False,
+                       separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def _load_config(self):
+        with _CONFIG_LOCK:
+            migrate_legacy_user_data()
+            os.makedirs(USER_FILES_DIR, exist_ok=True)
+            raw = self._read_raw()
+            if raw is None:
+                raw = _get_default_config()
+                # prompt_snapshot() needs to distinguish this synthetic
+                # baseline from an existing user's authoritative Text config
+                # when it imports the legacy prompt.json exactly once.
+                raw["text"]["prompt_config_was_created"] = True
+                raw["audio"] = migrate_audio(raw["audio"])
+                self._atomic_write(raw)
+            else:
+                needs_write = _prune_removed_config_keys(raw)
+                # Earlier development versions wrote raw endpoint strings in
+                # Schema metadata. Remove that copy and invalidate its proof;
+                # provider settings remain untouched and the model can be
+                # checked again under the new hashed identity.
+                text = raw.get("text", {})
+                states = text.get("schema_models", {}) if isinstance(text, dict) else {}
+                invalidated = False
+                if isinstance(states, dict):
+                    for entry in states.values():
+                        if not isinstance(entry, dict):
+                            continue
+                        endpoint = entry.get("endpoint")
+                        if isinstance(endpoint, str) and not re.fullmatch(r"[0-9a-f]{64}", endpoint):
+                            entry["endpoint"] = hashlib.sha256(endpoint.encode("utf-8")).hexdigest()
+                            entry["enabled"] = False
+                            entry["verified"] = False
+                            invalidated = True
+                if invalidated:
+                    text["schema_generation"] = int(text.get("schema_generation", 0)) + 1
+                    needs_write = True
+                audio = raw.get("audio", {})
+                if not isinstance(audio, dict):
+                    raise ValueError("Invalid Audio configuration; original file retained")
+                if "profiles" not in audio and not audio.get("migration", {}).get("legacy_edge_v1_done"):
+                    backup = CONFIG_FILE + ".pre-audio-v2.bak"
+                    if not os.path.exists(backup):
+                        shutil.copy2(CONFIG_FILE, backup)
+                    raw["audio"] = migrate_audio(audio)
+                    needs_write = True
+                else:
+                    upgraded = migrate_audio(audio)
+                    if upgraded != audio:
+                        raw["audio"] = upgraded
+                        needs_write = True
+                if needs_write:
+                    # This is a one-time, targeted cleanup.  Keep the in-memory
+                    # snapshot identical to the just-written disk snapshot.
+                    self._atomic_write(raw)
+            merged = _deep_merge_dicts(_get_default_config(), copy.deepcopy(raw))
+            merged["audio"] = copy.deepcopy(raw["audio"])
+            self._raw_config = copy.deepcopy(raw)
+            return merged
+
+    def get_all(self):
+        return copy.deepcopy(self.config)
+
+    def get_provider_config(self, service_type, provider_name, *, latest=False):
+        # An existing provider object is legacy when it has no explicit
+        # endpoint.  Do not let the in-memory defaults turn displayed URLs into
+        # an accidental migration on the next save.
+        if latest:
+            with _CONFIG_LOCK:
+                raw = self._read_raw()
+            if raw is None:
+                raise ValueError("Configuration file disappeared")
+        else:
+            raw = self._raw_config
+        raw_service = raw.get(service_type, {})
+        raw_value = raw_service.get(provider_name) if isinstance(raw_service, dict) else None
+        if isinstance(raw_value, dict):
+            defaults = copy.deepcopy(_get_default_config().get(service_type, {}).get(provider_name, {}))
+            for endpoint in ("chat_endpoint",):
+                if endpoint not in raw_value:
+                    defaults.pop(endpoint, None)
+            result = _deep_merge_dicts(defaults, copy.deepcopy(raw_value))
+        else:
+            source = _get_default_config() if latest else self.config
+            result = copy.deepcopy(source.get(service_type, {}).get(provider_name, {}))
+        if service_type == "text":
+            result["provider_key"] = str(provider_name)
+            result["debug_logging"] = bool(raw.get("text", {}).get("debug_logging", False))
+        return result
+
+    def set_active_provider(self, service_type, provider_name):
+        """Persist a selection without rewriting that provider's settings."""
+        def update(raw):
+            raw.setdefault(service_type, {})["provider"] = provider_name
+        self._replace_raw(update)
+
+    def _replace_raw(self, mutator, expected_revision=None, expected_audio_revision=None):
+        with _CONFIG_LOCK:
+            current = self._read_raw()
+            if current is None:
+                raise ValueError("Configuration file disappeared")
+            if expected_revision is not None and self._revision() != expected_revision:
+                raise RuntimeError("Configuration changed in another window; reload before saving")
+            if (expected_audio_revision is not None
+                    and self._audio_digest(current.get("audio")) != expected_audio_revision):
+                raise RuntimeError("Audio Profiles changed in another window; reopen Audio before saving")
+            updated = copy.deepcopy(current)
+            mutator(updated)
+            if updated == current:
+                # Avoid replacing user_config.json for unchanged UI events.
+                self.config = _deep_merge_dicts(_get_default_config(), copy.deepcopy(current))
+                self._baseline = copy.deepcopy(self.config)
+                self._raw_config = copy.deepcopy(current)
+                return self._revision()
+            if "audio" in updated and "profiles" in updated["audio"]:
+                validate_audio(updated["audio"])
+            self._atomic_write(updated)
+            self.config = _deep_merge_dicts(_get_default_config(), copy.deepcopy(updated))
+            self.config["audio"] = copy.deepcopy(updated["audio"])
+            self._baseline = copy.deepcopy(self.config)
+            self._raw_config = copy.deepcopy(updated)
+            return self._revision()
+
+    def audio_revision(self):
+        # A Text prompt save must not invalidate an open Audio Profile editor.
+        with _CONFIG_LOCK:
+            current = self._read_raw()
+            if current is None:
+                raise ValueError("Configuration file disappeared")
+            return self._audio_digest(current.get("audio"))
+
+    def get_audio(self):
+        return copy.deepcopy(self.config["audio"])
+
+    def get_audio_snapshot(self):
+        """Read Audio and its CAS token from one consistent disk snapshot."""
+        with _CONFIG_LOCK:
+            current = self._read_raw()
+            if current is None:
+                raise ValueError("Configuration file disappeared")
+            audio = copy.deepcopy(current["audio"])
+            validate_audio(audio)
+            return audio, self._audio_digest(audio)
+
+    def replace_audio(self, audio, expected_revision=None):
+        validate_audio(audio)
+        # Keep the atomic whole-file write, but compare only the Audio domain.
+        # Other windows may save Text/UI settings without conflicting with Audio.
+        self._replace_raw(
+            lambda raw: raw.__setitem__("audio", copy.deepcopy(audio)),
+            expected_audio_revision=expected_revision,
+        )
+        # This is the digest of exactly the Audio data we committed. A second
+        # disk read could observe a newer writer and incorrectly advance CAS.
+        return self._audio_digest(audio)
+
+    def set_provider_config(self, service_type, provider_name, provider_cfg):
+        changed = False
+        def update(raw):
+            nonlocal changed
+            service = raw.setdefault(service_type, {})
+            existing = service.setdefault(provider_name, {})
+            previous_identity = self._schema_endpoint_identity(provider_name, existing)
+            saved_cfg = copy.deepcopy(provider_cfg)
+            # debug_logging belongs to Text as a whole, never to one provider.
+            saved_cfg.pop("debug_logging", None)
+            if service_type == "text":
+                # Never let stale callers reintroduce a second service address.
+                saved_cfg.pop("models_endpoint", None)
+                existing.pop("models_endpoint", None)
+            proposed = copy.deepcopy(existing)
+            proposed.update(saved_cfg)
+            changed = proposed != existing or service.get("provider") != provider_name
+            existing.update(saved_cfg)
+            if service_type == "text" and previous_identity != self._schema_endpoint_identity(provider_name, existing):
+                service["schema_generation"] = int(service.get("schema_generation", 0)) + 1
+                # Endpoint saves invalidate every model of this Provider.  The
+                # revision survives only as an explicit inactive record.
+                for value in service.setdefault("schema_models", {}).values():
+                    if isinstance(value, dict) and value.get("provider") == provider_name:
+                        value["enabled"] = False
+                        value["verified"] = False
+            service["provider"] = provider_name
+        self._replace_raw(update)
+        return changed
+
+    @staticmethod
+    def _schema_endpoint_identity(provider_name, cfg):
+        cfg = cfg or {}
+        # Ollama routes through base_url even if a legacy chat_endpoint is
+        # still present in the persisted provider configuration.
+        raw = str((cfg.get("base_url") if provider_name == "ollama" else
+                   cfg.get("chat_endpoint") or cfg.get("base_url")) or "").strip()
+        try:
+            if provider_name == "ollama":
+                raw = raw.rstrip("/")
+                for suffix in ("/api/chat", "/api/tags", "/v1/chat/completions"):
+                    if raw.endswith(suffix):
+                        raw = raw[:-len(suffix)].rstrip("/")
+                        break
+            elif provider_name in {"llama_cpp", "vllm"}:
+                raw = normalize_local_server_address(raw)
+            elif not cfg.get("chat_endpoint"):
+                raw = legacy_chat_endpoint(raw)
+            parsed = urlsplit(raw)
+            # Userinfo is never part of an identity or persisted schema key.
+            host = parsed.hostname or ""
+            if ":" in host:
+                host = "[" + host + "]"
+            authority = host + (f":{parsed.port}" if parsed.port else "")
+            sensitive = {"key", "api_key", "apikey", "token", "access_token", "authorization", "password", "secret"}
+            # Preserve the literal non-credential query: servers may route
+            # differently for flags, blank values or encoded delimiters.
+            query = "&".join(part for part in parsed.query.split("&")
+                             if unquote_plus(part.partition("=")[0]).lower() not in sensitive)
+            path = parsed.path.rstrip("/") if provider_name in {"llama_cpp", "vllm"} else parsed.path
+            identity = urlunsplit((parsed.scheme.lower(), authority, path, query, ""))
+            # Keep routing identity without persisting endpoint or credentials.
+            return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        except ValueError:
+            return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def schema_model_state(self, provider_name, provider_cfg, model):
+        identity = self._schema_endpoint_identity(provider_name, provider_cfg)
+        key = hashlib.sha256((str(provider_name) + "\0" + identity + "\0" + str(model)).encode()).hexdigest()
+        with _CONFIG_LOCK:
+            raw = self._read_raw()
+            if raw is None: raise ValueError("Configuration file disappeared")
+            text = raw.get("text")
+            if not isinstance(text, dict): raise ValueError("Invalid Text configuration")
+            states = text.get("schema_models", {})
+            if not isinstance(states, dict): raise ValueError("Invalid Schema configuration")
+            value = states.get(key, {})
+            if not isinstance(value, dict): raise ValueError("Invalid Schema model state")
+            if any(name in value and type(value[name]) is not bool for name in ("enabled", "verified")):
+                raise ValueError("Invalid Schema model state")
+            return dict(value) if value else {"enabled": False, "verified": False}, key
+
+    def set_schema_model_state(self, provider_name, provider_cfg, model, *, enabled, verified):
+        identity = self._schema_endpoint_identity(provider_name, provider_cfg)
+        key = hashlib.sha256((str(provider_name) + "\0" + identity + "\0" + str(model)).encode()).hexdigest()
+        def update(raw):
+            text = raw.setdefault("text", {})
+            states = text.setdefault("schema_models", {})
+            states[key] = {"provider": str(provider_name), "endpoint": identity,
+                           "model": str(model), "enabled": bool(enabled), "verified": bool(verified)}
+            text["schema_generation"] = int(text.get("schema_generation", 0)) + 1
+        self._replace_raw(update)
+        return key
+
+    def schema_generation(self):
+        with _CONFIG_LOCK:
+            raw = self._read_raw()
+            if raw is None: raise ValueError("Configuration file disappeared")
+            text = raw.get("text")
+            if not isinstance(text, dict): raise ValueError("Invalid Text configuration")
+            generation = text.get("schema_generation", 0)
+            if type(generation) is not int or generation < 0: raise ValueError("Invalid Schema generation")
+            return generation
+
+    def confirm_schema_model_state(self, provider_name, provider_cfg, model, expected_identity, expected_generation):
+        """Atomically enable only if the tested endpoint is still current."""
+        if self._schema_endpoint_identity(provider_name, provider_cfg) != expected_identity:
+            raise RuntimeError("Schema capability check is stale")
+        def update(raw):
+            text = raw.setdefault("text", {})
+            if int(text.get("schema_generation", 0)) != expected_generation:
+                raise RuntimeError("Schema capability check is stale")
+            current = text.get(provider_name, {})
+            if self._schema_endpoint_identity(provider_name, current) != expected_identity:
+                raise RuntimeError("Schema capability check is stale")
+            key = hashlib.sha256((str(provider_name) + "\0" + expected_identity + "\0" + str(model)).encode()).hexdigest()
+            text.setdefault("schema_models", {})[key] = {"provider": str(provider_name), "endpoint": expected_identity,
+                "model": str(model), "enabled": True, "verified": True}
+            text["schema_generation"] = int(text.get("schema_generation", 0)) + 1
+        self._replace_raw(update)
+
+    @staticmethod
+    def read_debug_logging() -> bool:
+        try:
+            with _CONFIG_LOCK:
+                raw = ConfigManager._read_raw()
+                if not isinstance(raw, dict) or not isinstance(raw.get("text", {}), dict):
+                    raise ValueError("Invalid debug configuration")
+                value = raw.get("text", {}).get("debug_logging", False)
+                if type(value) is not bool:
+                    raise ValueError("Invalid debug configuration")
+                return value
+        except Exception:
+            try: print("[AINotePro] Debug configuration read failed; detailed logging is disabled.")
+            except Exception: pass
+            return False
+
+    def set_debug_logging(self, enabled: bool) -> None:
+        self._replace_raw(lambda raw: raw.setdefault("text", {}).__setitem__("debug_logging", bool(enabled)))
+
+    def restore_provider_defaults(self, provider_name: str) -> None:
+        """Restore only one built-in Text provider, keeping its API key."""
+        if provider_name not in PROVIDER_PRESETS:
+            raise ValueError("Unknown Text provider")
+
+        def update(raw):
+            text = raw.setdefault("text", {})
+            current = text.setdefault(provider_name, {})
+            previous_identity = self._schema_endpoint_identity(provider_name, current)
+            api_key = current.get("api_key", "")
+            defaults = default_provider_config(provider_name)
+            if PROVIDER_PRESETS[provider_name][1] == "cloud":
+                current.update(defaults)
+            elif provider_name in {"llama_cpp", "vllm"}:
+                # Keep the server chosen by the user; the request adapter derives
+                # both /v1 routes from it.
+                current["model"] = defaults["model"]
+                current["temperature"] = defaults["temperature"]
+            else:  # Ollama
+                current["model"] = defaults["model"]
+                current["temperature"] = defaults["temperature"]
+            current["api_key"] = api_key
+            if previous_identity != self._schema_endpoint_identity(provider_name, current):
+                text["schema_generation"] = int(text.get("schema_generation", 0)) + 1
+                for value in text.setdefault("schema_models", {}).values():
+                    if isinstance(value, dict) and value.get("provider") == provider_name:
+                        value["enabled"] = False
+                        value["verified"] = False
+            current.pop("reasoning_by_model", None)
+            text["provider"] = provider_name
+
+        self._replace_raw(update)
+
+    def prompt_snapshot(self, mode):
+        """Migrate the legacy mirror once, then return the authoritative mapping and CAS token."""
+        key = {"easy": "prompts", "advanced": "advanced_prompts"}.get(mode)
+        if key is None:
+            raise ValueError("Invalid prompt mode")
+        with _CONFIG_LOCK:
+            raw = self._read_raw()
+            if raw is None:
+                raise ValueError("Configuration file disappeared")
+            text = raw.setdefault("text", {})
+            if not isinstance(text, dict):
+                raise ValueError("Invalid Text configuration")
+            changed = False
+            if not text.get("prompt_migration_done", False):
+                mirror = os.path.join(USER_FILES_DIR, "gen_text", "prompt.json")
+                legacy = {}
+                if os.path.exists(mirror):
+                    with open(mirror, encoding="utf-8") as stream:
+                        legacy = json.load(stream)
+                    normalize_prompts(legacy, "easy")
+                existing = normalize_prompts(text.get("prompts", {}), "easy")
+                if text.pop("prompt_config_was_created", False):
+                    # No user config existed when this file was created; the
+                    # old mirror is the only historical prompt authority.
+                    merged = existing
+                    merged.update(legacy)
+                else:
+                    # An existing config wins name-by-name over its mirror.
+                    merged = legacy
+                    merged.update(existing)
+                text["prompts"] = merged
+                text["prompt_migration_done"] = True
+                changed = True
+            for name in ("prompts", "advanced_prompts"):
+                if name not in text:
+                    text[name] = {}
+                    changed = True
+            data = normalize_prompts(text[key], mode)
+            if changed:
+                self._atomic_write(raw)
+            return copy.deepcopy(data), prompt_digest(data, mode)
+
+    def replace_prompts(self, mode, prompts, expected_digest):
+        key = {"easy": "prompts", "advanced": "advanced_prompts"}.get(mode)
+        if key is None:
+            raise ValueError("Invalid prompt mode")
+        proposed = normalize_prompts(prompts, mode)
+        def update(raw):
+            text = raw.get("text")
+            if not isinstance(text, dict) or key not in text or not text.get("prompt_migration_done"):
+                raise ValueError("Prompt migration required")
+            if prompt_digest(text[key], mode) != expected_digest:
+                raise RuntimeError("Prompts changed in another window; reload before saving")
+            text[key] = copy.deepcopy(proposed)
+        self._replace_raw(update)
+        return prompt_digest(proposed, mode)
+
+    def library_snapshot(self):
+        """Read both Prompt modes and saved Audio Profiles from one locked store."""
+        with _CONFIG_LOCK:
+            self.prompt_snapshot("easy")
+            self.prompt_snapshot("advanced")
+            raw = self._read_raw()
+            audio = raw["audio"]
+            validate_audio(audio)
+            text = raw["text"]
+            return make_bundle(
+                text["prompts"], text["advanced_prompts"],
+                list(audio["profiles"].values()),
+            )
+
+    def merge_library(self, incoming):
+        """Validate all domains, then commit all changes in one atomic JSON write.
+
+        Existing local Audio Profile IDs and the selected last_profile_id remain
+        stable. Imported profiles receive new UUIDs only if they are new entries.
+        """
+        incoming = parse_bundle(incoming)
+        with _CONFIG_LOCK:
+            self.prompt_snapshot("easy")
+            self.prompt_snapshot("advanced")
+            raw = self._read_raw()
+            audio = raw["audio"]
+            validate_audio(audio)
+            original = make_bundle(
+                raw["text"]["prompts"], raw["text"]["advanced_prompts"],
+                list(audio["profiles"].values()),
+            )
+            merged, stats = merge_bundles(original, incoming)
+            if merged != original:
+                updated_audio = copy.deepcopy(audio)
+                known = {
+                    profile_name_key(profile["name"])
+                    for profile in updated_audio["profiles"].values()
+                }
+                for profile in merged["audio_profiles"]:
+                    identity = profile_name_key(profile["name"])
+                    if identity not in known:
+                        updated_audio["profiles"][new_profile_id()] = copy.deepcopy(profile)
+                        known.add(identity)
+                validate_audio(updated_audio)
+
+                def update(current):
+                    current["text"]["prompts"] = copy.deepcopy(merged["prompts"]["easy"])
+                    current["text"]["advanced_prompts"] = copy.deepcopy(merged["prompts"]["advanced"])
+                    current["audio"] = copy.deepcopy(updated_audio)
+
+                # _replace_raw writes the full config by os.replace and validates
+                # Audio before disk mutation. There is no prompt-only commit path.
+                self._replace_raw(update)
+            return merged, stats
+
+    def github_prompt_settings(self):
+        """Read non-secret GitHub settings. Tokens are deliberately never stored."""
+        with _CONFIG_LOCK:
+            raw = self._read_raw()
+            saved = raw.get("text", {}).get("github_prompt_sync", {})
+            if not isinstance(saved, dict):
+                saved = {}
+            return {"repository": str(saved.get("repository", "")),
+                    "branch": str(saved.get("branch", "main")),
+                    "path": str(saved.get("path", "ainotepro-library.json"))}
+
+    def set_github_prompt_settings(self, settings):
+        saved = validate_settings(settings)
+        self._replace_raw(
+            lambda raw: raw.setdefault("text", {}).__setitem__(
+                "github_prompt_sync", dict(saved)
+            )
+        )
+
+    def restore_github_prompt_settings(self, previous):
+        """Compensate a partially committed GitHub settings change.
+
+        An empty repository represents the original absence of a GitHub sync
+        configuration; do not persist an invalid placeholder record.
+        """
+        if not isinstance(previous, dict):
+            raise ValueError("Invalid previous GitHub settings")
+        if previous.get("repository"):
+            return self.set_github_prompt_settings(previous)
+
+        def update(raw):
+            text = raw.get("text", {})
+            if isinstance(text, dict):
+                text.pop("github_prompt_sync", None)
+
+        return self._replace_raw(update)
+
+    def update_text_fields(self, fields):
+        """Write non-Prompt Text UI state without weakening Prompt CAS.
+
+        Prompt mappings are authoritative CAS domains and may only be changed
+        through ``replace_prompts()``.  Keeping them out of this convenience
+        method prevents last-used/mode saves from accidentally becoming a
+        whole-mapping overwrite path.
+        """
+        allowed = {"last_used_prompt", "advanced_last_used_prompt", "field_mode", "advanced_batch_size"}
+        if not isinstance(fields, dict) or set(fields) - allowed:
+            raise ValueError("Unsupported Text field update")
+        if "advanced_batch_size" in fields:
+            size = fields["advanced_batch_size"]
+            if type(size) is not int or not 1 <= size <= 99:
+                raise ValueError("Advanced Batch Size must be an integer from 1 to 99")
+        def update(raw):
+            text = raw.setdefault("text", {})
+            for key, value in fields.items():
+                text[key] = copy.deepcopy(value)
+        self._replace_raw(update)
+
+    def save_all(self, data):
+        """Legacy API: apply changed leaf values only, never a stale whole Text snapshot.
+
+        Compare against this manager's last-read baseline. If a different window
+        changed the same leaf, refuse the conflicting update instead of losing it.
+        Audio remains exclusively owned by replace_audio().
+        """
+        if not isinstance(data, dict):
+            raise ValueError("Expected configuration mapping")
+        proposed = copy.deepcopy(data)
+        _prune_removed_config_keys(proposed)
+        baseline = copy.deepcopy(self._baseline)
+        missing = object()
+        changes = []
+
+        def collect(old, new, path=()):
+            for key, value in new.items():
+                if not path and key == "audio":
+                    continue
+                previous = old.get(key, missing) if isinstance(old, dict) else missing
+                if isinstance(value, dict) and isinstance(previous, dict):
+                    collect(previous, value, path + (key,))
+                elif previous is missing or previous != value:
+                    changes.append((path + (key,), copy.deepcopy(value),
+                                    copy.deepcopy(previous) if previous is not missing else missing))
+
+        collect(baseline, proposed)
+        if any(path[:2] == ("text", "prompts") or
+               path[:2] == ("text", "advanced_prompts") for path, _value, _old in changes):
+            raise ValueError("Prompt mappings must be changed with replace_prompts()")
+        if not changes:
+            return
+
+        def update(raw):
+            current_with_defaults = _deep_merge_dicts(_get_default_config(), copy.deepcopy(raw))
+            for path, value, old_value in changes:
+                old_parent = current_with_defaults
+                for key in path[:-1]:
+                    old_parent = old_parent.get(key, {}) if isinstance(old_parent, dict) else {}
+                now = old_parent.get(path[-1], missing) if isinstance(old_parent, dict) else missing
+                if now != old_value and now != value:
+                    raise RuntimeError("Concurrent settings change: " + ".".join(path))
+                parent = raw
+                for key in path[:-1]:
+                    parent = parent.setdefault(key, {})
+                    if not isinstance(parent, dict):
+                        raise ValueError("Invalid configuration structure")
+                parent[path[-1]] = value
+        self._replace_raw(update)
+
+    def _save_config(self):
+        self.save_all(self.config)
