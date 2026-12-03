@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Optional
 from aqt import mw
-from ..services.text._diagnostics import diagnostic_call
 
 
 def add_binary_to_media_collection(data: bytes, filename_hint: str) -> str:
@@ -41,13 +40,3 @@ def update_field_content(note, field_name: str, content: str) -> None:
         raise KeyError(f"Field '{field_name}' not found in note")
     note[field_name] = content
     note.col.update_note(note)
-
-
-def create_undo_checkpoint(label: str) -> None:
-    """Best-effort undo checkpoint for direct note edits."""
-    checkpoint = getattr(mw, "checkpoint", None)
-    if callable(checkpoint):
-        try:
-            checkpoint(label)
-        except Exception:
-            diagnostic_call(print, "[AINotePro] Failed to create undo checkpoint.")

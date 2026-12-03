@@ -28,7 +28,7 @@ from ..core.endpoint_urls import (
     legacy_chat_endpoint, local_chat_endpoint, models_endpoint_from_chat,
     normalize_local_server_address,
 )
-from ..core.utils import create_undo_checkpoint, update_field_content
+from ..core.utils import update_field_content
 from ..core.batch_note_types import validate_batch_note_types
 from ..core.async_task import AsyncTask
 from ..core.prompt_bundle import parse_bundle, serialize_bundle
@@ -2341,7 +2341,6 @@ class TextTab(QWidget):
             progress.setLabelText("Cancelling: waiting for the current request to finish…")
             progress.show()
         progress.canceled.connect(cancel_easy)
-        create_undo_checkpoint("AINotePro text generation")
 
         def on_finish(message):
             nonlocal settled

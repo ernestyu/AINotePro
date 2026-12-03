@@ -76,7 +76,7 @@ class BatchNoteTypeTests(unittest.TestCase):
         self.assertLess(check, body.index("self._confirm_write_risk("))
         self.assertLess(check, body.index("self._model_selection_changed()"))
         self.assertLess(check, body.index("if self.image_checkbox"))
-        self.assertLess(check, body.index("create_undo_checkpoint("))
+        self.assertLess(check, body.index("self.thread.start()"))
 
     def test_preflight_is_before_audio_batch_and_confirmation(self):
         source = (ROOT / "ainotepro/ui/tts_tab.py").read_text(encoding="utf-8")

@@ -46,7 +46,7 @@
 
 ### 4.2 Easy 与 OCR
 
-UI 线程直接调用线程安全 gate 的 `set`，不依赖投递到忙碌 worker 的 Qt slot。Easy 可保留单工作者线程池，也可简化为同一后台线程的顺序循环；若保留 Future，开始前每个 Future 经门禁，停止派发并取消排队项，仍收集并交付已发请求的结果，不能在 `as_completed` 因取消 break。结果和完成信号按同一发送者顺序交付；在主线程处理已完成结果后才给最终回执，分别统计成功写入、失败、未发送。沿用 `_apply_generated_text_result`、Undo checkpoint 与主线程写入；生命周期失效时不得访问销毁的 widget 或失效 collection。
+UI 线程直接调用线程安全 gate 的 `set`，不依赖投递到忙碌 worker 的 Qt slot。Easy 可保留单工作者线程池，也可简化为同一后台线程的顺序循环；若保留 Future，开始前每个 Future 经门禁，停止派发并取消排队项，仍收集并交付已发请求的结果，不能在 `as_completed` 因取消 break。结果和完成信号按同一发送者顺序交付；在主线程处理已完成结果后才给最终回执，分别统计成功写入、失败、未发送。沿用 `_apply_generated_text_result` 与主线程逐张 `update_note()` 写入；不使用已弃用的旧版 checkpoint 接口，也不新增整批 Undo 分组；生命周期失效时不得访问销毁的 widget 或失效 collection。
 
 OCR 把网络工作移至现有 worker/QThread 模式，主线程预备不可变笔记 ID、源文本及图片引用，worker 逐次调用 `generate_with_image`，结果经信号回主线程按原 `update_field_content` 流程处理；不得在线程中访问 `mw.col` 或 QWidget。保留无图片、vision-unsupported 处理及结果统计，避免一次错误被重复记两次。对大量媒体，允许逐笔准备/提交以限制内存，但主线程不得被单次 HTTP 阻塞。进度对话框 Cancel 必须在第 8 次请求运行中可交付：第 8 次完成处理后不发第 9 次。用户界面应显示正在等待当前请求，不把关闭进度窗口等同于请求已停止。
 

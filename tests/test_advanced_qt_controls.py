@@ -254,7 +254,7 @@ class ActualQtControlsTests(unittest.TestCase):
                  "BatchRequestGate": BatchRequestGate, "_ADVANCED_THREADS": workers, "mw": mw, "time": time,
                  "clean_html_output": clean_html_output, "remove_think_tags": remove_think_tags,
                  "create_provider": lambda *_: Provider(), "validate_batch_note_types": lambda *_: None,
-                 "create_undo_checkpoint": lambda *_: col.assert_main(), "update_field_content": update,
+                 "update_field_content": update,
                  "showWarning": lambda text: summaries.append("warning:" + text), "showInfo": summaries.append}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[worker_node, owner_node], type_ignores=[])), "<production callbacks>", "exec"), scope)
         scope["GenerationWorker"] = scope["GenerationWorker"]
