@@ -107,6 +107,8 @@ async def _save_tts_async(text: str, voice: str, speed: int, volume: int, pitch:
         rate=speed_str,
         volume=volume_str,
         pitch=pitch_str,
+        max_retries=4,
+        retry_delay=2.0,
     )
     await tts.save(output_path)
 
