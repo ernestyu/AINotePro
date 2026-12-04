@@ -1062,7 +1062,8 @@ class TTSTab(QWidget):
     def _advance(self):
         if not self._running or self._closing: return
         self._progress.setValue(self._cursor)
-        QTimer.singleShot(0, self._next)
+        delay = 500 if self._snapshot["provider"] == "edge_tts" else 0
+        QTimer.singleShot(delay, self._next)
 
     def _finish(self):
         if not self._running or self._closing: return
