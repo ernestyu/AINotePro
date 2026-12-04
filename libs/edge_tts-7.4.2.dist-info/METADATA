@@ -1,0 +1,81 @@
+Metadata-Version: 2.4
+Name: edge-tts
+Version: 7.4.2
+Summary: Use Microsoft Edge's online text-to-speech service from Python or the command line
+Author-email: rany <ranygh@riseup.net>
+License-Expression: LGPL-3.0-only AND MIT
+Project-URL: Homepage, https://github.com/rany2/edge-tts
+Project-URL: Bug Tracker, https://github.com/rany2/edge-tts/issues
+Classifier: Programming Language :: Python :: 3
+Classifier: Programming Language :: Python :: 3 :: Only
+Classifier: Programming Language :: Python :: 3.9
+Classifier: Programming Language :: Python :: 3.10
+Classifier: Programming Language :: Python :: 3.11
+Classifier: Programming Language :: Python :: 3.12
+Classifier: Programming Language :: Python :: 3.13
+Classifier: Programming Language :: Python :: 3.14
+Classifier: Operating System :: OS Independent
+Requires-Python: >=3.9
+Description-Content-Type: text/markdown
+License-File: LICENSE
+License-File: gpl-3.0.txt
+Requires-Dist: aiohttp<4.0.0,>=3.8.0
+Requires-Dist: certifi>=2023.11.17
+Requires-Dist: tabulate<1.0.0,>=0.4.4
+Requires-Dist: typing-extensions<5.0.0,>=4.1.0
+Dynamic: license-file
+
+# edge-tts
+
+`edge-tts` lets you use Microsoft Edge's online text-to-speech service from Python, or from the command line with the `edge-tts` and `edge-playback` commands.
+
+## Installation
+
+    $ uv add edge-tts          # or: pip install edge-tts
+
+To use only the commands, install them as a tool, or run them without installing:
+
+    $ uv tool install edge-tts
+    $ uvx edge-tts --text "Hello, world!" --write-media hello.mp3
+
+## Command line
+
+    $ edge-tts --text "Hello, world!" --write-media hello.mp3 --write-subtitles hello.srt
+
+To play the speech back immediately, use `edge-playback`, which takes the same options except `--write-media`, `--write-subtitles` and `--list-voices`. It requires [mpv](https://mpv.io/), except on Windows.
+
+    $ edge-playback --text "Hello, world!"
+
+List the available voices with `--list-voices`, and pick one with `--voice`:
+
+    $ edge-tts --voice ar-EG-SalmaNeural --text "مرحبا كيف حالك؟" --write-media hello.mp3
+
+Adjust the speech with `--rate`, `--volume` and `--pitch`. Write negative values with `=`, so they aren't read as options:
+
+    $ edge-tts --rate=-50% --pitch=-5Hz --text "Hello, world!" --write-media hello.mp3
+
+Run `edge-tts --help` for all options. Custom SSML isn't supported, because the service only accepts the SSML that Microsoft Edge itself generates.
+
+## Python
+
+```python
+import edge_tts
+
+edge_tts.Communicate("Hello, world!", "en-GB-SoniaNeural").save_sync("hello.mp3")
+```
+
+See [`examples/`](/examples/) for async usage, streaming, subtitles and voice selection.
+
+## Troubleshooting
+
+See [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) for common errors, such as `NoAudioReceived`, and how to deal with them.
+
+## Development
+
+```bash
+uv sync                            # create the environment from uv.lock
+uv run pre-commit install          # lint, format and type-check on every commit
+uv run pytest
+```
+
+Releases are published to PyPI automatically when a GitHub release is created.

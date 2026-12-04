@@ -1,17 +1,32 @@
-"""Utility functions for the command line interface. Used by the main module."""
+"""The edge-tts command line interface."""
 
 import argparse
 import asyncio
 import sys
-from typing import Optional, TextIO
+from typing import BinaryIO, Optional, TextIO
 
 from tabulate import tabulate
 
 from . import Communicate, SubMaker, list_voices
 from .constants import DEFAULT_VOICE
-from .data_classes import UtilArgs
 from .progress import ProgressBar
 from .version import __version__
+
+
+class CLIArgs(argparse.Namespace):
+    """CLI arguments."""
+
+    text: str
+    file: str
+    voice: str
+    list_voices: bool
+    rate: str
+    volume: str
+    pitch: str
+    write_media: Optional[str]
+    write_subtitles: Optional[str]
+    proxy: Optional[str]
+    no_progress: bool
 
 
 async def _print_voices(*, proxy: Optional[str]) -> None:
@@ -31,7 +46,7 @@ async def _print_voices(*, proxy: Optional[str]) -> None:
     print(tabulate(table, headers))
 
 
-def _should_show_progress(args: UtilArgs) -> bool:
+def _should_show_progress(args: CLIArgs) -> bool:
     """
     Decides whether to draw a progress bar for this run.
 
@@ -39,7 +54,7 @@ def _should_show_progress(args: UtilArgs) -> bool:
     there is no point drawing it when stderr is not a terminal.
 
     Args:
-        args (UtilArgs): The parsed command line arguments.
+        args (CLIArgs): The parsed command line arguments.
 
     Returns:
         bool: True if the progress bar should be drawn.
@@ -51,7 +66,7 @@ def _should_show_progress(args: UtilArgs) -> bool:
     return sys.stderr.isatty()
 
 
-async def _run_tts(args: UtilArgs) -> None:
+async def _run_tts(args: CLIArgs) -> None:
     """Run TTS after parsing arguments from command line."""
 
     try:
@@ -78,13 +93,15 @@ async def _run_tts(args: UtilArgs) -> None:
     )
     submaker = SubMaker()
     progress = ProgressBar(args.text) if _should_show_progress(args) else None
+    audio_file: Optional[BinaryIO] = None
+    sub_file: Optional[TextIO] = None
     try:
         audio_file = (
             open(args.write_media, "wb")
             if args.write_media is not None and args.write_media != "-"
             else sys.stdout.buffer
         )
-        sub_file: Optional[TextIO] = (
+        sub_file = (
             open(args.write_subtitles, "w", encoding="utf-8")
             if args.write_subtitles is not None and args.write_subtitles != "-"
             else None
@@ -117,7 +134,7 @@ async def _run_tts(args: UtilArgs) -> None:
         # did not, so a failed run does not leave a bar sitting at 99%.
         if progress is not None:
             progress.close()
-        if audio_file is not sys.stdout.buffer:
+        if audio_file is not None and audio_file is not sys.stdout.buffer:
             audio_file.close()
         if sub_file is not None and sub_file is not sys.stderr:
             sub_file.close()
@@ -162,7 +179,7 @@ async def amain() -> None:
     parser.add_argument(
         "--version", action="version", version=f"edge-tts {__version__}"
     )
-    args = parser.parse_args(namespace=UtilArgs())
+    args = parser.parse_args(namespace=CLIArgs())
 
     if args.list_voices:
         await _print_voices(proxy=args.proxy)

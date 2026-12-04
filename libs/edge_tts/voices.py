@@ -3,22 +3,20 @@ correct voice based on their attributes."""
 
 import json
 import ssl
-from typing import Any, List, Optional
+from typing import Any, Optional
 
 import aiohttp
-import certifi
-from typing_extensions import Unpack
+from typing_extensions import Self, Unpack
 
 from .constants import SEC_MS_GEC_VERSION, VOICE_HEADERS, VOICE_LIST
 from .drm import DRM
+from .network import SSL_CTX
 from .typing import Voice, VoicesManagerFind, VoicesManagerVoice
-
-_SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 
 
 async def __list_voices(
     session: aiohttp.ClientSession, ssl_ctx: ssl.SSLContext, proxy: Optional[str]
-) -> List[Voice]:
+) -> list[Voice]:
     """
     Private function that makes the request to the voice list URL and parses the
     JSON response. This function is used by list_voices() and makes it easier to
@@ -40,7 +38,7 @@ async def __list_voices(
         ssl=ssl_ctx,
         raise_for_status=True,
     ) as url:
-        data: List[Any] = json.loads(await url.text())
+        data: list[Any] = json.loads(await url.text())
 
     for voice in data:
         if "VoiceTag" not in voice:
@@ -57,7 +55,7 @@ async def __list_voices(
 
 async def list_voices(
     *, connector: Optional[aiohttp.BaseConnector] = None, proxy: Optional[str] = None
-) -> List[Voice]:
+) -> list[Voice]:
     """
     List all available voices and their attributes.
 
@@ -66,20 +64,23 @@ async def list_voices(
 
     Args:
         connector (Optional[aiohttp.BaseConnector]): The connector to use for the request.
+            It is left open afterwards and the caller is responsible for closing it.
         proxy (Optional[str]): The proxy to use for the request.
 
     Returns:
         List[Voice]: A list of voices and their attributes.
     """
-    async with aiohttp.ClientSession(connector=connector, trust_env=True) as session:
+    async with aiohttp.ClientSession(
+        connector=connector, connector_owner=connector is None, trust_env=True
+    ) as session:
         try:
-            data = await __list_voices(session, _SSL_CTX, proxy)
+            data = await __list_voices(session, SSL_CTX, proxy)
         except aiohttp.ClientResponseError as e:
             if e.status != 403:
                 raise
 
             DRM.handle_client_response_error(e)
-            data = await __list_voices(session, _SSL_CTX, proxy)
+            data = await __list_voices(session, SSL_CTX, proxy)
     return data
 
 
@@ -89,17 +90,15 @@ class VoicesManager:
     """
 
     def __init__(self) -> None:
-        self.voices: List[VoicesManagerVoice] = []
+        self.voices: list[VoicesManagerVoice] = []
         self.called_create: bool = False
 
     @classmethod
-    async def create(
-        cls, custom_voices: Optional[List[Voice]] = None
-    ) -> "VoicesManager":
+    async def create(cls, custom_voices: Optional[list[Voice]] = None) -> Self:
         """
         Creates a VoicesManager object and populates it with all available voices.
         """
-        self = VoicesManager()
+        self = cls()
         voices = await list_voices() if custom_voices is None else custom_voices
         self.voices = [
             {**voice, "Language": voice["Locale"].split("-")[0]} for voice in voices
@@ -107,7 +106,7 @@ class VoicesManager:
         self.called_create = True
         return self
 
-    def find(self, **kwargs: Unpack[VoicesManagerFind]) -> List[VoicesManagerVoice]:
+    def find(self, **kwargs: Unpack[VoicesManagerFind]) -> list[VoicesManagerVoice]:
         """
         Finds all matching voices based on the provided attributes.
         """

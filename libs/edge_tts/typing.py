@@ -2,8 +2,6 @@
 
 # pylint: disable=too-few-public-methods
 
-from typing import List
-
 from typing_extensions import Literal, NotRequired, TypedDict
 
 
@@ -20,8 +18,8 @@ class TTSChunk(TypedDict):
 class VoiceTag(TypedDict):
     """VoiceTag data."""
 
-    ContentCategories: List[str]
-    VoicePersonalities: List[str]
+    ContentCategories: list[str]
+    VoicePersonalities: list[str]
 
 
 class Voice(TypedDict):
@@ -46,6 +44,8 @@ class VoicesManagerVoice(Voice):
 class VoicesManagerFind(TypedDict):
     """Voice data for VoicesManager.find()."""
 
+    Name: NotRequired[str]
+    ShortName: NotRequired[str]
     Gender: NotRequired[Literal["Female", "Male"]]
     Locale: NotRequired[str]
     Language: NotRequired[str]
