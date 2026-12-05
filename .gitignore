@@ -31,3 +31,6 @@ libs.bak/
 
 # Generated release checksums
 /SHA256SUMS.txt
+
+# Generated local Anki add-on release archives
+/*.ankiaddon

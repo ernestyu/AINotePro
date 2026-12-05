@@ -54,7 +54,26 @@
 
 `meta.json` 是 Anki 安装插件后生成的元数据，不是发布源文件。
 
-## 4. 源码版本与插件分发分支
+## 自动发布（当前常规流程）
+
+在完整克隆的本地仓库中完成 main 开发和用户验收，保持工作区干净。安装 GitHub CLI 并登录具备仓库写权限的账号，然后在项目根目录执行：
+
+~~~bash
+git switch main
+git pull --ff-only origin main
+./scripts/release.sh v1.3.3 --dry-run
+./scripts/release.sh v1.3.3
+~~~
+
+将版本号替换为实际目标版本。需要 Python 3.9+（仅标准库）、Git 和 gh。dry-run 只进行发布前核验；若本地缺少待核验的 Git 对象，先 fetch 分支和标签。
+
+正式命令更新唯一权威 manifest 版本，在 main 提交版本号，创建 annotated 源码 Tag，并通过临时 Git 索引从已提交源码的运行文件白名单生成独立 addon/vX.Y.Z 分支，不切换主工作区。插件包与 SHA256SUMS.txt 保存在项目根目录，均被 Git 忽略。核验归档文件及版本后推送源码、Tag 和发行分支，创建 GitHub Release 草稿、上传并校验两个附件，再正式发布。Release Notes 优先采用对应英文 changelog 小节，否则采用上一版本以来的源码提交标题；需要时仍应独立维护双语 changelog。
+
+只有发布与附件验证成功后才清理本地及 origin 的旧分支，最终仅保留 main 与当前 addon 分支。存在未合并的独有提交或其他 worktree 正占用分支时拒绝删除；历史孤立发行分支仅在文件完全匹配已有源码 Tag 的运行文件快照时允许删除。历史 Tag 和 Release 不动。
+
+若中途失败，检查错误并在 main 仍指向同一发布源码时重新执行相同版本；不强制覆盖 Tag 或不匹配的 Release 附件，已核验的附件可以复用。脚本不代替真实 Anki 功能测试，也不自动上传 AnkiWeb；正式执行发布前应完成用户验收。
+
+## 4. 源码版本与插件分发分支（v1.3.0 手动流程参考）
 
 完整源码、文档、测试、Agent 规则及现有工作流保留在 **main**。合并已验收的开发分支后，在 main 源码提交建立 `v1.3.0` Tag，不重写历史 Tag 或 Release。本轮用户明确授权清理旧开发、设计及分发分支（本地和远端），随后从 main 的版本快照建立独立无父提交的 **addon/v1.3.0**；最终仅保留 main 与 addon/v1.3.0。删除旧分支不删除历史 Tag 和已发布附件。
 
