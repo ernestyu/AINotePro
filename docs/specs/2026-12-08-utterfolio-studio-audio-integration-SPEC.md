@@ -1,7 +1,7 @@
 # AINotePro — UtterFolio Studio 接入与本地 TTS 多语言候选 SPEC
 
-日期：2026-12-08（第三版，F05–F06 局部修订）  
-状态：**DRAFT / NOT AUTHORIZED**，待独立设计复审、架构把关与用户实施授权。用户要求提交候选 SPEC 供审计，不授权实现。首版 12d42f833c3a71b06e0672100b969733b9c0ae42 的独立技术设计审计裁决 FAIL；第二版 bc7f632f01d54ac553af7648a9e86c4b8a303064 的第二轮独立审计裁决 BLOCK，F01–F04 修订方向总体合理但尚未全部确认关闭，新增 F05/F06。本版仅补足 F05/F06 设计合同及验收，不宣称任何独立审计已通过或补齐尚未核查的调用链。
+日期：2026-12-08（第四版，F07–F09 局部修订）  
+状态：**DRAFT / NOT AUTHORIZED**，待独立设计复审、架构把关与用户实施授权。用户要求提交候选 SPEC 供审计，不授权实现。首版 12d42f833c3a71b06e0672100b969733b9c0ae42 的独立技术设计审计裁决 FAIL；第二版 bc7f632f01d54ac553af7648a9e86c4b8a303064 的第二轮独立审计裁决 BLOCK，F01–F04 修订方向总体合理但尚未全部确认关闭，新增 F05/F06。第三版 0059155c9f43afe1250b045a2e8030c19119dc57 的第三轮独立审计仍裁决 BLOCK；F05/F06 设计整改通过，F02 核心版本转换、SHA 与重试合同通过，新增 F07/F08/F09。本版仅补足这三项设计合同及验收，并记录已取得的独立审计结论；不宣称完整设计 PASS 或补齐尚未核查的调用链。
 
 固定基线：
 - [AINotePro c22f957e7f1877c843c05e74521fb4d6dd681561](https://github.com/ernestyu/AINotePro/tree/c22f957e7f1877c843c05e74521fb4d6dd681561)。
@@ -74,11 +74,13 @@ Studio:
 
 4.2 将已有 transport 的 HTTP、有限 JSON/SSE、文件 URL、MP3 下载/结构及一致性验证提取为小型共用函数；不复制整个 provider、不建通用插件框架。Kokoro 保持其 schema 验证；Breeze probe 校验 /synthesize 精确六参数及三返回、/list_voices 零参数单 JSON 返回，再请求列表。两个本地 Provider 的 probe 从首次网络操作前起共用10秒 monotonic deadline，覆盖地址处理、info/兼容 fallback、config（Kokoro 必要时）、list POST/SSE（Studio）、解析及校验，不因新请求重置。具体有界读取和连接清理见 §7.2。限制单 JSON 响应2 MiB及音色数量（候选最多1000，超限报错不截断），严格校验版本、唯一 ID、分类一致性、单行显示名长度及字段类型。名单无效整次失败；不自动猜测。MP3 大小仍20 MiB。异常分类保留 failed_probe/failed_synthesis/failed_download/failed_validation；不得输出全文笔记、隐藏路径或完整响应。
 
-4.3 发现生命周期：新 Audio 界面拥有仅内存的 Studio snapshot，按规范化 provider+base_url 区分。初次激活 Studio 或打开已保存 Studio Profile 时后台探测一次；同一界面换 Profile/切换 Provider 又回同一 URL、调整参数、开始 Preview/批次，不重新发现成功名单。用户修改 URL 后丢弃该快照并探测新 URL；首次失败、离线或明确连接失败可 Retry。成功状态不需刷新按钮（可隐藏/禁用 Retry）；关闭界面丢弃快照。用户添加声音后当前会话不要求看到，关闭重开才再次发现。不启用轮询、监听、后台定时或全局持久缓存，不在 Anki 全局启动阻塞 UI。若删除当前声音，快照仍可能包含它，实际合成由服务器拒绝；当前请求失败，无隐式换声、重新抽签或写入，下次启动标记该保存 ID 不可用。
+4.3 发现生命周期（F07）：新 Audio 界面拥有仅内存的 Studio snapshot 与同一会话内对应的 in-flight 发现状态，按规范化 provider+base_url 区分。初次激活 Studio 或打开已保存 Studio Profile 时后台探测一次；同一界面换 Profile/切换 Provider 又回同一 URL、调整参数、开始 Preview/批次，不重新发现成功名单，也不重复提交仍在进行的同地址探测。空但成功的名单同样属于已完成 snapshot。首次失败、明确连接失败可由用户 Retry；失败状态不会因普通编辑、重新应用草稿或 Profile 切换自动重试。实际 URL 编辑提交为不同规范化地址时，撤销旧地址的发现代次并废弃相应 snapshot，针对新地址启动一次探测（使该地址旧请求失效）；只改变空白、等价根斜线等不改变规范化地址的编辑不触发重新探测。正常成功状态不需刷新按钮（可隐藏/禁用 Retry）；检查中禁用重复 Retry，失败后才允许再次提交。关闭界面丢弃 snapshot、请求代次和在途状态。用户添加声音后当前会话不要求看到，关闭重开才再次发现。不启用轮询、监听、后台定时或全局持久缓存，不在 Anki 全局启动阻塞 UI。若删除当前声音，快照仍可能包含它，实际合成由服务器拒绝；当前请求失败，无隐式换声、重新抽签或写入，下次启动标记该保存 ID 不可用。
 
-4.4 探测与 Qt：独立 worker，不阻塞主线程；现有 request ID、窗口/会话身份、provider、URL、草稿版本匹配后才应用响应；陈旧结果不可覆盖其他 Profile/URL/选择。不得因普通草稿修改持续重复网络探测；可对相同 endpoint 已验证 snapshot 重新过滤当前草稿，不带入过期选择。Checking/Unavailable/Ready · N voices/Ready · No saved voices 分开显示；空/失败禁用需要音色的 Preview/Generate，允许配置/保存/删除 Profile；Edge/Kokoro 独立。
+4.4 探测与 Qt（F07）：独立 worker，不阻塞主线程。Studio 发现请求的身份是 Audio 界面会话、provider、规范化 endpoint、该 endpoint 的请求代次及关闭状态；**不包含普通 draft revision、Profile ID 或 Voice 参数**。不直接继承现有 Kokoro _probe() 中草稿 revision 不一致即再次 _probe() 的逻辑。_apply_draft/_mark_dirty/_voice_filter_changed/_provider_changed/URL 提交均遵守 §4.3；普通编辑既不使同地址请求失效，也不启动新请求。回调分两步：先验证会话、endpoint 和代次，仅对仍有效的请求更新其对应内存 snapshot/失败状态；再检查当前实际激活 provider 与规范化地址，只对匹配的当前编辑器刷新显示。若切换至另一 Provider 或另一 Profile 的不同地址，仍有效的后台结果可保留在原 endpoint 的内存状态，绝不写入当前界面；若旧地址已因实际 URL 编辑被撤销代次或窗口关闭，则整个结果丢弃。返回后按当前草稿（不是请求发出时的草稿）重新过滤、保留当前 slot ID/参数及主动清除状态；在信号屏蔽及 _loading 保护下更新列表，不触发自动 _capture 写回、自动选择第一项或递归探测。成功、失败均不因 revision 变化重新探测。Checking/Unavailable/Ready · N voices/Ready · No saved voices 分开显示；空/失败禁用需要音色的 Preview/Generate，允许配置/保存/删除 Profile；Edge/Kokoro 独立。原 draft revision、Profile 保存 CAS 以及取消切换的语义不变，仅将 Studio 发现从普通草稿身份解耦。无需新的通用请求调度器。
 
-4.5 保留紧凑四 Voice 区块和音频 tab 入口。Provider 顶部 Language 选项按 Studio 返回的已分类语言（English/Chinese）及 Reference voices 类别过滤，每 slot 保留 Accent/Gender 或等价 Voice Category 与原 Voice combo，显示服务 name，itemData=exact ID。语言是 Profile 范围，四 slot 可混合相同语言口音/性别；Reference voices 单独显示未知语言声音，不推断性别。离线时使用已保存语言/分类/ID 显示 Unavailable / saved（最近保存名称仅提示），不默认选新声。改变语言/分类不隐式替换已启用声；不匹配配置不得生成，用户明确重选或禁用清除不匹配 ID 后才成为有效新配置。速度 UI -30..+30% 映射 0.7..1.3，Volume/Pitch 不支持且不发送。本版 D02 推荐不增加 Delivery instruction、CFG 或 Seed 控件，调用固定默认值。Profile save/restore、Preview、字段、Replace、Generate、Cancel 原位置及语义保留。
+4.5 保留紧凑四 Voice 区块和音频 tab 入口。Provider 顶部 Language 选项按 Studio 返回的已分类语言（English/Chinese）及 Reference voices 类别过滤，每 slot 保留 Accent/Gender 或等价 Voice Category 与原 Voice combo，显示服务 name，itemData=exact ID。语言是 Profile 范围，四 slot 可混合相同语言口音/性别；Reference voices 单独显示未知语言声音，不推断性别。离线时使用已保存语言/分类/ID 显示 Unavailable / saved（最近保存名称仅提示），不默认选新声。改变语言/分类不隐式替换已配置声；不匹配配置不得生成或保存，按下述 F08 明确恢复合法配置。速度 UI -30..+30% 映射 0.7..1.3，Volume/Pitch 不支持且不发送。本版 D02 推荐不增加 Delivery instruction、CFG 或 Seed 控件，调用固定默认值。Profile save/restore、Preview、字段、Replace、Generate、Cancel 原位置及语义保留。
+
+4.6 主动清除 Voice 的 UI 合同（F08）：在现有本地 Provider 每个 Voice Combo 中提供显式 “No voice (clear selection)” 选项，包含离线和名单未返回时；无需新窗口或额外按钮。区分该可主动选择的项（例如保留空字符串 itemData）与程序化的无选中项（currentIndex=-1/currentData=None）及 Unavailable / saved 占位项（保留原始非空 ID）。仅用户明确激活清除项才将当前 slot 草稿 voice 置空并清除相应的旧 name 提示；不得仅因 currentData 为空、加载过程中信号、列表重建、探测失败、语言/分类切换而清除。_capture/_populate_voice/_voice_filter_changed 的组合必须保留该区别，可由现有 activated 信号或等价的明确用户操作路径直接写入草稿；普通 _capture 不得将程序化空状态当成用户清除。刷新列表时以当前草稿为准，不恢复已主动清除的 ID。仅取消勾选 Enabled 不自动删除 ID，便于暂时停用后恢复。启用且空 ID 的 slot 是未完成配置，须用户重选或取消启用；禁用且空 ID 合法。对于分类不匹配的旧非空 ID，保留并标记不可用，允许用户选新 ID，或取消启用并主动选择清除项；不得以禁用状态绕过 §5.1 的结构约束。离线时仍可清除旧 ID，不能因网络不可用卡死草稿。取消 Profile 切换（含 Save 校验失败）时保留完整当前草稿及主动清除结果，不能重载已保存值或把清除传播至其他 slot/Provider/Profile。未保存的清除不改磁盘；Discard/恢复已保存 Profile 沿用现有语义。此交互用于 Studio 及本地 Kokoro（无论 D03 是否批准），不改变 Edge 原有选择合同或引入新的持久字段。
 
 ## 5. Profile、迁移与库同步（D04）
 
@@ -97,7 +99,7 @@ Studio:
 }
 ```
 
-默认全部禁用、无固定 ID；name 可选提示，不是 identity。language=en/zh/registered；registered 时 category=registered, accent/gender=null；已分类 ID 与 slot category/accent/gender 和语言一致。结构校验独立于实时可用性，离线合法 ID 可保存/加载。保持现有严格跨字段结构：改变筛选后不匹配的旧 slot 暂为无效草稿，不能保存为不一致的正式配置；提示用户明确重选或禁用并清除不匹配 ID；不得自动修改原 Profile。禁用空 ID 合法。D02 推荐不保存 instruction/cfg_scale/seed，调用固定默认。其余字段、unknown keys 及 Text 凭据不改动。
+默认全部禁用、无固定 ID；name 可选提示，不是 identity。language=en/zh/registered；registered 时 category=registered, accent/gender=null；已分类 ID 与 slot category/accent/gender 和语言一致。结构校验独立于实时可用性，离线合法 ID 可保存/加载。保持现有严格跨字段结构：改变筛选后不匹配的旧 slot 暂为无效草稿，不能保存为不一致的正式配置；按 §4.6 提示用户明确重选或禁用并主动清除不匹配 ID；不得自动修改原 Profile。仅禁用不自动清除，启用空 ID 无效，禁用空 ID 合法。D02 推荐不保存 instruction/cfg_scale/seed，调用固定默认。其余字段、unknown keys 及 Text 凭据不改动。
 
 5.2 本地 Audio 配置迁移与持久化（F05）
 
@@ -140,7 +142,9 @@ Studio:
 M4 短句热 RTF 约1.45（Studio validation.md），3–6s 音频约4–9s 生成仅为估计。不承诺批量速度，无额外 LLM 请求/token。顺序一次一张，复用服务串行 GPU queue。
 
 7.3 _preview、on_generate_tts、_next 必须对两本地 Provider 使用正确 ready 状态/URL、冻结完整 Voice 参数、6000 字边界。预览不写入 collection；随机从四个已启用且已通过可用性检查的 Voice 均匀取一个，并带该 Voice 全部参数。任何启用声不在 snapshot 或筛选不一致，开始前明确阻断，不修改随机权重。批次 snapshot 不受会话 UI 或新音色改变；取消停止后续请求且迟到结果不写入（遵当前 Audio _next done 检查），不新增远程取消承诺。现有安全停止、关闭/Collection 失效、写前比较、字段 HTML 与 sound tag、Skip/Replace、Undo、provenance 规则完全保留；新 Provider record provider=breeze_gradio。不得增加第二媒体链或借文件名推断归属。
-7.4 错误时无媒体或字段写入，单张失败沿用现有计数/继续规则；系统性故障按现行安全停止，不自动换 Provider。日志只记必要类别与 note ID，不泄露全文、prompt 或凭据。生成 MP3 成功不代表声学内容完整或质量合格，须用户试听。
+7.4 Preview 异步生命周期（F09）：复用当前 _task 和 _preview，不新增后台服务。每个 Audio 会话只允许最新一次 Preview 成为可播放结果（全界面请求代次，覆盖四个 slot）；记录请求发出时的已激活 Profile/草稿所有者、provider、规范化服务地址（适用时）、slot、文本及实际生成参数快照。发出替代 Preview（包括其他 slot）即撤销旧请求的界面有效性。已成功切换 Profile/Provider、实际 URL 修改、窗口关闭或请求对应 slot 的文本/有效音色/生成参数/启用状态改变时，撤销当前 Preview 有效性；无关 slot 编辑不必撤销，取消 Profile 切换或等价 URL 编辑不视为成功切换。即使先切走再切回相同配置，也不能使已撤销代次复活。回调在 Qt 主线程首先核对会话未关闭、最新有效请求代次与实际当前上下文；失效的成功/失败回调不调用 play_preview、不创建试听临时文件、不弹旧错误、不改变按钮/状态，不触发新请求。仅有效结果可播放或报告错误；无论成功或失败均释放该请求的 pending 状态，并通过 _refresh_availability 或等价统一入口按当前 provider readiness、slot 可用性、_running 和有效 Preview pending 状态重新计算控件，不无条件 setEnabled(True)。撤销请求时即清除相应 UI pending 状态并重新计算控件；其他有效操作仍按原规则可用，不能等待旧请求回来才恢复。普通 availability 刷新也不能提前重新启用仍属于当前 pending Preview 的按钮；替代请求可由其他合法 slot 发出。已有 Preview 播放器、临时文件清理、音频批处理安全边界不变；仅阻止迟到结果产生新的播放或界面副作用，不承诺中止已经开始播放的音频或远端正在生成的请求。旧 worker 仍按既有有限 deadline 完成及清理；不得自动重发，不写 collection/媒体/字段。此局部有效性检查覆盖现有 Edge/Kokoro 与新增 Studio 的共同 Preview 回调，不改 Edge 合成参数或 transport。批次开始时撤销仍在途的 Preview UI 请求，迟到 Preview 不污染批次控件；批次自身 snapshot、Cancel 与媒体提交合同仍按 §7.3。
+
+7.5 错误时无媒体或字段写入，单张失败沿用现有计数/继续规则；系统性故障按现行安全停止，不自动换 Provider。日志只记必要类别与 note ID，不泄露全文、prompt 或凭据。生成 MP3 成功不代表声学内容完整或质量合格，须用户试听。
 
 ## 8. 实施顺序和测试
 
@@ -150,15 +154,15 @@ M4 短句热 RTF 约1.45（Studio validation.md），3–6s 音频约4–9s 生�
 |---|---|
 | T01 | Studio 实际 Gradio info/list SSE；默认16（以实际 registry 为准）、新增/删除、legacy/空/离线、重复名；已分类缺 label 取名称部分、legacy 用完整 native ID，API 与 WebUI 完全一致；仅 metadata；synthesize 旧参数和输出回归。 |
 | T02 | Provider Factory；旧 Kokoro三参数与 Studio六参数区分；错误服务/URL/redirect、非同源下载、恶意 JSON/ID/重复、429、损坏/不同 MP3、失败不重发。T02a–d 专门验证 F01/F03，见下。 |
-| T03 | 新 Audio 会话首次发现一次；同会话切换 Voice/Profile/Provider、Preview/Generate 不重新发现；Studio 新增声音当前不出现；重开出现；失败 Retry、变更 URL、过期回调、关闭、删除已选声不替换/不写入；空名单不伪装失败。 |
-| T04 | 四 Voice 各参数独立、语言/分类、真实 ID/名称、重名、离线恢复、速度/默认值；D02 推荐固定后三参数，确保无对应新增 UI/Profile/Library 字段；没有未支持控件误传。 |
+| T03 | 新 Audio 会话首次发现一次；同会话切换 Voice/Profile/Provider、Preview/Generate 不重新发现；Studio 新增声音当前不出现；重开出现；失败 Retry、变更 URL、过期回调、关闭、删除已选声不替换/不写入；空名单不伪装失败；T03a–b 验证在途发现与编辑解耦。 |
+| T04 | 四 Voice 各参数独立、语言/分类、真实 ID/名称、重名、离线恢复、速度/默认值；D02 推荐固定后三参数，确保无对应新增 UI/Profile/Library 字段；没有未支持控件误传；T04a–b 验证明确清除与离线保留。 |
 | T05 | 旧 Edge/三 slot/V2 四 slot 迁移无损、幂等、备份、坏数据拒绝、revision、删除不复活；新旧 Profile/Library v1/v2 roundtrip、GitHub 导入导出、旧客户端拒绝不兼容数据、Text 数据不变；T05a–f 详见下（包含独立升级备份及本地/Library 身份边界）。 |
 | T06 | D03批准则 8语言/9口音、实际 subset、英文评级、旧英语服务、旧 locale、G2P failure；未批准则完整纯英语 Kokoro 回归。 |
-| T07 | Preview 不写媒体；1/10/100 合成测试笔记、随机参数冻结、空/超长/HTML、已有音频 Skip、确证 Replace、写前冲突、Cancel/close/迟到、媒体写失败/Undo、来源记录、旧入口不绕过；Edge 和 Kokoro 回归。 |
+| T07 | Preview 不写媒体；1/10/100 合成测试笔记、随机参数冻结、空/超长/HTML、已有音频 Skip、确证 Replace、写前冲突、Cancel/close/迟到、媒体写失败/Undo、来源记录、旧入口不绕过；Edge 和 Kokoro 回归；T07a–b 验证 Preview 生命周期。 |
 | T08 | 真实 Mac/Anki：先启动 Studio/Lite；独立测试 Profile 中实际探测、试听、合成、重开音色发现、关闭服务失败及 Retry；至少英语不同性别两种声音，已有中文音色时实测中文（无则记录 NOT_VERIFIED，不为测试自动造声）；D03批准则逐个可用语言验证。MP3 在 Anki 内可播放，移动同步按现行发布门槛。 |
 | T09 | 本地测试命令及结果、固定 SHA、打包依赖、未验证平台/条件明确；没有新 SDK、模型、自动服务、实时同步、额外 LLM 请求或真实库数据变更。 |
 
-### F01–F06 针对性回归
+### F01–F09 针对性回归
 
 | ID | 测试与明确断言 |
 |---|---|
@@ -172,18 +176,29 @@ M4 短句热 RTF 约1.45（Studio validation.md），3–6s 音频约4–9s 生�
 | T05d | 固定旧版本 parse_bundle 对新版 v2 拒绝，旧版 GitHub Save 不 PUT；用户同意升级兼容代价后才允许发布。新版白名单仍不导出凭据/动态列表，旧本地备份可读。 |
 | T05e | F05：已有 .pre-audio-v2.bak 的 V2 配置首次升级、混合已迁移/未迁移 Profile、直接旧 Edge 升级，断言独立 .pre-studio-audio.bak 为升级前完整原始字节且旧备份不变；新建配置/重复启动/普通保存与导入不额外备份。注入备份失败、既有不匹配或不完整备份、原子写失败及重启重试、畸形 breeze_gradio；断言原文件不被修改，成功备份不被覆盖，未提交快照不可用。验证 _load_config、_replace_raw、get_audio_snapshot、replace_audio、library_snapshot、merge_library 的入口保护，旧/坏磁盘基线不能由普通写入绕过备份；原本地 UUID、last_profile_id、Provider、Voice、Text/UI 数据与 Audio CAS 保持合同。 |
 | T05f | F06：v1/v2 解析、规范化、合并、导出均无本地 UUID、id/profile_id/last_profile_id；带 id/profile_id 输入拒绝，内部临时校验 UUID 不泄露；等价导入保留目标 UUID 及选择状态，真正新增/同名冲突改名仅分配新 UUID，重复导入不重复分配。不同设备本地 UUID 不影响等价比较，原生 voice ID 完整保留；原子提交失败不改变既有 mapping/选择。 |
+| T03a | F07：以可控异步测试替身挂起首次 Studio 列表，分别修改 Speed、Preview Text、Voice Category、其他 slot 参数、切换同地址 Profile、切至其他 Provider 后返回同地址；完成成功/失败结果，断言实际 list 请求计数均为1（包括在途合并与成功/空快照复用），最新草稿参数与 ID 不变，失败不自动重试；仅明确 Retry 产生一次新请求。 |
+| T03b | F07：探测期间实际修改 URL，旧代次成功/失败晚到全部丢弃；等价 URL 编辑不新增探测；切换不同地址 Profile 时有效旧 endpoint 结果仅保存至原内存状态，不影响当前控件；关闭后回调零 UI 操作，重开重新发现。用户新增声音当前成功 snapshot 不自动感知。 |
+| T04a | F08：四 slot 已配置英文 ID，切换中文/不匹配 Category 后旧 ID 保留且不静默替换，不能保存/生成；明确重选匹配 ID 恢复，或取消启用后激活 No voice 使 ID/name 清空，保存合法 disabled slot；启用空 ID 拒绝，单纯禁用不擦除。Studio 和 Kokoro 本地路径分别回归。 |
+| T04b | F08：离线、空名单、延迟探测、失败、程序化 currentIndex=-1、信号屏蔽重建不得擦除旧 ID；离线主动清除可用，迟到名单不得复活清除项；取消 Profile 切换（含 Save 失败）保留当前草稿及清除操作，其他 slot/Provider 与磁盘旧 Profile 不变，Discard 恢复已保存值。 |
+| T07a | F09：挂起 Preview 后成功切换 Provider/Profile、修改实际 URL、切换后返回、改变该 slot 有效参数/文本或关闭窗口；分别令旧请求成功与失败，断言无 play_preview、无临时试听文件、无旧错误、无按钮/状态修改、无媒体写入。取消 Profile 切换及等价 URL 编辑不使原请求无故失效。 |
+| T07b | F09：两个 slot 发出前后 Preview，旧成功/失败先后到达均不得影响最新请求；availability 刷新不能提前解禁当前 pending 按钮，撤销时按当前上下文恢复可用性，最新成功/失败后按 ready/running/slot 状态计算，不能在服务离线或批次运行时强制启用；批次开始使在途 Preview 失效，旧 worker 仍有界结束。Edge/Kokoro/Studio 共用回调回归。 |
 
 ## 9. 独立审计整改追踪与复审边界
 
 | 审计项 | 本版修订 | 状态 |
 |---|---|---|
 | F01 | §4.2、§7.2、T02a–c：统一 wall-clock deadline、有界 I/O 和读取清理，消除120秒误判 | 已吸收，待复审 |
-| F02 | §5.3、T05a–d：规范化、统一写 v2 候选、不降级、SHA 与重试合同 | 已吸收，版本决策待用户批准/复审 |
+| F02 | §5.3、T05a–d：规范化、统一写 v2 候选、不降级、SHA 与重试合同 | 第三轮核心版本转换、SHA/重试设计通过；D04 产品决定待批准，UI 入口及实施测试仍待核查 |
 | F03 | §4.1、§7.2、T02d：两个 Provider 全链路明确禁用代理 | 已吸收，待复审 |
 | F04 | §3.1–3.2、T01：名称回退与 Studio voice_choices 一致 | 已吸收，待复审 |
-| F05 | §5.2、T05e：独立 Studio 升级前完整备份、失败阻止写入、持久化入口保护 | 已吸收，待复审 |
-| F06 | §5.3、T05f：本地 UUID 与可移植 Library 明确分离，保持既有导入身份分配 | 已吸收，待复审 |
+| F05 | §5.2、T05e：独立 Studio 升级前完整备份、失败阻止写入、持久化入口保护 | 第三轮设计整改通过 |
+| F06 | §5.3、T05f：本地 UUID 与可移植 Library 明确分离，保持既有导入身份分配 | 第三轮设计整改通过 |
+| F07 | §4.3–4.4、T03a–b：发现请求身份与普通编辑解耦，同 endpoint 在途复用、回调按当前草稿过滤 | 已吸收，待复审 |
+| F08 | §4.5–4.6、§5.1、T04a–b：明确空选项、主动清除与异步空列表分离 | 已吸收，待复审 |
+| F09 | §7.4、T07a–b：Preview 最新代次与有效上下文检查，迟到结果无 UI/播放副作用 | 已吸收，待复审 |
 
-第二轮审计已核查 ConfigManager 迁移、原子持久化、revision 及 Library 规范化/等价比较的主要路径，定位 F05/F06；GitHub 跨版本合并及冲突重试仍未完整核查，Qt 四 Voice/Preview/随机选择/批处理仅定位入口，Cancel/CollectionOp/Undo/媒体写入/来源保护及 Lite 完整多语言映射、API enum 与异常处理仍未完成核查。这些是审计证据不足，不是已确认新增缺陷。下一轮须核查 F05/F06 的局部修订并继续完成上述剩余范围，不能把 F01–F06 已写入 SPEC 或本次文档修改等同于关闭审计。真实 Studio/Anki 协议仍 NOT_VERIFIED。D02 推荐固定参数，D03 独立授权，D04 推荐统一 v2 写入，均不视为用户已经批准。
+第三轮独立审计已完成 F05/F06 局部复核、GitHub Save/SHA/409/422 重试核心链及 Qt 四 Voice、语言筛选、Profile 切换、草稿、探测、Preview 源码核查。F02 核心设计合同及 F05/F06 设计整改通过，保留其验收要求；不必重新审计未修改的已通过条款，除非新条款造成直接冲突。F01/F03/F04 尚未正式关闭；F07/F08/F09 为本轮新增且已修订的确定问题。
+
+下一轮剩余静态范围：GitHub Save/Load 全部 UI 入口与本地文件导入（部分核查）；随机选择与批处理 _next() 函数体；Cancel、CollectionOp、Undo、媒体写入及来源保护完整调用链；UtterFolio Lite 完整语言映射、API enum、G2P 异常及旧 Kokoro 兼容；F01/F03/F04 的设计关闭及 F07–F09 局部复核。证据不足不等于已确认缺陷。实际 Gradio wire format、慢速 HTTP deadline/资源回收、真实 Anki 播放/CollectionOp/Undo/关闭、Lite 多语言 G2P 与 Studio 重开发现均为实施后 NOT_VERIFIED 验收事项，不因尚未实现或实测而单独认定为设计 FAIL。D02 推荐固定参数，D03 独立授权，D04 推荐统一 v2 写入，均不视为用户已经批准。
 
 独立审计必须覆盖配置/Library、完整 Qt 线程及可达入口，而非只看 Provider 函数。设计审计、架构 PASS、用户实施授权、技术 PASS、用户最终验收各自独立。此候选仅静态研究，未执行代码或真实 Anki；当前无实施/发布授权。
