@@ -1,7 +1,7 @@
 # AINotePro — UtterFolio Studio 接入与本地 TTS 多语言候选 SPEC
 
-日期：2026-12-08（第二版，F01–F04 集中修订）  
-状态：**DRAFT / NOT AUTHORIZED**，待独立设计复审、架构把关与用户实施授权。用户要求提交候选 SPEC 供审计，不授权实现。首版 12d42f833c3a71b06e0672100b969733b9c0ae42 的独立技术设计审计裁决 FAIL；本版吸收四项已确认的整改意见，不宣称关闭审计或补齐审计尚未核查的调用链。
+日期：2026-12-08（第三版，F05–F06 局部修订）  
+状态：**DRAFT / NOT AUTHORIZED**，待独立设计复审、架构把关与用户实施授权。用户要求提交候选 SPEC 供审计，不授权实现。首版 12d42f833c3a71b06e0672100b969733b9c0ae42 的独立技术设计审计裁决 FAIL；第二版 bc7f632f01d54ac553af7648a9e86c4b8a303064 的第二轮独立审计裁决 BLOCK，F01–F04 修订方向总体合理但尚未全部确认关闭，新增 F05/F06。本版仅补足 F05/F06 设计合同及验收，不宣称任何独立审计已通过或补齐尚未核查的调用链。
 
 固定基线：
 - [AINotePro c22f957e7f1877c843c05e74521fb4d6dd681561](https://github.com/ernestyu/AINotePro/tree/c22f957e7f1877c843c05e74521fb4d6dd681561)。
@@ -99,16 +99,23 @@ Studio:
 
 默认全部禁用、无固定 ID；name 可选提示，不是 identity。language=en/zh/registered；registered 时 category=registered, accent/gender=null；已分类 ID 与 slot category/accent/gender 和语言一致。结构校验独立于实时可用性，离线合法 ID 可保存/加载。保持现有严格跨字段结构：改变筛选后不匹配的旧 slot 暂为无效草稿，不能保存为不一致的正式配置；提示用户明确重选或禁用并清除不匹配 ID；不得自动修改原 Profile。禁用空 ID 合法。D02 推荐不保存 instruction/cfg_scale/seed，调用固定默认。其余字段、unknown keys 及 Text 凭据不改动。
 
-5.2 migrate_audio 深复制，先完成已有旧 Edge 和三 slot 升级，再仅为确实缺失 breeze_gradio 的 Profile 加入四 slot disabled 默认。已存在但畸形的新配置不是缺失，拒绝修复覆盖。无需真实服务在线。幂等、一次性备份原配置、原子写、revision 冲突保护、不复活删除 Profile、不填补用户未选 voice、不更改 Edge/Kokoro 当前选择及速度。ConfigManager default、snapshot、save、import 均统一执行迁移/验证，不能依赖一般 deep merge 吞掉 provider 独立配置。旧版 downgrade 不承诺使用新 provider，保留升级前备份且不得静默降级覆盖。
+5.2 本地 Audio 配置迁移与持久化（F05）
 
-5.3 Library 跨版本合同（F02，D04 候选，须用户批准版本策略）：
+- migrate_audio 是纯内存深复制变换，先完成已有旧 Edge 和三 slot 升级，再仅为确实缺失 breeze_gradio 的 Profile 加入四 slot disabled 默认。已有但畸形的新配置不是缺失，拒绝修复覆盖。完整候选配置须通过校验；无需真实服务在线。保留现有本地 Profile mapping key/UUID（含 legacy-edge-default）、last_profile_id、legacy_edge_v1_done、当前 provider、全部已有 slot/速度/选择及其他域业务数据；不复活删除 Profile、不填补未选 voice。新建 Profile 使用完整新默认值，不属于旧配置迁移。
+- **独立备份身份和触发条件**：使用 CONFIG_FILE + ".pre-studio-audio.bak"（通常 user_config.json.pre-studio-audio.bak），独立于 .pre-audio-v2.bak、schema_version=2 和旧迁移标记。在已有磁盘配置首次确实需要 Studio 加法迁移（包括直接从旧 Edge 升级而新建的迁移 Profile），且完整候选通过校验、即将原子写入时，必须先备份本次读取的原始完整配置字节。备份不是规范化后的 JSON、不是仅 Audio 子树，也不包含本次内存迁移或其他清理的修改。既有历史 Audio V2 备份不能替代本备份；旧 Edge 备份的既有合同仍保留。全新配置、已迁移配置的重复启动、正常新增/保存 Profile、普通 Library 导入不生成本升级备份。
+- **顺序和失败**：在 ConfigManager 现有 _CONFIG_LOCK 范围内完成读取、内存变换、校验、备份、原子写入及发布内存快照；备份成功且完整可读之前不得写回原配置，也不得把新配置发布为已提交状态。备份采用私有同目录临时文件与不覆盖既有备份的安全发布，权限不得比原配置更宽（POSIX 最多0600）；保留原始完整字节，禁止导出/同步/记录备份内容，因为可能包含其他域凭据。备份创建、校验或原子写失败明确报错，原配置与既有备份保持完整，不进入后续写入。若上次备份已成功但配置写入失败，重新启动时仅在既有备份与本次待迁移原始字节一致且安全可读时复用；若不同或备份不完整，不覆盖、不误认完成，明确提示用户保留旧备份后处理冲突，再重新尝试。成功迁移后不重写备份。无需新增迁移标记、状态机或跨进程同步协议。
+- **调用链边界**：_load_config 是既有配置的升级入口，在任何其他内存清理写回之前捕获原始文件并检查上述备份条件；不得将一般 deep merge 作为迁移。_replace_raw、get_audio_snapshot、replace_audio、library_snapshot、merge_library 等后续路径均使用同一新结构校验；这些读写入口遇到尚未升级或已畸形的磁盘数据时，拒绝本次操作并要求重新加载，不能在普通保存、Text/UI 修改、导入或 snapshot 时绕过备份静默迁移。_replace_raw 必须在接受 mutator 前确认磁盘基线已升级且结构有效，在写回前验证完整候选，继续使用原有 revision/Audio CAS 及原子整文件写入。Audio revision 从实际读取/提交的 Audio 数据计算；Text/UI 无关写入不改变 Audio CAS 语义。迁移失败时不将陈旧或半迁移快照用于后续保存。旧版 downgrade 不承诺使用新 provider，保留升级前备份且不得静默降级覆盖。
+
+不改变本地 Audio schema_version=2；迁移备份由真实缺失字段与实际持久化动作触发，不由版本号推断。
+
+5.3 Library 跨版本合同（F02/F06，D04 候选，须用户批准版本策略）：
 
 - **推荐单一新写入版本**：新插件读取 v1 和 v2；所有新本地导出、GitHub Save 的目标 wire format 为 v2。相比按 Profile 内容动态选择版本，此方案减少降级、默认值判断及重试分支。代价是旧插件不能读取新版 v2 文件（即使当前只使用 Edge）；用户须先升级需要共享同一 Library 的客户端，或继续保留旧版备份。此代价待用户明确裁决，不自动宣布兼容。如果用户选择保留条件式 v1 写入，必须先修订本条并再次审计；任何方案都不允许远程已是 v2 时降为 v1。
 - 读取阶段按原始 wire version 分别解析并验证：v1 使用旧已支持的 Edge/英文 Kokoro 合同，接受历史合法可选字段及既有迁移；拒绝夹带 Breeze/非英语等新版语义，不能先白名单投影丢弃已知新字段再验旧版本。v2 使用完整的新 Profile 合同。未知版本、错误格式、损坏配置或无法无损迁移均报错，保留原始文件；不得当成空 Library。白名单导出仍防止未知字段和凭据泄露，不能静默剥离已定义业务设置。D03 如未批准，遇到本版本不支持的非英语配置明确拒绝，不写回降级。
-- 验证后统一转换为同一内存表示：对 v1 补齐确定性的 disabled Studio 默认、现有合法缺省 locale 等；v2 使用同一默认规范化规则，只处理合法缺省，不修复畸形数据。Profile ID、名称、全部已保存 provider（含未激活 provider）、四 slot、字段、速度、预览等语义不变。_same_profile 比较除名称外的已规范化业务字段；可选显示名称仅作提示，不能造成相同 voice ID/配置的重复条目。保持现有大小写/NFC 名称、编号冲突、幂等 union、Advanced Default 等合同；同名实际不同配置仍按原规则保留，不覆盖或按内容全局去重。对于同一名字的等价 v1/v2 Profile，缺少/补齐默认 Studio 不能产生编号副本。
+- 验证后统一转换为同一内存表示：对 v1 补齐确定性的 disabled Studio 默认、现有合法缺省 locale 等；v2 使用同一默认规范化规则，只处理合法缺省，不修复畸形数据。名称、全部已保存 provider（含未激活 provider）、四 slot、字段、速度、预览等可移植业务语义不变。**本地 Profile UUID 不属于 Library 统一内存表示或 wire format**（F06）：v1/v2 的 Profile 均不包含本地 mapping key、id、profile_id、last_profile_id；输入含 id/profile_id 须沿用现有明确拒绝规则，不能先投影删除后接受。规范化校验若需要临时 UUID，只能在内部校验容器使用，不参与比较、返回、序列化或导入身份。Studio native voice ID（registered:...）和 Kokoro voice ID 是可移植业务字段，与本地 Profile UUID 不同，必须保留。_same_profile 比较除名称外的已规范化业务字段；可选显示名称仅作提示，不能造成相同 voice ID/配置的重复条目。保持现有大小写/NFC 名称、编号冲突、幂等 union、Advanced Default 等合同；同名实际不同配置仍按原规则保留，不覆盖或按内容全局去重。对于同一名字的等价 v1/v2 Profile，缺少/补齐默认 Studio 不能产生编号副本。ConfigManager.merge_library 保留目标设备现有 Profile mapping key/UUID、last_profile_id 和已有条目；对真正新增条目（包括同名不同配置经现有编号冲突规则改名的条目）才分配新的本地 UUID，并在同一次原子配置提交中写入。等价 Profile 不重建、不改 ID、不改选择状态；重复导入不额外分配 UUID。不同设备的同名等价业务配置可以有不同本地 UUID，不新增跨设备身份或映射机制。本地升级保留 UUID 的要求仅适用 §5.2 及目标设备既有条目，不适用于 Library 数据。
 - core/prompt_bundle.py 中 _PROVIDER_FIELDS/_VOICE_FIELDS/_profiles、make_bundle/parse_bundle/serialize_bundle/merge_audio_profiles/merge_bundles 及 ConfigManager、本地导入导出、GitHub load/save 必须使用上述同一合同。内部统一表示与输入 wire version 分离，保留实际远程版本信息以正确判断是否需要写入。新本地导出总为 v2；GitHub Save 先读取真实远程并解析，再规范化合并，序列化 v2；远程 v1 即使业务内容无变化，用户显式 Save 仍为一次 v2 升级写入（须在 UI/文档明确告知）；远程 v2 且规范化业务内容完全相同则沿用不写入语义。Load/普通打开不改远程文件。
 - GitHub 只有现有权限/仓库/分支检查确认目标文件确实不存在时才以空 Library 开始；解析/不支持版本/认证或其他错误终止整个 Save，零 PUT。使用当前远程 SHA 进行条件 PUT；409/422 冲突沿用现有最多3次尝试，每次重新读取实际远程文件、重新解析/规范化/合并并以最新 SHA 写 v2，不复用旧合并或旧 SHA，不降级，不覆盖并发新增内容。最终失败明确报错，不尝试无条件覆盖。旧插件读取远程 v2 应拒绝并终止 Save；须用固定旧版本行为回归验证，不能假定所有外部客户端都遵守此规则。
-- 保持现有900 KB/500 Profile 限额与凭据过滤，不导出动态 snapshot、音频、路径（既有允许的 loopback base_url 除外）、编码或授权信息。Text prompt 内容、ID/合并规则与既有 GitHub 配置不变。新增/变化的 schema 与完整示例在批准前明确；不得引入新的同步服务。
+- 保持现有900 KB/500 Profile 限额与凭据过滤，不导出动态 snapshot、音频、路径（既有允许的 loopback base_url 除外）、编码或授权信息。Text prompt 内容、本地 Profile UUID 分配与名称合并规则、既有 GitHub 配置不变。新增/变化的 schema 与完整示例在批准前明确；不得引入新的同步服务。
 
 独立复审须检查 ConfigManager 全部迁移、导入、持久化与 GitHub Save 调用链，确认统一表示不会造成无损迁移以外的改写。若选择 D04 的统一 v2，接受旧客户端无法读新导出是实施前的用户决策，并非审计者授权。
 
@@ -145,13 +152,13 @@ M4 短句热 RTF 约1.45（Studio validation.md），3–6s 音频约4–9s 生�
 | T02 | Provider Factory；旧 Kokoro三参数与 Studio六参数区分；错误服务/URL/redirect、非同源下载、恶意 JSON/ID/重复、429、损坏/不同 MP3、失败不重发。T02a–d 专门验证 F01/F03，见下。 |
 | T03 | 新 Audio 会话首次发现一次；同会话切换 Voice/Profile/Provider、Preview/Generate 不重新发现；Studio 新增声音当前不出现；重开出现；失败 Retry、变更 URL、过期回调、关闭、删除已选声不替换/不写入；空名单不伪装失败。 |
 | T04 | 四 Voice 各参数独立、语言/分类、真实 ID/名称、重名、离线恢复、速度/默认值；D02 推荐固定后三参数，确保无对应新增 UI/Profile/Library 字段；没有未支持控件误传。 |
-| T05 | 旧 Edge/三 slot/V2 四 slot 迁移无损、幂等、备份、坏数据拒绝、revision、删除不复活；新旧 Profile/Library v1/v2 roundtrip、GitHub 导入导出、旧客户端拒绝不兼容数据、Text 数据不变；T05a–d 详见下。 |
+| T05 | 旧 Edge/三 slot/V2 四 slot 迁移无损、幂等、备份、坏数据拒绝、revision、删除不复活；新旧 Profile/Library v1/v2 roundtrip、GitHub 导入导出、旧客户端拒绝不兼容数据、Text 数据不变；T05a–f 详见下（包含独立升级备份及本地/Library 身份边界）。 |
 | T06 | D03批准则 8语言/9口音、实际 subset、英文评级、旧英语服务、旧 locale、G2P failure；未批准则完整纯英语 Kokoro 回归。 |
 | T07 | Preview 不写媒体；1/10/100 合成测试笔记、随机参数冻结、空/超长/HTML、已有音频 Skip、确证 Replace、写前冲突、Cancel/close/迟到、媒体写失败/Undo、来源记录、旧入口不绕过；Edge 和 Kokoro 回归。 |
 | T08 | 真实 Mac/Anki：先启动 Studio/Lite；独立测试 Profile 中实际探测、试听、合成、重开音色发现、关闭服务失败及 Retry；至少英语不同性别两种声音，已有中文音色时实测中文（无则记录 NOT_VERIFIED，不为测试自动造声）；D03批准则逐个可用语言验证。MP3 在 Anki 内可播放，移动同步按现行发布门槛。 |
 | T09 | 本地测试命令及结果、固定 SHA、打包依赖、未验证平台/条件明确；没有新 SDK、模型、自动服务、实时同步、额外 LLM 请求或真实库数据变更。 |
 
-### F01–F04 针对性回归
+### F01–F06 针对性回归
 
 | ID | 测试与明确断言 |
 |---|---|
@@ -163,6 +170,8 @@ M4 短句热 RTF 约1.45（Studio validation.md），3–6s 音频约4–9s 生�
 | T05b | v1 本地导入后无损导出 v2；远程 v2 + 本地 v1 语义、远程 v1 + 本地 v2、两者均旧语义时的显式 Save 均输出 v2；v2 等价内容不 PUT；Load 不改远端；未知版本、v1 夹带新版语义、坏数据零 PUT。 |
 | T05c | 模拟 GitHub 409/422 后远程被另一客户端升级为 v2 或新增 Studio Profile；下一次 GET/parse/normalize/merge 保留新增设置，以新 SHA PUT v2；最多3次尝试，冲突耗尽明确失败；不可识别远程版本终止，不替换空 Library。 |
 | T05d | 固定旧版本 parse_bundle 对新版 v2 拒绝，旧版 GitHub Save 不 PUT；用户同意升级兼容代价后才允许发布。新版白名单仍不导出凭据/动态列表，旧本地备份可读。 |
+| T05e | F05：已有 .pre-audio-v2.bak 的 V2 配置首次升级、混合已迁移/未迁移 Profile、直接旧 Edge 升级，断言独立 .pre-studio-audio.bak 为升级前完整原始字节且旧备份不变；新建配置/重复启动/普通保存与导入不额外备份。注入备份失败、既有不匹配或不完整备份、原子写失败及重启重试、畸形 breeze_gradio；断言原文件不被修改，成功备份不被覆盖，未提交快照不可用。验证 _load_config、_replace_raw、get_audio_snapshot、replace_audio、library_snapshot、merge_library 的入口保护，旧/坏磁盘基线不能由普通写入绕过备份；原本地 UUID、last_profile_id、Provider、Voice、Text/UI 数据与 Audio CAS 保持合同。 |
+| T05f | F06：v1/v2 解析、规范化、合并、导出均无本地 UUID、id/profile_id/last_profile_id；带 id/profile_id 输入拒绝，内部临时校验 UUID 不泄露；等价导入保留目标 UUID 及选择状态，真正新增/同名冲突改名仅分配新 UUID，重复导入不重复分配。不同设备本地 UUID 不影响等价比较，原生 voice ID 完整保留；原子提交失败不改变既有 mapping/选择。 |
 
 ## 9. 独立审计整改追踪与复审边界
 
@@ -172,7 +181,9 @@ M4 短句热 RTF 约1.45（Studio validation.md），3–6s 音频约4–9s 生�
 | F02 | §5.3、T05a–d：规范化、统一写 v2 候选、不降级、SHA 与重试合同 | 已吸收，版本决策待用户批准/复审 |
 | F03 | §4.1、§7.2、T02d：两个 Provider 全链路明确禁用代理 | 已吸收，待复审 |
 | F04 | §3.1–3.2、T01：名称回退与 Studio voice_choices 一致 | 已吸收，待复审 |
+| F05 | §5.2、T05e：独立 Studio 升级前完整备份、失败阻止写入、持久化入口保护 | 已吸收，待复审 |
+| F06 | §5.3、T05f：本地 UUID 与可移植 Library 明确分离，保持既有导入身份分配 | 已吸收，待复审 |
 
-原审计对 ConfigManager 完整迁移/持久化、Qt 四 Voice/Preview/随机选择/批处理、Cancel/CollectionOp/Undo/媒体写入及 Lite 完整语言实现尚未完成核查；这些范围仍待复审，不得因 F01–F04 已写入 SPEC 而视为通过。真实 Studio/Anki 协议仍 NOT_VERIFIED。D02 推荐固定参数，D03 独立授权，D04 推荐统一 v2 写入，均不视为用户已经批准。
+第二轮审计已核查 ConfigManager 迁移、原子持久化、revision 及 Library 规范化/等价比较的主要路径，定位 F05/F06；GitHub 跨版本合并及冲突重试仍未完整核查，Qt 四 Voice/Preview/随机选择/批处理仅定位入口，Cancel/CollectionOp/Undo/媒体写入/来源保护及 Lite 完整多语言映射、API enum 与异常处理仍未完成核查。这些是审计证据不足，不是已确认新增缺陷。下一轮须核查 F05/F06 的局部修订并继续完成上述剩余范围，不能把 F01–F06 已写入 SPEC 或本次文档修改等同于关闭审计。真实 Studio/Anki 协议仍 NOT_VERIFIED。D02 推荐固定参数，D03 独立授权，D04 推荐统一 v2 写入，均不视为用户已经批准。
 
 独立审计必须覆盖配置/Library、完整 Qt 线程及可达入口，而非只看 Provider 函数。设计审计、架构 PASS、用户实施授权、技术 PASS、用户最终验收各自独立。此候选仅静态研究，未执行代码或真实 Anki；当前无实施/发布授权。
