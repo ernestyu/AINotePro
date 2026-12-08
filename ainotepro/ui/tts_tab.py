@@ -1441,6 +1441,7 @@ class TTSTab(QWidget):
         if not _collection_is_open(col):
             showWarning("No active Anki collection is open.")
             return
+        db_ref = getattr(col, "db", _NO_DB)
         ids = self._selected_note_ids()
         src, dst = self._draft["source_field"], self._draft["destination_field"]
         if not ids or not src or not dst:
@@ -1510,6 +1511,7 @@ class TTSTab(QWidget):
             self._collection_epoch != epoch
             or getattr(mw, "col", None) is not col
             or not _collection_is_open(col)
+            or (db_ref is not _NO_DB and getattr(col, "db", None) is not db_ref)
         ):
             showWarning("Anki collection closed or changed; audio batch was not started.")
             return
@@ -1519,7 +1521,7 @@ class TTSTab(QWidget):
         token = {
             "id": self._batch_id,
             "col": col,
-            "db": getattr(col, "db", _NO_DB),
+            "db": db_ref,
             "epoch": epoch,
             "invalidated": False,
             "counted": set(),
