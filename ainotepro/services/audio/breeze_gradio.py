@@ -35,13 +35,16 @@ def _validate_info(info):
     synth = get_named_endpoint(info, ("/synthesize", "synthesize"))
     if not isinstance(synth, dict):
         raise BreezeProbeError("Expected Studio /synthesize endpoint missing")
-    params = synth.get("parameters", [])
+    params = synth.get("parameters")
     if (
         not isinstance(params, list)
-        or [p.get("parameter_name") for p in params if isinstance(p, dict)] != _SYNTH_PARAMS
+        or len(params) != len(_SYNTH_PARAMS)
+        or not all(isinstance(p, dict) for p in params)
+        or [p.get("parameter_name") for p in params] != _SYNTH_PARAMS
     ):
         raise BreezeProbeError("Incompatible Studio /synthesize parameters")
-    if not isinstance(synth.get("returns"), list) or len(synth["returns"]) != 3:
+    returns = synth.get("returns")
+    if not isinstance(returns, list) or len(returns) != 3 or not all(isinstance(r, dict) for r in returns):
         raise BreezeProbeError("Incompatible Studio /synthesize outputs")
 
     lv = get_named_endpoint(info, ("/list_voices", "list_voices"))
@@ -53,9 +56,22 @@ def _validate_info(info):
         raise BreezeProbeError("Incompatible Studio /list_voices parameters")
     if not isinstance(lv_returns, list) or len(lv_returns) != 1 or not isinstance(lv_returns[0], dict):
         raise BreezeProbeError("Incompatible Studio /list_voices outputs")
-    ret_comp = str(lv_returns[0].get("component", "")).lower()
-    ret_py = str(((lv_returns[0].get("python_type") or {}).get("description", ""))).lower()
-    if ret_comp and ret_comp != "json" and "json" not in ret_py:
+    ret0 = lv_returns[0]
+    comp = ret0.get("component")
+    if comp is not None and not isinstance(comp, str):
+        raise BreezeProbeError("Invalid Studio /list_voices output component")
+    comp_norm = comp.strip().lower() if isinstance(comp, str) else ""
+    if comp_norm and comp_norm != "json":
+        raise BreezeProbeError("Studio /list_voices must return JSON")
+    py_info = ret0.get("python_type")
+    if py_info is not None and not isinstance(py_info, dict):
+        raise BreezeProbeError("Invalid Studio /list_voices output python_type")
+    type_info = ret0.get("type")
+    if type_info is not None and not isinstance(type_info, dict):
+        raise BreezeProbeError("Invalid Studio /list_voices output type")
+    py_desc = str((py_info or {}).get("description", "")).lower()
+    type_desc = str((type_info or {}).get("description", "")).lower()
+    if comp_norm != "json" and "json" not in py_desc and "json" not in type_desc:
         raise BreezeProbeError("Studio /list_voices must return JSON")
 
 
@@ -84,7 +100,7 @@ def _validate_voice_list_result(result):
         if not validate_single_line_name(name, allow_empty=False, max_len=120):
             raise BreezeProbeError("Invalid Studio voice display name")
         category = entry.get("category")
-        if category not in BREEZE_CATEGORY_MAP:
+        if not isinstance(category, str) or category not in BREEZE_CATEGORY_MAP:
             raise BreezeProbeError("Invalid Studio voice category")
         match = BREEZE_CLASSIFIED_RE.fullmatch(native)
         if category == "registered":

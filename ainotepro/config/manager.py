@@ -198,7 +198,7 @@ class ConfigManager:
 
     @staticmethod
     def _read_verified_backup(backup_path: str, allowed_mask: int) -> bytes:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(backup_path, flags)
         except OSError as exc:
@@ -206,7 +206,12 @@ class ConfigManager:
                 "Existing pre-Studio configuration backup is unsafe or unreadable"
             ) from exc
         try:
-            with os.fdopen(fd, "rb") as stream:
+            try:
+                stream = os.fdopen(fd, "rb")
+            except OSError:
+                os.close(fd)
+                raise
+            with stream:
                 st = os.fstat(stream.fileno())
                 if not stat.S_ISREG(st.st_mode):
                     raise RuntimeError(

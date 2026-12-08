@@ -974,6 +974,292 @@ class LocalGradioTransportTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_f14_fixed_length_sse_truncation_and_streaming_completion(self):
+        mp3 = _valid_mp3()
+        keep_open = threading.Event()
+        complete_line = f"event: complete\ndata: {json.dumps(['/gradio_api/file=ok.mp3', '/gradio_api/file=ok.mp3', 'ok'])}\n\n".encode()
+
+        class SseLengthHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            mode = "trunc_fixed"
+
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.dumps({"event_id": "sse1"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path.startswith("/gradio_api/file="):
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(mp3)))
+                    self.end_headers()
+                    self.wfile.write(mp3)
+                    return
+                if self.mode == "trunc_fixed":
+                    # Valid complete event, declared Content-Length misses 100 trailing bytes at EOF.
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(complete_line) + 100))
+                    self.end_headers()
+                    self.wfile.write(complete_line)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                if self.mode == "exact_fixed":
+                    body = complete_line + b": padding\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(complete_line)
+                    self.wfile.flush()
+                    time.sleep(0.02)
+                    self.wfile.write(b": padding\n")
+                    self.wfile.flush()
+                    return
+                if self.mode == "oversize_cl":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(gt.MAX_SSE_STREAM + 1))
+                    self.end_headers()
+                    self.close_connection = True
+                    return
+                # Streaming chunked Gradio SSE returns immediately on complete without waiting for EOF.
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(f"{len(complete_line):x}\r\n".encode() + complete_line + b"\r\n")
+                self.wfile.flush()
+                keep_open.wait(timeout=3.0)
+                self.wfile.write(b"0\r\n\r\n")
+
+        server, base = _start_server(SseLengthHandler)
+        try:
+            SseLengthHandler.mode = "trunc_fixed"
+            with self.assertRaisesRegex(KokoroQueueError, "Incomplete"):
+                BreezeGradioProvider().generate("hi", {"base_url": base, "voice": "registered:us_female__Emma", "speed": 1.0})
+
+            SseLengthHandler.mode = "oversize_cl"
+            with self.assertRaisesRegex(BreezeValidationError, "size limit"):
+                BreezeGradioProvider().generate("hi", {"base_url": base, "voice": "registered:us_female__Emma", "speed": 1.0})
+
+            SseLengthHandler.mode = "exact_fixed"
+            self.assertEqual(
+                BreezeGradioProvider().generate("hi", {"base_url": base, "voice": "registered:us_female__Emma", "speed": 1.0}),
+                mp3,
+            )
+
+            SseLengthHandler.mode = "chunked_stream"
+            t0 = time.monotonic()
+            out = BreezeGradioProvider().generate(
+                "hi", {"base_url": base, "voice": "registered:us_female__Emma", "speed": 1.0}, timeout=2.0
+            )
+            self.assertEqual(out, mp3)
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            keep_open.set()
+            server.shutdown()
+            server.server_close()
+
+    def test_f15_malformed_url_and_base_url_never_leak_sensitive_markers(self):
+        base_secret = "SECRET-BASE-TOKEN-9911"
+        dl_secret = "SECRET-DOWNLOAD-TOKEN-8822"
+        with self.assertRaises(BreezeProbeError) as pctx:
+            BreezeGradioProvider().probe({"base_url": f"http://[{base_secret}/"})
+        self.assertNotIn(base_secret, str(pctx.exception))
+
+        with self.assertRaises(KokoroValidationError) as gctx:
+            KokoroGradioProvider().generate("hi", {"base_url": f"http://127.0.0.1:badport/{base_secret}", "voice": "af_heart", "speed": 1.0})
+        self.assertNotIn(base_secret, str(gctx.exception))
+
+        class BadDownloadHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.dumps({"event_id": "dl1"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                malicious = f"http://[{dl_secret}/gradio_api/file=evil.mp3"
+                ev = f"event: complete\ndata: {json.dumps([{'url': malicious}, {'url': malicious}, 'ok'])}\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(ev)
+
+        server, base = _start_server(BadDownloadHandler)
+        try:
+            with self.assertRaises(BreezeValidationError) as dctx:
+                BreezeGradioProvider().generate("hi", {"base_url": base, "voice": "registered:us_female__Emma", "speed": 1.0})
+            self.assertNotIn(dl_secret, str(dctx.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_f20_strict_provider_schema_and_voice_bounds(self):
+        too_many_voices = [f"af_v{i}" for i in range(gt.MAX_VOICES + 1)]
+
+        class SchemaHandler(http.server.BaseHTTPRequestHandler):
+            info_payload = {}
+            lv_payload = []
+            cfg_payload = {}
+
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.dumps({"event_id": "s1"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/gradio_api/info":
+                    body = json.dumps(self.info_payload).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/config":
+                    body = json.dumps(self.cfg_payload).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    body = f"event: complete\ndata: {json.dumps([self.lv_payload])}\n\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        server, base = _start_server(SchemaHandler)
+        valid_breeze_synth = {
+            "parameters": [{"parameter_name": n} for n in ("text", "voice", "speed", "instruction", "seed", "cfg_scale")],
+            "returns": [{}, {}, {}],
+        }
+        try:
+            # 1. Extra non-dict item in /synthesize parameters must fail both providers.
+            SchemaHandler.info_payload = {
+                "named_endpoints": {
+                    "/synthesize": {
+                        "parameters": ["junk", *valid_breeze_synth["parameters"]],
+                        "returns": [{}, {}, {}],
+                    },
+                    "/list_voices": {"parameters": [], "returns": [{"component": "Json"}]},
+                }
+            }
+            with self.assertRaises(BreezeProbeError):
+                BreezeGradioProvider().probe({"base_url": base})
+
+            SchemaHandler.info_payload = {
+                "named_endpoints": {
+                    "/synthesize": {
+                        "parameters": [{"parameter_name": "text"}, None, {"parameter_name": "voice"}, {"parameter_name": "speed"}],
+                        "returns": [{}, {}, {}],
+                    }
+                }
+            }
+            with self.assertRaises(KokoroProbeError):
+                KokoroGradioProvider().probe({"base_url": base})
+
+            # 2. Studio /list_voices return schema must unambiguously identify Json and tolerate malformed types cleanly.
+            for bad_ret in ({}, {"component": "Textbox"}, {"component": "Json", "python_type": ["not-dict"]}, {"type": "not-dict"}):
+                SchemaHandler.info_payload = {
+                    "named_endpoints": {
+                        "/synthesize": valid_breeze_synth,
+                        "/list_voices": {"parameters": [], "returns": [bad_ret]},
+                    }
+                }
+                with self.assertRaises(BreezeProbeError):
+                    BreezeGradioProvider().probe({"base_url": base})
+
+            # 3. Unhashable category type in Studio /list_voices payload must raise BreezeProbeError, not TypeError.
+            SchemaHandler.info_payload = {
+                "named_endpoints": {
+                    "/synthesize": valid_breeze_synth,
+                    "/list_voices": {"parameters": [], "returns": [{"component": "Json"}]},
+                }
+            }
+            for bad_cat in ([], {"category": "us_female"}, 123):
+                SchemaHandler.lv_payload = {
+                    "schema_version": 1,
+                    "voices": [{
+                        "id": "registered:us_female__Emma",
+                        "name": "Emma",
+                        "language": "en",
+                        "category": bad_cat,
+                        "accent": "American",
+                        "gender": "Female",
+                    }],
+                }
+                with self.assertRaises(BreezeProbeError):
+                    BreezeGradioProvider().probe({"base_url": base})
+
+            # 4. Kokoro MAX_VOICES enforced on enum, component props, and /config fallback.
+            SchemaHandler.info_payload = {
+                "named_endpoints": {
+                    "/synthesize": {
+                        "parameters": [
+                            {"parameter_name": "text"},
+                            {"parameter_name": "voice", "type": {"enum": too_many_voices}},
+                            {"parameter_name": "speed"},
+                        ],
+                        "returns": [{}, {}, {}],
+                    }
+                }
+            }
+            with self.assertRaisesRegex(KokoroProbeError, str(gt.MAX_VOICES)):
+                KokoroGradioProvider().probe({"base_url": base})
+
+            SchemaHandler.info_payload = {
+                "named_endpoints": {
+                    "/synthesize": {
+                        "parameters": [
+                            {"parameter_name": "text"},
+                            {"parameter_name": "voice", "component": {"props": {"choices": too_many_voices}}},
+                            {"parameter_name": "speed"},
+                        ],
+                        "returns": [{}, {}, {}],
+                    }
+                }
+            }
+            with self.assertRaisesRegex(KokoroProbeError, str(gt.MAX_VOICES)):
+                KokoroGradioProvider().probe({"base_url": base})
+
+            SchemaHandler.info_payload = {
+                "named_endpoints": {
+                    "/synthesize": {
+                        "parameters": [
+                            {"parameter_name": "text"},
+                            {"parameter_name": "voice"},
+                            {"parameter_name": "speed"},
+                        ],
+                        "returns": [{}, {}, {}],
+                    }
+                }
+            }
+            SchemaHandler.cfg_payload = {
+                "dependencies": [{"api_name": "synthesize", "inputs": [1, 2, 3]}],
+                "components": [{"id": 2, "type": "dropdown", "props": {"choices": too_many_voices}}],
+            }
+            with self.assertRaisesRegex(KokoroProbeError, str(gt.MAX_VOICES)):
+                KokoroGradioProvider().probe({"base_url": base})
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

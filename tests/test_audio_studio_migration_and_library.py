@@ -497,6 +497,36 @@ class AudioStudioMigrationAndLibraryTests(unittest.TestCase):
         cfg.merge_library(incoming)
         self.assertEqual(set(cfg.get_audio()["profiles"].keys()), {orig_pid, added_pid})
 
+    def test_f18_nonregular_fifo_and_directory_backup_rejected_without_blocking(self):
+        import time
+
+        v1 = {
+            "provider": "edge_tts",
+            "edge_tts": {"language_name": "English (United States)", "voices": [{"voice": "en-US-AriaNeural"}]},
+            "kokoro_gradio": {"base_url": "http://127.0.0.1:7860", "voices": []},
+        }
+        orig_bytes = json.dumps({"audio": v1}).encode("utf-8")
+        Path(self.config_path).write_bytes(orig_bytes)
+
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.backup_path, 0o600)
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "regular file"):
+                manager.ConfigManager()
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(Path(self.config_path).read_bytes(), orig_bytes)
+            self.assertTrue(stat.S_ISFIFO(os.lstat(self.backup_path).st_mode))
+            os.unlink(self.backup_path)
+
+        os.mkdir(self.backup_path, 0o700)
+        try:
+            with self.assertRaises(RuntimeError):
+                manager.ConfigManager()
+            self.assertEqual(Path(self.config_path).read_bytes(), orig_bytes)
+            self.assertTrue(os.path.isdir(self.backup_path))
+        finally:
+            os.rmdir(self.backup_path)
+
 
 if __name__ == "__main__":
     unittest.main()

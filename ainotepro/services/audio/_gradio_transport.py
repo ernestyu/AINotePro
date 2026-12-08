@@ -207,23 +207,31 @@ def remaining_deadline(deadline, error_class=LocalGradioError):
 def canonical_loopback_url(url, *, error_class=LocalGradioValidationError):
     if not isinstance(url, str):
         raise error_class("Only local loopback HTTP Gradio endpoints are permitted")
-    parts = urllib.parse.urlsplit(url.strip())
     try:
+        parts = urllib.parse.urlsplit(url.strip())
+        scheme = parts.scheme
+        hostname = parts.hostname
         port = parts.port
+        username = parts.username
+        password = parts.password
+        path = parts.path
+        query = parts.query
+        fragment = parts.fragment
+        netloc = parts.netloc
     except ValueError as exc:
-        raise error_class("Invalid local Gradio port") from exc
+        raise error_class("Only local loopback HTTP Gradio endpoints are permitted") from exc
     if (
-        parts.scheme != "http"
-        or parts.hostname not in ("127.0.0.1", "::1", "localhost")
-        or parts.username
-        or parts.password
-        or parts.path not in ("", "/")
-        or parts.query
-        or parts.fragment
-        or (not port and parts.netloc.endswith(":"))
+        scheme != "http"
+        or hostname not in ("127.0.0.1", "::1", "localhost")
+        or username
+        or password
+        or path not in ("", "/")
+        or query
+        or fragment
+        or (not port and netloc.endswith(":"))
     ):
         raise error_class("Only local loopback HTTP Gradio endpoints are permitted")
-    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    host = f"[{hostname}]" if ":" in hostname else hostname
     return f"http://{host}:{port or 80}"
 
 
@@ -433,25 +441,37 @@ def _open_direct(endpoint: LoopbackEndpoint, path: str, deadline: float, *,
         raise
 
 
+def _parse_declared_content_length(resp: http.client.HTTPResponse, max_bytes: int, *,
+                                   size_error_class=LocalGradioValidationError,
+                                   size_message="Gradio response exceeds size limit"):
+    if getattr(resp, "chunked", False):
+        return None
+    headers = getattr(resp, "headers", None)
+    cl_values = (
+        headers.get_all("Content-Length")
+        if headers is not None and hasattr(headers, "get_all")
+        else ([resp.getheader("Content-Length")] if resp.getheader("Content-Length") is not None else [])
+    )
+    if not cl_values:
+        return None
+    if len(cl_values) > 1 or not isinstance(cl_values[0], str) or not re.fullmatch(r"\s*[0-9]+\s*", cl_values[0]):
+        raise size_error_class("Invalid Content-Length header")
+    declared_length = int(cl_values[0].strip())
+    if declared_length > max_bytes:
+        raise size_error_class(size_message)
+    return declared_length
+
+
 def _read_bounded(conn: _PinnedHTTPConnection, resp: http.client.HTTPResponse,
                   max_bytes: int, deadline: float, *,
                   error_class=LocalGradioError,
                   size_error_class=LocalGradioValidationError,
                   size_message="Gradio response exceeds size limit"):
-    declared_length = None
-    if not getattr(resp, "chunked", False):
-        headers = getattr(resp, "headers", None)
-        cl_values = (
-            headers.get_all("Content-Length")
-            if headers is not None and hasattr(headers, "get_all")
-            else ([resp.getheader("Content-Length")] if resp.getheader("Content-Length") is not None else [])
-        )
-        if cl_values:
-            if len(cl_values) > 1 or not isinstance(cl_values[0], str) or not re.fullmatch(r"\s*[0-9]+\s*", cl_values[0]):
-                raise size_error_class("Invalid Content-Length header")
-            declared_length = int(cl_values[0].strip())
-            if declared_length > max_bytes:
-                raise size_error_class(size_message)
+    declared_length = _parse_declared_content_length(
+        resp, max_bytes,
+        size_error_class=size_error_class,
+        size_message=size_message,
+    )
 
     chunks = []
     total = 0
@@ -539,11 +559,36 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
                           deadline: float, *, error_class=LocalGradioQueueError,
                           validation_class=LocalGradioValidationError):
     """Incrementally parse SSE under strict line, event, stream, and wall-clock bounds."""
+    declared_length = _parse_declared_content_length(
+        resp, MAX_SSE_STREAM,
+        size_error_class=validation_class,
+        size_message="Gradio SSE stream exceeds size limit",
+    )
     stream_bytes = 0
     line_buf = bytearray()
     event_name = ""
     data_lines = []
     event_data_bytes = 0
+
+    def verify_fixed_length_completion():
+        nonlocal stream_bytes
+        if declared_length is None:
+            return
+        while not (stream_bytes == declared_length and getattr(resp, "length", 0) in (None, 0)):
+            conn.refresh_socket_timeout()
+            try:
+                tail = resp.read1(_READ_CHUNK) if hasattr(resp, "read1") else resp.read(_READ_CHUNK)
+            except (OSError, TimeoutError, http.client.HTTPException) as exc:
+                raise _classify_transport_exception(exc, conn.expired, deadline, error_class, mid_transfer=True) from exc
+            if conn.expired or time.monotonic() >= deadline:
+                raise error_class("Deadline exceeded")
+            if not tail:
+                break
+            stream_bytes += len(tail)
+            if stream_bytes > MAX_SSE_STREAM:
+                raise validation_class("Gradio SSE stream exceeds size limit")
+        if stream_bytes != declared_length or getattr(resp, "length", 0) not in (None, 0):
+            raise error_class("Incomplete HTTP response")
 
     def dispatch_event():
         nonlocal event_name, data_lines, event_data_bytes
@@ -621,6 +666,7 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
                 raw_line = segment
             completed = handle_line(raw_line)
             if completed is not _NO_EVENT:
+                verify_fixed_length_completion()
                 return completed
             start = nl + 1
 
@@ -630,6 +676,8 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
         # Validate encoding of partial trailing bytes; never treat an unterminated
         # event at EOF as a complete SSE message.
         handle_line(bytes(line_buf))
+    if declared_length is not None and (stream_bytes != declared_length or getattr(resp, "length", 0) not in (None, 0)):
+        raise error_class("Incomplete HTTP response")
     raise error_class("Gradio queue ended: stream closed before completion")
 
 
@@ -646,21 +694,27 @@ def resolve_file_target(endpoint: LoopbackEndpoint, value, *,
         raise error_class("Gradio file result has no URL/path")
     if url.startswith("/"):
         url = endpoint.canonical_url + url
-    parsed = urllib.parse.urlsplit(url)
     try:
-        parsed_port = parsed.port or (80 if parsed.scheme == "http" else None)
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme
+        hostname = parsed.hostname
+        parsed_port = parsed.port or (80 if scheme == "http" else None)
+        username = parsed.username
+        password = parsed.password
+        parsed_path = parsed.path
+        parsed_query = parsed.query
     except ValueError as exc:
         raise error_class("Unexpected or nonlocal Gradio download URL") from exc
     if (
-        parsed.scheme != "http"
-        or parsed.hostname != endpoint.hostname
+        scheme != "http"
+        or hostname != endpoint.hostname
         or parsed_port != endpoint.port
-        or parsed.username
-        or parsed.password
-        or not parsed.path.startswith(("/gradio_api/file=", "/file="))
+        or username
+        or password
+        or not parsed_path.startswith(("/gradio_api/file=", "/file="))
     ):
         raise error_class("Unexpected or nonlocal Gradio download URL")
-    return parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    return parsed_path + (f"?{parsed_query}" if parsed_query else "")
 
 
 def download_mp3(endpoint: LoopbackEndpoint, request_target: str, deadline: float):

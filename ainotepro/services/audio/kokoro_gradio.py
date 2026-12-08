@@ -8,6 +8,7 @@ from ._gradio_transport import (
     KOKORO_PREFIX_MAP,
     KOKORO_RE,
     MAX_TEXT,
+    MAX_VOICES,
     PROBE_SECONDS,
     TOTAL_SECONDS,
     LocalGradioDownloadError as KokoroDownloadError,
@@ -34,13 +35,16 @@ def _endpoint(info):
     ep = get_named_endpoint(info, ("/synthesize", "synthesize"))
     if not isinstance(ep, dict):
         raise KokoroProbeError("Expected Gradio /synthesize endpoint missing")
-    params = ep.get("parameters", [])
+    params = ep.get("parameters")
     if (
         not isinstance(params, list)
-        or [p.get("parameter_name") for p in params if isinstance(p, dict)] != ["text", "voice", "speed"]
+        or len(params) != 3
+        or not all(isinstance(p, dict) for p in params)
+        or [p.get("parameter_name") for p in params] != ["text", "voice", "speed"]
     ):
         raise KokoroProbeError("Incompatible Gradio /synthesize parameters")
-    if not isinstance(ep.get("returns"), list) or len(ep["returns"]) != 3:
+    returns = ep.get("returns")
+    if not isinstance(returns, list) or len(returns) != 3 or not all(isinstance(r, dict) for r in returns):
         raise KokoroProbeError("Incompatible Gradio /synthesize outputs")
     return params
 
@@ -89,10 +93,18 @@ def _voices_from_config(cfg):
     comp = comp_matches[0]
     if str(comp.get("type", "")).lower() != "dropdown":
         raise KokoroProbeError("Synthesize voice input component is not a dropdown")
-    choices = (comp.get("props") or {}).get("choices")
+    props = comp.get("props")
+    if not isinstance(props, dict):
+        raise KokoroProbeError("Invalid voice component props in /config")
+    choices = props.get("choices")
     if not isinstance(choices, list):
         raise KokoroProbeError("Synthesize voice dropdown has no choices in /config")
-    return sorted(set(_voice_choices(choices)))
+    if len(choices) > MAX_VOICES:
+        raise KokoroProbeError(f"Kokoro voice list exceeds maximum of {MAX_VOICES} voices")
+    voices = sorted(set(_voice_choices(choices)))
+    if len(voices) > MAX_VOICES:
+        raise KokoroProbeError(f"Kokoro voice list exceeds maximum of {MAX_VOICES} voices")
+    return voices
 
 
 def _discover_voices(endpoint, params, deadline):
@@ -103,19 +115,29 @@ def _discover_voices(endpoint, params, deadline):
     if isinstance(kind, dict) and "enum" in kind:
         if not isinstance(kind["enum"], list):
             raise KokoroProbeError("Invalid Kokoro voice enum")
+        if len(kind["enum"]) > MAX_VOICES:
+            raise KokoroProbeError(f"Kokoro voice list exceeds maximum of {MAX_VOICES} voices")
         voices = sorted(set(_voice_choices(kind["enum"])))
         if not voices:
             raise KokoroProbeError("No valid Kokoro voices in /synthesize enum")
+        if len(voices) > MAX_VOICES:
+            raise KokoroProbeError(f"Kokoro voice list exceeds maximum of {MAX_VOICES} voices")
         return voices
     component = voice_param.get("component")
     if isinstance(component, dict):
-        props = component.get("props") or {}
-        if "choices" in props:
+        props = component.get("props")
+        if props is not None and not isinstance(props, dict):
+            raise KokoroProbeError("Invalid Kokoro voice component props")
+        if isinstance(props, dict) and "choices" in props:
             if not isinstance(props["choices"], list):
                 raise KokoroProbeError("Invalid Kokoro voice component choices")
+            if len(props["choices"]) > MAX_VOICES:
+                raise KokoroProbeError(f"Kokoro voice list exceeds maximum of {MAX_VOICES} voices")
             voices = sorted(set(_voice_choices(props["choices"])))
             if not voices:
                 raise KokoroProbeError("No valid Kokoro voices in /synthesize component choices")
+            if len(voices) > MAX_VOICES:
+                raise KokoroProbeError(f"Kokoro voice list exceeds maximum of {MAX_VOICES} voices")
             return voices
     cfg = request_json(
         endpoint, "/config", deadline,

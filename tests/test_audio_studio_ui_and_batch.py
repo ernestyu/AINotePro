@@ -1043,6 +1043,88 @@ class StudioAudioUIAndBatchTests(unittest.TestCase):
         self.assertEqual(sum(tab4._results.values()), 2)
         self.assertEqual(tab4._results, {"cancelled": 2})
 
+    def test_f15_ui_and_logs_do_not_leak_malformed_url_markers(self):
+        import http.server
+        import io
+        import contextlib
+        from unittest.mock import patch
+
+        secret_base = "SENSITIVE-UI-BASE-7711"
+        secret_dl = "SENSITIVE-UI-DL-6622"
+
+        class BadDlHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.dumps({"event_id": "bad1"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                malicious = f"http://[{secret_dl}/gradio_api/file=x.mp3"
+                body = f"event: complete\ndata: {json.dumps([{'url': malicious}, {'url': malicious}, 'ok'])}\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BadDlHandler)
+        __import__("threading").Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            tab, _ = self._new_tab()
+            self.pending_tasks[-1].resolve_ok(_make_studio_voices())
+            # 1. Malformed base URL probe via Retry must not leak base secret into status_label or Retry UI.
+            tab.url_edit.setText(f"http://[{secret_base}/")
+            tab._url_changed()
+            task = self.pending_tasks.pop()
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                try:
+                    task.target()
+                except Exception as exc:
+                    task.resolve_err(str(exc))
+                else:
+                    self.fail("Expected malformed base URL probe to fail")
+            self.assertNotIn(secret_base, tab.status_label.text())
+            self.assertNotIn(secret_base, stdout.getvalue())
+
+            # 2. Server-returned malformed download URL in Preview & Batch must not leak into warnings or logs.
+            bad_dl_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            tab.url_edit.setText(bad_dl_url)
+            tab._url_changed()
+            self.pending_tasks.pop().resolve_ok(_make_studio_voices())
+            self.warnings.clear()
+            tab._preview(0)
+            ptask = self.pending_tasks.pop()
+            with contextlib.redirect_stdout(stdout):
+                try:
+                    ptask.target()
+                except Exception as exc:
+                    ptask.resolve_err(str(exc))
+                else:
+                    self.fail("Expected malformed download URL to fail")
+            self.assertTrue(self.warnings)
+            self.assertNotIn(secret_dl, "\n".join(self.warnings))
+            self.assertNotIn(secret_dl, stdout.getvalue())
+
+            tab.on_generate_tts()
+            btask = self.pending_tasks.pop()
+            with contextlib.redirect_stdout(stdout):
+                try:
+                    btask.target()
+                except Exception as exc:
+                    btask.resolve_err(str(exc))
+                else:
+                    self.fail("Expected malformed download URL in batch to fail")
+            self.assertNotIn(secret_dl, stdout.getvalue())
+            self.assertEqual(self.col.update_calls, 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 try:
     import PyQt6  # noqa: F401
