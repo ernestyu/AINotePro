@@ -4,27 +4,27 @@ from typing import Optional
 from aqt import mw
 
 
-def add_binary_to_media_collection(data: bytes, filename_hint: str) -> str:
+def add_binary_to_media_collection(data: bytes, filename_hint: str, *, col=None, media=None) -> str:
     """Write binary data into Anki media and return the stored filename.
 
     Uses Anki's media manager to avoid duplicates and ensure correct hashing.
     """
     if not data:
         raise ValueError("No data to save to media collection")
-    media = mw.col.media
-    if hasattr(media, "write_data"):
-        stored_name = media.write_data(filename_hint, data)
+    target_media = media if media is not None else (col.media if col is not None else mw.col.media)
+    if hasattr(target_media, "write_data"):
+        stored_name = target_media.write_data(filename_hint, data)
     else:
-        stored_name = media.writeData(filename_hint, data)
+        stored_name = target_media.writeData(filename_hint, data)
     return stored_name
 
 
-def add_image_to_media_collection(image_data: bytes, filename_hint: str = "generated.png") -> str:
-    return add_binary_to_media_collection(image_data, filename_hint)
+def add_image_to_media_collection(image_data: bytes, filename_hint: str = "generated.png", *, col=None, media=None) -> str:
+    return add_binary_to_media_collection(image_data, filename_hint, col=col, media=media)
 
 
-def add_audio_to_media_collection(audio_data: bytes, filename_hint: str = "generated.mp3") -> str:
-    return add_binary_to_media_collection(audio_data, filename_hint)
+def add_audio_to_media_collection(audio_data: bytes, filename_hint: str = "generated.mp3", *, col=None, media=None) -> str:
+    return add_binary_to_media_collection(audio_data, filename_hint, col=col, media=media)
 
 
 def get_field_content(note, field_name: str, default: str = "") -> str:

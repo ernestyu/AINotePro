@@ -1,4 +1,4 @@
-"""Audio V2 UI: four-Voice layout with profiles and asynchronous generation.
+"""Audio V2 UI: four-Voice layout with profiles, UtterFolio Studio/Lite, and safe batch commit.
 
 No Anki collection or Qt widgets are accessed from background workers.
 """
@@ -6,40 +6,55 @@ from __future__ import annotations
 
 import copy
 import html
-import os
 import random
 import re
-from ..core.audio_preview import play_preview, stop_previews
+import weakref
 
 from aqt import mw
 from aqt.qt import (
     QWidget, QVBoxLayout, QLabel, QHBoxLayout, QPushButton, QComboBox, QCheckBox,
-    QLineEdit, QSlider, QGroupBox, QSizePolicy, QFrame, Qt, QProgressDialog,
+    QLineEdit, QSlider, QGroupBox, QFrame, Qt, QProgressDialog,
     QMessageBox, QTimer, QStyle
 )
 from aqt.utils import showInfo, showWarning
 
 from ..config.manager import ConfigManager
 from ..config.audio_profiles import VOICE_SLOTS, new_profile_id, validate_audio
-from ..gen_audio.models.edge_tts.tts_handler import get_languages, get_voices
-from ..services.provider_factory import create_provider
 from ..core.async_task import AsyncTask
+from ..core.audio_preview import play_preview, stop_previews
 from ..core.audio_provenance import owned_tag, record
-from ..core.utils import add_audio_to_media_collection, get_field_content
 from ..core.batch_note_types import validate_batch_note_types
+from ..core.utils import add_audio_to_media_collection, get_field_content
+from ..gen_audio.models.edge_tts.tts_handler import get_languages, get_voices
+from ..services.audio._gradio_transport import (
+    BREEZE_CATEGORY_MAP,
+    BREEZE_LANGUAGE_NAMES,
+    KOKORO_LANGUAGE_NAMES,
+    MAX_TEXT,
+    breeze_accent_gender,
+    breeze_accents_for_language,
+    breeze_category_for,
+    canonical_loopback_url,
+    kokoro_accents_for_language,
+    kokoro_locale_for,
+    kokoro_metadata_for_voice,
+    kokoro_prefix_for,
+)
+from ..services.provider_factory import create_provider
 
 SOUND_RE = re.compile(r"\[sound:[^\]\r\n]+\]")
 HTML_RE = re.compile(r"<[^>]*>")
 RATINGS = {
-    "af_heart":"A", "af_bella":"A-", "af_nicole":"B-", "af_aoede":"C+",
-    "af_kore":"C+", "af_sarah":"C+", "af_alloy":"C", "af_nova":"C",
-    "af_sky":"C-", "af_jessica":"D", "af_river":"D",
-    "am_fenrir":"C+", "am_michael":"C+", "am_puck":"C+", "am_echo":"D",
-    "am_eric":"D", "am_liam":"D", "am_onyx":"D", "am_santa":"D-",
-    "am_adam":"F+", "bf_emma":"B-", "bf_isabella":"C", "bf_alice":"D",
-    "bf_lily":"D", "bm_fable":"C", "bm_george":"C", "bm_lewis":"D+",
-    "bm_daniel":"D"
+    "af_heart": "A", "af_bella": "A-", "af_nicole": "B-", "af_aoede": "C+",
+    "af_kore": "C+", "af_sarah": "C+", "af_alloy": "C", "af_nova": "C",
+    "af_sky": "C-", "af_jessica": "D", "af_river": "D",
+    "am_fenrir": "C+", "am_michael": "C+", "am_puck": "C+", "am_echo": "D",
+    "am_eric": "D", "am_liam": "D", "am_onyx": "D", "am_santa": "D-",
+    "am_adam": "F+", "bf_emma": "B-", "bf_isabella": "C", "bf_alice": "D",
+    "bf_lily": "D", "bm_fable": "C", "bm_george": "C", "bm_lewis": "D+",
+    "bm_daniel": "D",
 }
+_LOCAL_PROVIDERS = ("kokoro_gradio", "breeze_gradio")
 # Keep a strong reference until each QThread has actually finished.
 _WORKERS = set()
 
@@ -69,6 +84,18 @@ def _select_voice(voices, chooser=None):
     return (chooser or random.choice)(active)
 
 
+def _canonical_local_url(url):
+    raw = (url or "").strip()
+    try:
+        return canonical_loopback_url(raw, error_class=ValueError)
+    except ValueError:
+        return raw.rstrip("/")
+
+
+def _collection_is_open(col):
+    return col is not None and (not hasattr(col, "db") or col.db is not None)
+
+
 class TTSTab(QWidget):
     def __init__(self, parent=None, browser=None, note_ids=None, editor=None):
         super().__init__(parent)
@@ -86,14 +113,25 @@ class TTSTab(QWidget):
             )))
         self._draft = copy.deepcopy(self._audio["profiles"][self._profile_id])
         self._saved = copy.deepcopy(self._draft)
-        # _load_fields() emits currentIndexChanged while adding the first field.
-        # Keep all initialization signals from capturing blank/uninitialized
-        # voice combos, URL and speed sliders into the saved Profile draft.
         self._loading = True
         self._probe_id = 0
         self._draft_revision = 0
         self._probe_state = "unprobed"
+        self._probe_url = ""
         self._available = []
+        # Session-scoped Studio discovery state keyed by normalized endpoint URL (F07).
+        self._studio_discovery = {}
+        self._studio_gen = 0
+        # Session-scoped Preview generation guard (F09).
+        self._preview_gen = 0
+        self._preview_pending = None
+        # Collection identity / batch lifetime guards (F10).
+        self._collection_epoch = 0
+        self._batch_id = 0
+        self._batch_token = None
+        self._collection_hooks = []
+        self._install_collection_hooks()
+
         self._edge_cache = {}
         self._edge_request = 0
         self._running = False
@@ -114,6 +152,55 @@ class TTSTab(QWidget):
         self._refresh_profiles(self._draft["name"] if self._profile_id else "")
         self._apply_draft()
 
+    def _install_collection_hooks(self):
+        try:
+            from aqt import gui_hooks
+            tab_ref = weakref.ref(self)
+
+            def on_collection_closing(*_args):
+                tab = tab_ref()
+                if tab is not None:
+                    tab._on_collection_lifecycle_invalidated()
+
+            hooks = []
+            for name in ("profile_will_close", "collection_will_temporarily_close"):
+                hook = getattr(gui_hooks, name, None)
+                if hook is not None:
+                    hook.append(on_collection_closing)
+                    hooks.append((hook, on_collection_closing))
+            self._collection_hooks = hooks
+
+            def remove_hooks(*_args):
+                for hook, callback in hooks:
+                    try:
+                        hook.remove(callback)
+                    except (ValueError, RuntimeError):
+                        pass
+
+            self.destroyed.connect(remove_hooks)
+        except (ImportError, AttributeError):
+            self._collection_hooks = []
+
+    def _on_collection_lifecycle_invalidated(self):
+        self._collection_epoch += 1
+        if self._batch_token is not None:
+            self._batch_token["invalidated"] = True
+        if self._running:
+            self._stop_batch("Anki collection is closing; stopping further audio writes.")
+
+    def _batch_collection_valid(self, token):
+        if token is None or token is not self._batch_token or token.get("invalidated"):
+            return False
+        col = token.get("col")
+        if (
+            self._collection_epoch != token.get("epoch")
+            or getattr(mw, "col", None) is not col
+            or not _collection_is_open(col)
+        ):
+            token["invalidated"] = True
+            return False
+        return True
+
     def _build_ui(self):
         # Audio fits on one page: no nested scroll area. Profile actions belong
         # below the voice/field controls, immediately above the dialog footer.
@@ -128,7 +215,8 @@ class TTSTab(QWidget):
         h.addWidget(QLabel("Generate using"))
         self.generate_combo = QComboBox()
         self.generate_combo.addItem("Edge-TTS", "edge_tts")
-        self.generate_combo.addItem("Kokoro MLX (Local)", "kokoro_gradio")
+        self.generate_combo.addItem("Kokoro MLX (UtterFolio Lite)", "kokoro_gradio")
+        self.generate_combo.addItem("Breeze TTS (UtterFolio Studio)", "breeze_gradio")
         h.addWidget(self.generate_combo, 1)
         h.addWidget(QLabel("Language:"))
         self.language_combo = QComboBox()
@@ -147,7 +235,7 @@ class TTSTab(QWidget):
         self.status_label = QLabel("")
         state_row.addWidget(self.status_label, 1)
         self.retry_button = QPushButton("Retry")
-        self.retry_button.clicked.connect(self._probe)
+        self.retry_button.clicked.connect(self._retry_probe)
         state_row.addWidget(self.retry_button)
         root.addLayout(state_row)
 
@@ -179,7 +267,8 @@ class TTSTab(QWidget):
             accent.addItems(["American", "British"])
             params.addWidget(accent_label)
             params.addWidget(accent)
-            params.addWidget(QLabel("Gender:"))
+            gender_label = QLabel("Gender:")
+            params.addWidget(gender_label)
             gender = QComboBox()
             gender.addItems(["Female", "Male"])
             params.addWidget(gender)
@@ -216,37 +305,36 @@ class TTSTab(QWidget):
             volume_plus.setToolTip("Increase Volume by 1%")
             params.addWidget(volume_plus)
             vb.addLayout(params)
-            # Keep both controls rows at their natural compact height. Any
-            # extra window height is shared between Voice groups, not within
-            # a Voice between its selector and sliders.
             root.addWidget(box)
             root.addStretch(1)
 
-            block = dict(enable=enable, voice=voice, preview=preview, button=button,
-                         accent=accent, accent_label=accent_label, gender=gender,
-                         speed=speed, speed_label=speed_label, speed_minus=speed_minus, speed_plus=speed_plus,
-                         volume=volume, volume_label=volume_label, volume_minus=volume_minus,
-                         volume_plus=volume_plus, volume_value_label=volume_value_label,
-                         speed_dirty=False)
+            block = dict(
+                index=index, enable=enable, voice=voice, preview=preview, button=button,
+                accent=accent, accent_label=accent_label, gender=gender, gender_label=gender_label,
+                speed=speed, speed_label=speed_label, speed_minus=speed_minus, speed_plus=speed_plus,
+                volume=volume, volume_label=volume_label, volume_minus=volume_minus,
+                volume_plus=volume_plus, volume_value_label=volume_value_label,
+                speed_dirty=False,
+            )
             self.voice_blocks.append(block)
             accent.currentIndexChanged.connect(lambda _, b=block: self._voice_filter_changed(b))
             gender.currentIndexChanged.connect(lambda _, b=block: self._voice_filter_changed(b))
+            voice.activated.connect(lambda idx, i=index: self._on_voice_activated(i, idx))
             speed_minus.clicked.connect(lambda _, b=block: self._adjust_slider(b, "speed", -1))
             speed_plus.clicked.connect(lambda _, b=block: self._adjust_slider(b, "speed", 1))
             volume_minus.clicked.connect(lambda _, b=block: self._adjust_slider(b, "volume", -1))
             volume_plus.clicked.connect(lambda _, b=block: self._adjust_slider(b, "volume", 1))
             for widget in (enable, voice, preview, speed, volume):
                 if isinstance(widget, QCheckBox):
-                    widget.toggled.connect(self._mark_dirty)
+                    widget.toggled.connect(lambda _checked, i=index: self._slot_edited(i))
                 elif isinstance(widget, QLineEdit):
-                    widget.textChanged.connect(self._mark_dirty)
+                    widget.textChanged.connect(lambda _text, i=index: self._slot_edited(i))
                 elif isinstance(widget, QSlider):
                     kind = "speed" if widget is speed else "volume"
                     widget.valueChanged.connect(lambda _, b=block, k=kind: self._slider_changed(b, k))
                 else:
                     widget.currentIndexChanged.connect(self._mark_dirty)
 
-        # Visually separate voice setup from note-field destinations.
         separator = QFrame()
         separator.setFrameShape(QFrame.Shape.HLine)
         separator.setFrameShadow(QFrame.Shadow.Sunken)
@@ -264,8 +352,6 @@ class TTSTab(QWidget):
         fields.addWidget(self.replace_check)
         root.addLayout(fields)
 
-        # Selecting an existing Profile loads it immediately. Typing a new name
-        # only changes the proposed Save target; it never loads another Profile.
         profile_row = QHBoxLayout()
         profile_row.setSpacing(6)
         profile_row.addWidget(QLabel("Profile:"))
@@ -290,17 +376,13 @@ class TTSTab(QWidget):
 
     def _selected_note_ids(self):
         if self.browser:
-            try: return list(self.browser.selectedNotes())
-            except Exception: return []
+            try:
+                return list(self.browser.selectedNotes())
+            except Exception:
+                return []
         return list(self.note_ids)
 
     def refresh_after_library_import(self):
-        """Reload saved profiles after a Text-tab Import or GitHub Load.
-
-        The merge never changes existing Profile IDs/contents, but the Audio
-        tab's revision and combo list must be refreshed to allow later saves.
-        Only call when there is no running generation or unsaved Audio draft.
-        """
         if self._running or self._is_dirty():
             return False
         audio, revision = ConfigManager().get_audio_snapshot()
@@ -320,10 +402,12 @@ class TTSTab(QWidget):
     def _load_fields(self):
         try:
             ids = self._selected_note_ids()
-            if not ids: return
+            if not ids:
+                return
             note = mw.col.get_note(ids[0])
             fields = [f["name"] for f in note.note_type()["flds"]]
-            self.src_combo.addItems(fields); self.dst_combo.addItems(fields)
+            self.src_combo.addItems(fields)
+            self.dst_combo.addItems(fields)
         except Exception:
             pass
 
@@ -333,18 +417,92 @@ class TTSTab(QWidget):
 
     def _set_languages(self, provider):
         self.language_combo.blockSignals(True)
-        self.language_combo.clear()
-        if provider == "kokoro_gradio":
-            self.language_combo.addItem("English", "en")
-            self.language_combo.setEnabled(False)
-        else:
-            for code, name in sorted(self._languages.items(), key=lambda x: x[1]):
-                self.language_combo.addItem(name, code)
-            self.language_combo.setEnabled(True)
-        self.language_combo.blockSignals(False)
+        try:
+            self.language_combo.clear()
+            if provider == "kokoro_gradio":
+                saved_lang = self._draft["provider_configs"]["kokoro_gradio"].get("language", "en")
+                if self._probe_state == "ready" and self._available:
+                    langs = {
+                        kokoro_metadata_for_voice(v)[0]
+                        for v in self._available
+                        if kokoro_metadata_for_voice(v) is not None
+                    }
+                    if saved_lang in KOKORO_LANGUAGE_NAMES:
+                        langs.add(saved_lang)
+                    ordered = [code for code in KOKORO_LANGUAGE_NAMES if code in langs]
+                else:
+                    ordered = list(KOKORO_LANGUAGE_NAMES.keys())
+                for code in ordered:
+                    self.language_combo.addItem(KOKORO_LANGUAGE_NAMES[code], code)
+                self.language_combo.setEnabled(True)
+            elif provider == "breeze_gradio":
+                conf = self._draft["provider_configs"]["breeze_gradio"]
+                saved_lang = conf.get("language", "en")
+                entry = self._studio_entry(conf["base_url"])
+                if entry and entry["state"] == "ready":
+                    langs = set()
+                    for item in entry["voices"]:
+                        langs.add("registered" if item["language"] is None else item["language"])
+                    if saved_lang in BREEZE_LANGUAGE_NAMES:
+                        langs.add(saved_lang)
+                    # Keep configured/discovered categories and allow switching back or clearing.
+                    if not langs:
+                        langs = set(BREEZE_LANGUAGE_NAMES.keys())
+                    ordered = [code for code in ("en", "zh", "registered") if code in langs]
+                else:
+                    ordered = ["en", "zh", "registered"]
+                for code in ordered:
+                    self.language_combo.addItem(BREEZE_LANGUAGE_NAMES[code], code)
+                self.language_combo.setEnabled(True)
+            else:
+                for code, name in sorted(self._languages.items(), key=lambda x: x[1]):
+                    self.language_combo.addItem(name, code)
+                self.language_combo.setEnabled(True)
+        finally:
+            self.language_combo.blockSignals(False)
+
+    def _set_slot_filters(self, block, provider, language, *, accent=None, gender=None, category=None):
+        block["accent"].blockSignals(True)
+        block["gender"].blockSignals(True)
+        try:
+            if provider == "edge_tts":
+                block["accent"].setVisible(False)
+                block["accent_label"].setVisible(False)
+                block["gender"].setVisible(True)
+                block["gender_label"].setVisible(True)
+                block["gender"].setCurrentText(gender if gender in ("Female", "Male") else "Female")
+            elif provider == "kokoro_gradio":
+                accents = kokoro_accents_for_language(language) or ["American"]
+                block["accent"].clear()
+                block["accent"].addItems(accents)
+                block["accent"].setCurrentText(accent if accent in accents else accents[0])
+                block["accent"].setVisible(True)
+                block["accent_label"].setVisible(True)
+                block["gender"].setVisible(True)
+                block["gender_label"].setVisible(True)
+                block["gender"].setCurrentText(gender if gender in ("Female", "Male") else "Female")
+            else:
+                if language == "registered":
+                    block["accent"].setVisible(False)
+                    block["accent_label"].setVisible(False)
+                    block["gender"].setVisible(False)
+                    block["gender_label"].setVisible(False)
+                else:
+                    d_accent, d_gender = breeze_accent_gender(category)
+                    accents = breeze_accents_for_language(language) or ["American"]
+                    block["accent"].clear()
+                    block["accent"].addItems(accents)
+                    block["accent"].setCurrentText(d_accent if d_accent in accents else accents[0])
+                    block["accent"].setVisible(True)
+                    block["accent_label"].setVisible(True)
+                    block["gender"].setVisible(True)
+                    block["gender_label"].setVisible(True)
+                    block["gender"].setCurrentText(d_gender if d_gender in ("Female", "Male") else "Female")
+        finally:
+            block["accent"].blockSignals(False)
+            block["gender"].blockSignals(False)
 
     def _refresh_profiles(self, display_name=None):
-        # Preserve a typed, not-yet-saved name when refreshing the list.
         name = (self.profile_combo.currentText() if display_name is None
                 else display_name)
         self.profile_combo.blockSignals(True)
@@ -366,8 +524,6 @@ class TTSTab(QWidget):
         return None
 
     def _selected_profile_id(self):
-        # QComboBox.currentData() can still point to an old selection after
-        # typing; resolve by the actual visible text instead.
         name = self.profile_combo.currentText().strip()
         return self._profile_for_name(name) if name else None
 
@@ -378,8 +534,6 @@ class TTSTab(QWidget):
     def _confirm_discard(self):
         if not self._is_dirty():
             return True
-        # Close/Delete still offer Discard/Cancel. Saving through an editable
-        # combo at this point could target a newly typed name instead.
         return QMessageBox.question(
             self, "Unsaved Audio Settings",
             "The current Audio settings have unsaved changes. Discard them?\n"
@@ -389,8 +543,6 @@ class TTSTab(QWidget):
         ) == QMessageBox.StandardButton.Discard
 
     def _restore_profile_selection(self):
-        # The combo may already show the target of a cancelled switch. Always
-        # restore the Profile that actually owns the visible editor draft.
         name = (self._audio["profiles"][self._profile_id]["name"]
                 if self._profile_id in self._audio["profiles"] else "")
         self._refresh_profiles(name)
@@ -409,8 +561,6 @@ class TTSTab(QWidget):
             return True
         if choice != QMessageBox.StandardButton.Save:
             return False
-        # Never use the combo's *new* selection as the Save target: its text
-        # already belongs to the Profile the user is trying to switch to.
         if self._profile_id not in self._audio["profiles"]:
             showWarning("The current draft is not a saved Profile. Cancel the "
                         "switch and save it under a new name first.")
@@ -425,8 +575,6 @@ class TTSTab(QWidget):
             return False
 
     def _on_profile_selection_changed(self, index):
-        # Typing in the editable combo must not switch Profiles. Only selecting
-        # an actual saved row does so, and _refresh_profiles blocks its signals.
         if self._loading or index < 0:
             return
         pid = self.profile_combo.itemData(index)
@@ -438,35 +586,76 @@ class TTSTab(QWidget):
         if not self._activate_profile(pid):
             self._restore_profile_selection()
 
+    def _studio_entry(self, url):
+        return self._studio_discovery.get(_canonical_local_url(url))
+
+    def _studio_voice_name_lookup(self, url, voice_id):
+        entry = self._studio_entry(url)
+        if entry and entry["state"] == "ready":
+            for item in entry["voices"]:
+                if item["id"] == voice_id:
+                    return item["name"]
+        return None
+
+    def _invalidate_preview(self, slot=None):
+        if self._preview_pending is None:
+            return
+        if slot is not None and self._preview_pending["slot"] != slot:
+            return
+        self._preview_pending = None
+        self._preview_gen += 1
+        self._refresh_availability()
+
     def _capture(self):
-        if self._loading: return
+        if self._loading:
+            return
         provider = self._draft["provider"]
         conf = self._draft["provider_configs"][provider]
-        if provider == "kokoro_gradio":
-            # Preserve the saved URL verbatim except for surrounding whitespace.
-            # Both a bare origin and a trailing root slash are valid endpoints.
+        if provider in _LOCAL_PROVIDERS:
             conf["base_url"] = self.url_edit.text().strip()
         if provider == "edge_tts":
             conf["language_code"] = self.language_combo.currentData() or "en"
+        elif provider in _LOCAL_PROVIDERS:
+            lang = self.language_combo.currentData()
+            if isinstance(lang, str) and lang:
+                conf["language"] = lang
+
         for block, voice in zip(self.voice_blocks, conf["voices"]):
             voice["enabled"] = block["enable"].isChecked()
             selected_voice = block["voice"].currentData()
-            # Provider discovery is asynchronous. An empty/unpopulated combo
-            # must not erase a saved Voice while Kokoro or Edge is offline.
-            if isinstance(selected_voice, str):
-                voice["voice"] = selected_voice
-            voice["gender"] = block["gender"].currentText()
-            voice["preview_text"] = block["preview"].text()
-            if provider == "kokoro_gradio":
+            if provider == "edge_tts":
+                if isinstance(selected_voice, str):
+                    voice["voice"] = selected_voice
+                voice["gender"] = block["gender"].currentText()
+                voice["speed"] = block["speed"].value()
+                voice["volume"] = block["volume"].value()
+            elif provider == "kokoro_gradio":
+                # F08: programmatic unselected/offline states never erase a saved ID.
+                if isinstance(selected_voice, str) and selected_voice:
+                    voice["voice"] = selected_voice
+                voice["gender"] = block["gender"].currentText()
                 voice["accent"] = block["accent"].currentText()
-                voice["locale"] = "en-GB" if voice["accent"] == "British" else "en-US"
+                voice["locale"] = (
+                    kokoro_locale_for(conf.get("language", "en"), voice["accent"])
+                    or "en-US"
+                )
                 if block["speed_dirty"]:
                     voice["speed"] = 1 + block["speed"].value() / 100
             else:
-                voice["speed"] = block["speed"].value()
-                voice["volume"] = block["volume"].value()
-        # No selected note, or a different note type, may leave field combos
-        # empty. That is not a request to erase saved Profile field names.
+                # breeze_gradio (B01 + F08): persist only category; never write accent/gender.
+                if isinstance(selected_voice, str) and selected_voice:
+                    if voice.get("voice") != selected_voice:
+                        looked_up = self._studio_voice_name_lookup(conf["base_url"], selected_voice)
+                        if looked_up is not None:
+                            voice["name"] = looked_up
+                    voice["voice"] = selected_voice
+                lang = conf.get("language", "en")
+                cat = breeze_category_for(lang, block["accent"].currentText(), block["gender"].currentText())
+                if cat:
+                    voice["category"] = cat
+                if block["speed_dirty"]:
+                    voice["speed"] = 1 + block["speed"].value() / 100
+            voice["preview_text"] = block["preview"].text()
         if self.src_combo.currentIndex() >= 0:
             self._draft["source_field"] = self.src_combo.currentText()
         if self.dst_combo.currentIndex() >= 0:
@@ -479,43 +668,80 @@ class TTSTab(QWidget):
             self.generate_combo.setCurrentIndex(self.generate_combo.findData(provider))
             self._set_languages(provider)
             conf = self._draft["provider_configs"][provider]
-            self.url_edit.setText(self._draft["provider_configs"]["kokoro_gradio"]["base_url"])
-            self.url_label.setVisible(provider == "kokoro_gradio")
-            self.url_edit.setVisible(provider == "kokoro_gradio")
+            is_local = provider in _LOCAL_PROVIDERS
+            self.url_edit.setPlaceholderText(
+                "http://127.0.0.1:7861" if provider == "breeze_gradio" else "http://127.0.0.1:7860"
+            )
+            self.url_edit.setText(conf.get("base_url", "") if is_local else "")
+            self.url_label.setVisible(is_local)
+            self.url_edit.setVisible(is_local)
             if provider == "edge_tts":
                 i = self.language_combo.findData(conf.get("language_code", "en"))
-                if i >= 0: self.language_combo.setCurrentIndex(i)
+                if i >= 0:
+                    self.language_combo.setCurrentIndex(i)
+            elif is_local:
+                i = self.language_combo.findData(conf.get("language", "en"))
+                if i >= 0:
+                    self.language_combo.setCurrentIndex(i)
             for block, voice in zip(self.voice_blocks, conf["voices"]):
                 block["enable"].setChecked(voice["enabled"])
-                block["gender"].setCurrentText(voice["gender"])
-                block["accent"].setCurrentText(voice.get("accent", "American"))
+                if provider == "breeze_gradio":
+                    self._set_slot_filters(
+                        block, provider, conf.get("language", "en"),
+                        category=voice.get("category", "us_female"),
+                    )
+                elif provider == "kokoro_gradio":
+                    self._set_slot_filters(
+                        block, provider, conf.get("language", "en"),
+                        accent=voice.get("accent", "American"),
+                        gender=voice.get("gender", "Female"),
+                    )
+                else:
+                    self._set_slot_filters(
+                        block, provider, conf.get("language_code", "en"),
+                        gender=voice.get("gender", "Female"),
+                    )
                 block["preview"].setText(voice.get("preview_text", ""))
-                block["speed"].setRange(-30, 30) if provider == "kokoro_gradio" else block["speed"].setRange(-50, 50)
-                block["speed"].setValue(round((voice["speed"] - 1) * 100) if provider == "kokoro_gradio" else voice["speed"])
+                block["speed"].setRange(-30, 30) if is_local else block["speed"].setRange(-50, 50)
+                block["speed"].setValue(
+                    round((voice["speed"] - 1) * 100) if is_local else voice["speed"]
+                )
                 block["speed_dirty"] = False
                 block["volume"].setValue(voice.get("volume", 0))
+                unsupported_tip = (
+                    "Not supported by Breeze TTS" if provider == "breeze_gradio" else "Not supported by Kokoro"
+                )
                 for key in ("volume", "volume_minus", "volume_plus"):
                     block[key].setEnabled(provider == "edge_tts")
-                    block[key].setToolTip("" if provider == "edge_tts" else "Not supported by Kokoro")
+                    block[key].setToolTip("" if provider == "edge_tts" else unsupported_tip)
                 block["volume_label"].setText("Volume:" if provider == "edge_tts" else "Volume: Not supported")
-                for key in ("accent", "accent_label"):
-                    block[key].setVisible(provider == "kokoro_gradio")
-                self._populate_voice(block, voice.get("voice", ""))
+                self._populate_voice(block, voice.get("voice", ""), voice.get("name", ""))
                 self._slider_changed(block, "speed")
                 self._slider_changed(block, "volume")
             for combo, field in ((self.src_combo, self._draft["source_field"]),
                                  (self.dst_combo, self._draft["destination_field"])):
                 i = combo.findText(field)
                 combo.setCurrentIndex(i if i >= 0 else -1)
-            self.retry_button.setVisible(provider == "kokoro_gradio")
         finally:
             self._loading = False
-        if provider == "kokoro_gradio": self._probe()
+        if provider == "kokoro_gradio":
+            if self._probe_state != "ready" or _canonical_local_url(self._probe_url) != _canonical_local_url(conf["base_url"]):
+                self._probe()
+            else:
+                self.status_label.setText(f"Kokoro: Ready · {len(self._available)} voices")
+        elif provider == "breeze_gradio":
+            self._ensure_studio_discovery(conf["base_url"])
         else:
             self._probe_id += 1
             self.status_label.setText("")
             self._request_edge_voices()
         self._refresh_availability()
+
+    def _slot_edited(self, slot_index):
+        if not self._loading:
+            self._capture()
+            self._draft_revision += 1
+            self._invalidate_preview(slot=slot_index)
 
     def _mark_dirty(self, *_):
         if not self._loading:
@@ -523,22 +749,33 @@ class TTSTab(QWidget):
             self._draft_revision += 1
 
     def _url_changed(self):
-        if self._loading or self._draft["provider"] != "kokoro_gradio":
+        provider = self._draft["provider"]
+        if self._loading or provider not in _LOCAL_PROVIDERS:
             return
-        old = self._draft["provider_configs"]["kokoro_gradio"]["base_url"]
+        old = self._draft["provider_configs"][provider]["base_url"]
         self._capture()
-        if old != self._draft["provider_configs"]["kokoro_gradio"]["base_url"]:
+        new = self._draft["provider_configs"][provider]["base_url"]
+        if old != new:
             self._draft_revision += 1
-            self._probe()
+        if _canonical_local_url(old) != _canonical_local_url(new):
+            self._invalidate_preview()
+            if provider == "breeze_gradio":
+                self._studio_discovery.pop(_canonical_local_url(old), None)
+                self._ensure_studio_discovery(new)
+            else:
+                self._probe()
 
     def _adjust_slider(self, block, key, delta):
         slider = block[key]
         slider.setValue(max(slider.minimum(), min(slider.maximum(), slider.value() + delta)))
 
     def _slider_changed(self, block, key="speed"):
-        if key == "speed" and not self._loading and self._draft["provider"] == "kokoro_gradio":
+        if key == "speed" and not self._loading and self._draft["provider"] in _LOCAL_PROVIDERS:
             block["speed_dirty"] = True
-        if not self._loading: self._capture()
+        if not self._loading:
+            self._capture()
+            self._draft_revision += 1
+            self._invalidate_preview(slot=block["index"])
         if key == "speed":
             block["speed_label"].setText(f'{block["speed"].value():+d}%')
             block["speed_minus"].setEnabled(block["speed"].value() > block["speed"].minimum())
@@ -550,114 +787,358 @@ class TTSTab(QWidget):
                 block["volume_plus"].setEnabled(block["volume"].value() < block["volume"].maximum())
 
     def _provider_changed(self, *_):
-        if self._loading: return
+        if self._loading:
+            return
         self._capture()
         self._draft["provider"] = self.generate_combo.currentData()
         self._draft_revision += 1
+        self._invalidate_preview()
         self._apply_draft()
 
     def _language_changed(self, *_):
-        if self._loading: return
+        if self._loading:
+            return
         self._capture()
-        self._draft["provider_configs"]["edge_tts"]["language_code"] = self.language_combo.currentData() or "en"
-        self._request_edge_voices()
+        provider = self._draft["provider"]
+        self._invalidate_preview()
+        if provider == "edge_tts":
+            self._draft["provider_configs"]["edge_tts"]["language_code"] = self.language_combo.currentData() or "en"
+            self._request_edge_voices()
+            return
+        conf = self._draft["provider_configs"][provider]
+        lang = self.language_combo.currentData() or "en"
+        conf["language"] = lang
+        self._draft_revision += 1
+        self._loading = True
+        try:
+            for block, voice in zip(self.voice_blocks, conf["voices"]):
+                if provider == "breeze_gradio":
+                    self._set_slot_filters(
+                        block, provider, lang,
+                        category=voice.get("category", "us_female"),
+                    )
+                    # Update slot category to match the newly chosen language without wiping voice ID (F08).
+                    new_cat = breeze_category_for(lang, block["accent"].currentText(), block["gender"].currentText())
+                    if new_cat:
+                        voice["category"] = new_cat
+                    self._populate_voice(block, voice.get("voice", ""), voice.get("name", ""))
+                else:
+                    self._set_slot_filters(
+                        block, provider, lang,
+                        accent=voice.get("accent", "American"),
+                        gender=voice.get("gender", "Female"),
+                    )
+                    voice["accent"] = block["accent"].currentText()
+                    voice["locale"] = kokoro_locale_for(lang, voice["accent"]) or "en-US"
+                    self._populate_voice(block, voice.get("voice", ""))
+        finally:
+            self._loading = False
+        self._refresh_availability()
 
     def _voice_filter_changed(self, block):
-        if self._loading: return
+        if self._loading:
+            return
         self._capture()
-        self._populate_voice(block, "")
-        self._capture()
-        self._draft_revision += 1
-
-    def _populate_voice(self, block, wanted):
         provider = self._draft["provider"]
-        block["voice"].blockSignals(True)
-        block["voice"].clear()
-        if provider == "kokoro_gradio":
-            prefix = ("b" if block["accent"].currentText() == "British" else "a") + ("f" if block["gender"].currentText() == "Female" else "m") + "_"
-            choices = [v for v in self._available if v.startswith(prefix)]
-            for v in choices:
-                block["voice"].addItem(f'{v[3:].title()} · {block["accent"].currentText()} {block["gender"].currentText()} · {RATINGS.get(v, "Unrated")} ({v})', v)
-        else:
-            lang = self.language_combo.currentData() or "en"
-            choices = self._edge_cache.get((lang, block["gender"].currentText()), [])
-            for v in choices: block["voice"].addItem("-".join(v.split("-")[-2:]), v)
-        i = block["voice"].findData(wanted)
-        if wanted and i < 0:
-            block["voice"].addItem(f"Unavailable / saved: {wanted}", wanted)
-            i = block["voice"].count() - 1
-        block["voice"].setCurrentIndex(i if i >= 0 else -1)
-        block["voice"].blockSignals(False)
+        slot_idx = block["index"]
+        voice_cfg = self._draft["provider_configs"][provider]["voices"][slot_idx]
+        self._invalidate_preview(slot=slot_idx)
+        self._loading = True
+        try:
+            if provider in _LOCAL_PROVIDERS:
+                # F08: preserve existing voice ID and hint name across filter changes.
+                self._populate_voice(block, voice_cfg.get("voice", ""), voice_cfg.get("name", ""))
+            else:
+                self._populate_voice(block, "")
+        finally:
+            self._loading = False
+        if provider == "edge_tts":
+            self._capture()
+        self._draft_revision += 1
+        self._refresh_availability()
+
+    def _on_voice_activated(self, slot_index, combo_index):
+        if self._loading or combo_index < 0:
+            return
+        provider = self._draft["provider"]
+        if provider not in _LOCAL_PROVIDERS:
+            return
+        data = self.voice_blocks[slot_index]["voice"].itemData(combo_index)
+        voice_cfg = self._draft["provider_configs"][provider]["voices"][slot_index]
+        if data == "":
+            # F08: explicit user activation of "No voice (clear selection)".
+            voice_cfg["voice"] = ""
+            if provider == "breeze_gradio":
+                voice_cfg["name"] = ""
+            combo = self.voice_blocks[slot_index]["voice"]
+            combo.blockSignals(True)
+            combo.setCurrentIndex(-1)
+            combo.blockSignals(False)
+            self._draft_revision += 1
+            self._invalidate_preview(slot=slot_index)
+            self._refresh_availability()
+        elif isinstance(data, str) and data:
+            voice_cfg["voice"] = data
+            if provider == "breeze_gradio":
+                looked_up = self._studio_voice_name_lookup(
+                    self._draft["provider_configs"]["breeze_gradio"]["base_url"], data
+                )
+                if looked_up is not None:
+                    voice_cfg["name"] = looked_up
+            self._draft_revision += 1
+            self._invalidate_preview(slot=slot_index)
+            self._refresh_availability()
+
+    def _populate_voice(self, block, wanted, saved_name=""):
+        provider = self._draft["provider"]
+        combo = block["voice"]
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            if provider in _LOCAL_PROVIDERS:
+                combo.addItem("No voice (clear selection)", "")
+            if provider == "kokoro_gradio":
+                lang = self.language_combo.currentData() or self._draft["provider_configs"]["kokoro_gradio"].get("language", "en")
+                accent = block["accent"].currentText()
+                gender = block["gender"].currentText()
+                prefix = kokoro_prefix_for(lang, accent, gender)
+                choices = [v for v in self._available if prefix and v.startswith(prefix + "_")]
+                for v in choices:
+                    rating = RATINGS.get(v, "Unrated")
+                    combo.addItem(f"{v[3:].title()} · {accent} {gender} · {rating} ({v})", v)
+            elif provider == "breeze_gradio":
+                conf = self._draft["provider_configs"]["breeze_gradio"]
+                lang = self.language_combo.currentData() or conf.get("language", "en")
+                category = breeze_category_for(lang, block["accent"].currentText(), block["gender"].currentText())
+                entry = self._studio_entry(conf["base_url"])
+                voices = entry["voices"] if entry and entry["state"] == "ready" else []
+                matching = [v for v in voices if v["category"] == category]
+                counts = {}
+                for v in matching:
+                    counts[v["name"]] = counts.get(v["name"], 0) + 1
+                for v in matching:
+                    label = f"{v['name']} ({v['id']})" if counts[v["name"]] > 1 else v["name"]
+                    combo.addItem(label, v["id"])
+            else:
+                lang = self.language_combo.currentData() or "en"
+                choices = self._edge_cache.get((lang, block["gender"].currentText()), [])
+                for v in choices:
+                    combo.addItem("-".join(v.split("-")[-2:]), v)
+
+            if wanted:
+                # Search past index 0 for local providers so non-empty ID matches real items.
+                i = combo.findData(wanted)
+                if i < 0:
+                    hint = f"{saved_name} ({wanted})" if (provider == "breeze_gradio" and saved_name) else wanted
+                    combo.addItem(f"Unavailable / saved: {hint}", wanted)
+                    i = combo.count() - 1
+                combo.setCurrentIndex(i)
+            else:
+                combo.setCurrentIndex(-1)
+        finally:
+            combo.blockSignals(False)
 
     def _request_edge_voices(self):
-        if self._draft["provider"] != "edge_tts": return
+        if self._draft["provider"] != "edge_tts":
+            return
         lang = self.language_combo.currentData() or "en"
         self._edge_request += 1
         request = self._edge_request
         self._edge_state = "checking"
         self.status_label.setText("Edge: Loading voices...")
         self._refresh_availability()
+
         def fetch():
             return {gender: get_voices("Edge-TTS", lang, gender) for gender in ("Female", "Male")}
+
         def done(values):
-            if self._closing or request != self._edge_request or self._draft["provider"] != "edge_tts": return
-            for gender, voices in values.items(): self._edge_cache[(lang, gender)] = voices
+            if self._closing or request != self._edge_request or self._draft["provider"] != "edge_tts":
+                return
+            for gender, voices in values.items():
+                self._edge_cache[(lang, gender)] = voices
             self._edge_state = "ready" if any(values.values()) else "unavailable"
             self.status_label.setText("Edge: Ready" if self._edge_state == "ready" else "Edge: No voices returned")
             self._capture()
             self._loading = True
-            for block, voice in zip(self.voice_blocks, self._draft["provider_configs"]["edge_tts"]["voices"]):
-                self._populate_voice(block, voice["voice"])
-            self._loading = False
+            try:
+                for block, voice in zip(self.voice_blocks, self._draft["provider_configs"]["edge_tts"]["voices"]):
+                    self._populate_voice(block, voice["voice"])
+            finally:
+                self._loading = False
             self._refresh_availability()
+
         def failed(err):
             if self._closing or request != self._edge_request or self._draft["provider"] != "edge_tts":
                 return
             self._edge_state = "unavailable"
             self.status_label.setText(f"Edge: Voice list unavailable · {err[:120]}")
             self._refresh_availability()
+
+        _task(fetch, done, failed)
+
+    def _retry_probe(self, *_):
+        provider = self._draft["provider"]
+        if provider == "breeze_gradio":
+            old = self._draft["provider_configs"]["breeze_gradio"]["base_url"]
+            self._capture()
+            new = self._draft["provider_configs"]["breeze_gradio"]["base_url"]
+            if _canonical_local_url(old) != _canonical_local_url(new):
+                self._studio_discovery.pop(_canonical_local_url(old), None)
+                self._invalidate_preview()
+            self._ensure_studio_discovery(new, force_retry=True)
+        elif provider == "kokoro_gradio":
+            self._probe()
+
+    def _apply_studio_status_to_ui(self, entry):
+        state = entry["state"]
+        if state == "checking":
+            self.status_label.setText("Breeze TTS: Checking...")
+        elif state == "ready":
+            count = len(entry["voices"])
+            self.status_label.setText(
+                f"Breeze TTS: Ready · {count} voices" if count else "Breeze TTS: Ready · No saved voices"
+            )
+        else:
+            self.status_label.setText(f"Breeze TTS: Unavailable · {entry['error'][:150]}")
+
+    def _repopulate_local_slots_from_draft(self, provider):
+        conf = self._draft["provider_configs"][provider]
+        self._loading = True
+        try:
+            current_lang = self.language_combo.currentData() or conf.get("language", "en")
+            self._set_languages(provider)
+            idx = self.language_combo.findData(current_lang)
+            if idx >= 0:
+                self.language_combo.blockSignals(True)
+                self.language_combo.setCurrentIndex(idx)
+                self.language_combo.blockSignals(False)
+            for block, voice in zip(self.voice_blocks, conf["voices"]):
+                self._populate_voice(block, voice.get("voice", ""), voice.get("name", ""))
+        finally:
+            self._loading = False
+
+    def _ensure_studio_discovery(self, url, *, force_retry=False):
+        canon = _canonical_local_url(url)
+        entry = self._studio_discovery.get(canon)
+        if entry is not None:
+            if entry["state"] in ("checking", "ready") or (entry["state"] == "unavailable" and not force_retry):
+                if self._draft["provider"] == "breeze_gradio":
+                    self._apply_studio_status_to_ui(entry)
+                    self._repopulate_local_slots_from_draft("breeze_gradio")
+                    self._refresh_availability()
+                return
+
+        self._studio_gen += 1
+        req_gen = self._studio_gen
+        entry = {"gen": req_gen, "state": "checking", "voices": [], "error": ""}
+        self._studio_discovery[canon] = entry
+        if self._draft["provider"] == "breeze_gradio":
+            self._apply_studio_status_to_ui(entry)
+            self._repopulate_local_slots_from_draft("breeze_gradio")
+            self._refresh_availability()
+
+        def fetch():
+            return create_provider("audio", "breeze_gradio", {}).probe({"base_url": url})
+
+        def done(voices):
+            if self._closing:
+                return
+            cur = self._studio_discovery.get(canon)
+            if cur is None or cur["gen"] != req_gen:
+                return
+            cur["state"] = "ready"
+            cur["voices"] = list(voices)
+            cur["error"] = ""
+            if (
+                self._draft["provider"] == "breeze_gradio"
+                and _canonical_local_url(self._draft["provider_configs"]["breeze_gradio"]["base_url"]) == canon
+            ):
+                self._apply_studio_status_to_ui(cur)
+                self._repopulate_local_slots_from_draft("breeze_gradio")
+                self._refresh_availability()
+
+        def failed(err):
+            if self._closing:
+                return
+            cur = self._studio_discovery.get(canon)
+            if cur is None or cur["gen"] != req_gen:
+                return
+            cur["state"] = "unavailable"
+            cur["voices"] = []
+            cur["error"] = str(err)
+            if (
+                self._draft["provider"] == "breeze_gradio"
+                and _canonical_local_url(self._draft["provider_configs"]["breeze_gradio"]["base_url"]) == canon
+            ):
+                self._apply_studio_status_to_ui(cur)
+                self._repopulate_local_slots_from_draft("breeze_gradio")
+                self._refresh_availability()
+
         _task(fetch, done, failed)
 
     def _probe(self, *_):
-        if self._draft["provider"] != "kokoro_gradio": return
-        # Retry must use the URL currently visible in the editor, even when
-        # QLineEdit.editingFinished has not fired yet.
+        if self._draft["provider"] != "kokoro_gradio":
+            return
         self._capture()
         self._probe_id += 1
         request = self._probe_id
-        revision = self._draft_revision
         url = self._draft["provider_configs"]["kokoro_gradio"]["base_url"]
-        self._probe_state = "checking"; self.status_label.setText("Kokoro: Checking...")
+        canon = _canonical_local_url(url)
+        self._probe_url = url
+        self._probe_state = "checking"
+        self.status_label.setText("Kokoro: Checking...")
         self._refresh_availability()
+
         def fetch():
             return create_provider("audio", "kokoro_gradio", {}).probe({"base_url": url})
+
         def done(voices):
-            if self._closing or request != self._probe_id or self._draft["provider"] != "kokoro_gradio": return
-            if revision != self._draft_revision or url != self._draft["provider_configs"]["kokoro_gradio"]["base_url"]:
+            if self._closing or request != self._probe_id or self._draft["provider"] != "kokoro_gradio":
+                return
+            if _canonical_local_url(self._draft["provider_configs"]["kokoro_gradio"]["base_url"]) != canon:
                 self._probe()
                 return
-            self._capture()
-            self._available = voices; self._probe_state = "ready"
-            self.status_label.setText(f"Kokoro: Ready · {len(voices)} English voices")
-            self._loading = True
-            for block, voice in zip(self.voice_blocks, self._draft["provider_configs"]["kokoro_gradio"]["voices"]):
-                self._populate_voice(block, voice["voice"])
-            self._loading = False
+            self._available = list(voices)
+            self._probe_state = "ready"
+            self.status_label.setText(f"Kokoro: Ready · {len(voices)} voices")
+            self._repopulate_local_slots_from_draft("kokoro_gradio")
             self._refresh_availability()
+
         def failed(err):
-            if self._closing or request != self._probe_id or self._draft["provider"] != "kokoro_gradio": return
-            if revision != self._draft_revision:
+            if self._closing or request != self._probe_id or self._draft["provider"] != "kokoro_gradio":
+                return
+            if _canonical_local_url(self._draft["provider_configs"]["kokoro_gradio"]["base_url"]) != canon:
                 self._probe()
                 return
-            self._available = []; self._probe_state = "unavailable"
-            self.status_label.setText(f"Kokoro: Unavailable · {err[:150]}")
+            self._available = []
+            self._probe_state = "unavailable"
+            self.status_label.setText(f"Kokoro: Unavailable · {str(err)[:150]}")
+            self._repopulate_local_slots_from_draft("kokoro_gradio")
             self._refresh_availability()
+
         _task(fetch, done, failed)
 
     def _refresh_availability(self):
-        ready = (self._edge_state == "ready" if self._draft["provider"] == "edge_tts"
-                 else self._probe_state == "ready")
-        for block in self.voice_blocks: block["button"].setEnabled(ready and not self._running)
+        provider = self._draft["provider"]
+        if provider == "edge_tts":
+            ready = self._edge_state == "ready"
+            show_retry = False
+            enable_retry = False
+        elif provider == "kokoro_gradio":
+            ready = self._probe_state == "ready"
+            show_retry = True
+            enable_retry = not self._running
+        else:
+            entry = self._studio_entry(self._draft["provider_configs"]["breeze_gradio"]["base_url"])
+            state = entry["state"] if entry else "unprobed"
+            ready = state == "ready" and bool(entry["voices"])
+            show_retry = state == "unavailable"
+            enable_retry = (state == "unavailable") and not self._running
+        self.retry_button.setVisible(show_retry)
+        self.retry_button.setEnabled(enable_retry)
+        pending_slot = self._preview_pending["slot"] if self._preview_pending else None
+        for i, block in enumerate(self.voice_blocks):
+            block["button"].setEnabled(ready and not self._running and pending_slot != i)
         parent = self.parent()
         if parent is not None and hasattr(parent, "generate_button") and getattr(parent, "tab_widget", None) is not None:
             if parent.tab_widget.currentWidget() is self:
@@ -677,7 +1158,6 @@ class TTSTab(QWidget):
         return True
 
     def save_profile(self, *_):
-        # Save is both Create and Update; Save As / New are unnecessary.
         name = self.profile_combo.currentText().strip()
         if not name:
             showWarning("Enter a Profile name before saving.")
@@ -706,8 +1186,6 @@ class TTSTab(QWidget):
 
     def _activate_profile(self, pid):
         profile = copy.deepcopy(self._audio["profiles"][pid])
-        # Commit selection before changing the editor; on a CAS failure leave
-        # the previous Profile and its draft intact.
         try:
             new_audio = copy.deepcopy(self._audio)
             new_audio["last_profile_id"] = pid
@@ -719,6 +1197,8 @@ class TTSTab(QWidget):
         self._profile_id = pid
         self._draft = profile
         self._saved = copy.deepcopy(profile)
+        if hasattr(self, "_invalidate_preview"):
+            self._invalidate_preview()
         self._refresh_profiles(profile["name"])
         self._apply_draft()
         return True
@@ -748,8 +1228,6 @@ class TTSTab(QWidget):
             self._revision = self.cfg.replace_audio(new_audio, expected_revision=self._revision)
             self._audio = new_audio
             if self._profile_id == pid:
-                # Keep the current controls available for unsaved Generate/Save.
-                # Deleting a Profile must never delete generated Anki media.
                 self._profile_id = None
                 self._saved = copy.deepcopy(self._draft)
             self._refresh_profiles("")
@@ -761,55 +1239,125 @@ class TTSTab(QWidget):
     def can_close(self):
         if self._close_ready:
             self._closing = True
+            self._invalidate_preview()
+            self._studio_discovery.clear()
             stop_previews()
             return True
         if not self._confirm_discard():
             return False
         if self._running:
-            # Do not destroy the dialog or progress widget while the worker still
-            # owns a callback. Cancellation prevents a later commit; the dialog
-            # closes asynchronously after the in-flight worker returns.
             self._close_pending = True
             self.request_cancel()
             self.status_label.setText("Cancelling current audio; closing when the worker returns...")
             return False
         self._closing = True
+        self._invalidate_preview()
+        self._studio_discovery.clear()
         stop_previews()
         return True
 
     def request_cancel(self):
         self._cancelled = True
 
+    def _validate_single_slot_for_preview(self, provider, conf, index):
+        voice = conf["voices"][index]
+        if not voice.get("enabled") or not voice.get("voice"):
+            raise ValueError("Enable and configure this Voice first.")
+        if provider == "kokoro_gradio":
+            if self._probe_state != "ready":
+                raise ValueError("Kokoro is unavailable. Retry first.")
+            if voice["voice"] not in self._available:
+                raise ValueError("This Kokoro voice is unavailable.")
+            meta = kokoro_metadata_for_voice(voice["voice"])
+            if meta is None or meta[0] != conf.get("language"):
+                raise ValueError("This Kokoro voice does not match the selected Language.")
+            if meta[2] != voice.get("accent") or meta[3] != voice.get("gender"):
+                raise ValueError("This Kokoro voice does not match the selected Accent/Gender.")
+        elif provider == "breeze_gradio":
+            entry = self._studio_entry(conf["base_url"])
+            if not entry or entry["state"] != "ready":
+                raise ValueError("Breeze TTS is unavailable. Retry first.")
+            if not entry["voices"]:
+                raise ValueError("Breeze TTS has no saved voices.")
+            matched = next((v for v in entry["voices"] if v["id"] == voice["voice"]), None)
+            if matched is None:
+                raise ValueError("This Breeze TTS voice is unavailable.")
+            cat = voice.get("category")
+            if cat not in BREEZE_CATEGORY_MAP or BREEZE_CATEGORY_MAP[cat][0] != conf.get("language"):
+                raise ValueError("This Breeze TTS voice does not match the selected Language.")
+            if matched["category"] != cat:
+                raise ValueError("This Breeze TTS voice does not match the selected Category.")
+
+    def _preview_context_matches(self, pending):
+        if (
+            self._closing
+            or self._running
+            or pending is None
+            or self._preview_pending is not pending
+        ):
+            return False
+        provider = self._draft["provider"]
+        if provider != pending["provider"] or self._profile_id != pending["profile_id"]:
+            return False
+        if provider in _LOCAL_PROVIDERS:
+            cur_url = _canonical_local_url(self._draft["provider_configs"][provider]["base_url"])
+            if cur_url != pending["canonical_url"]:
+                return False
+        return True
+
     def _preview(self, index):
         self._capture()
         provider = self._draft["provider"]
-        if provider == "kokoro_gradio" and self._probe_state != "ready":
-            showWarning("Kokoro is unavailable. Retry first."); return
-        config = copy.deepcopy(self._draft["provider_configs"][provider]["voices"][index])
-        if not config["enabled"] or not config["voice"]:
-            showWarning("Enable and configure this Voice first."); return
-        if provider == "kokoro_gradio" and config["voice"] not in self._available:
-            showWarning("This Kokoro voice is unavailable."); return
-        if provider == "kokoro_gradio":
-            config["base_url"] = self._draft["provider_configs"][provider]["base_url"]
+        conf = self._draft["provider_configs"][provider]
+        try:
+            self._validate_single_slot_for_preview(provider, conf, index)
+        except ValueError as exc:
+            showWarning(str(exc))
+            return
+        config = copy.deepcopy(conf["voices"][index])
+        if provider in _LOCAL_PROVIDERS:
+            config["base_url"] = conf["base_url"]
         else:
-            # Pitch remains stored for compatibility but is never used now the
-            # control has been removed.
             config["pitch"] = 0
         text = self.voice_blocks[index]["preview"].text().strip() or "Hello from AINotePro!"
-        self.voice_blocks[index]["button"].setEnabled(False)
-        def work(): return create_provider("audio", provider, {}).generate(text, config)
+        if provider in _LOCAL_PROVIDERS and len(text) > MAX_TEXT:
+            showWarning(f"Preview text must be {MAX_TEXT} characters or fewer.")
+            return
+
+        self._preview_gen += 1
+        req_gen = self._preview_gen
+        pending = {
+            "gen": req_gen,
+            "slot": index,
+            "provider": provider,
+            "profile_id": self._profile_id,
+            "canonical_url": _canonical_local_url(conf["base_url"]) if provider in _LOCAL_PROVIDERS else "",
+            "text": text,
+            "voice": copy.deepcopy(config),
+        }
+        self._preview_pending = pending
+        self._refresh_availability()
+
+        def work():
+            return create_provider("audio", provider, {}).generate(text, config)
+
         def done(data):
-            if self._closing: return
-            self.voice_blocks[index]["button"].setEnabled(True)
+            if not self._preview_context_matches(pending) or pending["gen"] != self._preview_gen:
+                return
+            self._preview_pending = None
+            self._refresh_availability()
             try:
                 play_preview(data)
             except Exception as exc:
                 showWarning(f"Preview failed: {exc}")
+
         def failed(err):
-            if self._closing: return
-            self.voice_blocks[index]["button"].setEnabled(True)
+            if not self._preview_context_matches(pending) or pending["gen"] != self._preview_gen:
+                return
+            self._preview_pending = None
+            self._refresh_availability()
             showWarning(f"Preview failed: {err}")
+
         _task(work, done, failed)
 
     def _refresh_editor(self, nid):
@@ -819,62 +1367,122 @@ class TTSTab(QWidget):
             for method in ("loadNoteKeepingFocus", "loadNote"):
                 fn = getattr(editor, method, None)
                 if callable(fn):
-                    try: fn()
-                    except Exception: pass
+                    try:
+                        fn()
+                    except Exception:
+                        pass
                     break
 
     def _confirm_write_risk(self, note_ids, src, dst):
         risks = []
-        if src == dst: risks.append("Source and destination are the same field.")
-        if len(note_ids) > 1: risks.append(f"This will process {len(note_ids)} notes.")
-        if not risks: return True
-        return QMessageBox.question(self, "Confirm Audio", "\n".join(risks) + "\n\nContinue?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+        if src == dst:
+            risks.append("Source and destination are the same field.")
+        if len(note_ids) > 1:
+            risks.append(f"This will process {len(note_ids)} notes.")
+        if not risks:
+            return True
+        return QMessageBox.question(
+            self, "Confirm Audio", "\n".join(risks) + "\n\nContinue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        ) == QMessageBox.StandardButton.Yes
 
     def on_generate_tts(self):
-        if self._running: return
+        if self._running:
+            return
         self._capture()
+        col = getattr(mw, "col", None)
+        epoch = self._collection_epoch
+        if not _collection_is_open(col):
+            showWarning("No active Anki collection is open.")
+            return
         ids = self._selected_note_ids()
         src, dst = self._draft["source_field"], self._draft["destination_field"]
         if not ids or not src or not dst:
-            showWarning("Select notes and valid Source/Destination fields."); return
+            showWarning("Select notes and valid Source/Destination fields.")
+            return
         try:
-            validate_batch_note_types(ids, mw.col.get_note, (src, dst))
-        except ValueError as exc:
-            showWarning(str(exc)); return
+            validate_batch_note_types(ids, col.get_note, (src, dst))
+        except Exception as exc:
+            showWarning(str(exc))
+            return
+
         provider = self._draft["provider"]
         if provider == "kokoro_gradio" and self._probe_state != "ready":
-            showWarning("Kokoro is offline; retry before generating."); return
+            showWarning("Kokoro is offline; retry before generating.")
+            return
+        if provider == "breeze_gradio":
+            entry = self._studio_entry(self._draft["provider_configs"]["breeze_gradio"]["base_url"])
+            if not entry or entry["state"] != "ready":
+                showWarning("Breeze TTS is offline; retry before generating.")
+                return
+            if not entry["voices"]:
+                showWarning("Breeze TTS has no saved voices.")
+                return
+
         config = copy.deepcopy(self._draft["provider_configs"][provider])
         if provider == "edge_tts":
             for voice in config["voices"]:
                 voice["pitch"] = 0
         voices = config["voices"]
         try:
-            validate_audio({"schema_version":2,"profiles":{"legacy-edge-default":self._draft},
-                            "last_profile_id":"legacy-edge-default","migration":{"legacy_edge_v1_done":True}})
+            validate_audio({
+                "schema_version": 2,
+                "profiles": {"legacy-edge-default": self._draft},
+                "last_profile_id": "legacy-edge-default",
+                "migration": {"legacy_edge_v1_done": True},
+            })
             active = [(i + 1, v) for i, v in enumerate(voices) if v["enabled"]]
             if not active:
                 raise ValueError("No enabled Voice")
             if provider == "kokoro_gradio":
                 unavailable = [i for i, v in active if v["voice"] not in self._available]
+            elif provider == "breeze_gradio":
+                available_ids = {v["id"] for v in entry["voices"]}
+                unavailable = [i for i, v in active if v["voice"] not in available_ids]
             else:
                 if self._edge_state != "ready":
                     raise ValueError("Edge voice list is not ready")
                 lang = config["language_code"]
-                unavailable = [i for i, v in active
-                               if v["voice"] not in self._edge_cache.get((lang, v["gender"]), [])]
+                unavailable = [
+                    i for i, v in active
+                    if v["voice"] not in self._edge_cache.get((lang, v["gender"]), [])
+                ]
             if unavailable:
-                raise ValueError("Enabled Voice block(s) unavailable: " +
-                                 ", ".join(map(str, unavailable)) +
-                                 ". Disable or reconfigure them; random weights were not changed.")
+                raise ValueError(
+                    "Enabled Voice block(s) unavailable: "
+                    + ", ".join(map(str, unavailable))
+                    + ". Disable or reconfigure them; random weights were not changed."
+                )
         except Exception as exc:
-            showWarning(f"Audio settings are invalid: {exc}"); return
-        if not self._confirm_write_risk(ids, src, dst): return
-        self._snapshot = dict(provider=provider, config=config, voices=copy.deepcopy(voices),
-                              source=src, destination=dst, replace=self.replace_check.isChecked())
-        self._items = ids; self._cursor = 0; self._results = {}
-        self._cancelled = False; self._running = True; self._undo_id = None
+            showWarning(f"Audio settings are invalid: {exc}")
+            return
+
+        if not self._confirm_write_risk(ids, src, dst):
+            return
+        # Re-verify the exact open Collection instance after confirmation (F10).
+        if (
+            self._collection_epoch != epoch
+            or getattr(mw, "col", None) is not col
+            or not _collection_is_open(col)
+        ):
+            showWarning("Anki collection closed or changed; audio batch was not started.")
+            return
+
+        self._invalidate_preview()
+        self._batch_id += 1
+        token = {"id": self._batch_id, "col": col, "epoch": epoch, "invalidated": False}
+        self._batch_token = token
+        self._snapshot = dict(
+            provider=provider, config=config, voices=copy.deepcopy(voices),
+            source=src, destination=dst, replace=self.replace_check.isChecked(),
+            collection=col,
+        )
+        self._items = ids
+        self._cursor = 0
+        self._results = {}
+        self._cancelled = False
+        self._running = True
+        self._undo_id = None
         self._halt_reason = None
         self._close_pending = False
         self._close_ready = False
@@ -884,118 +1492,188 @@ class TTSTab(QWidget):
         self._progress.canceled.connect(self.request_cancel)
         self._progress.show()
         self._refresh_availability()
-        self._next()
+        self._next(token)
 
     def _count(self, category):
         self._results[category] = self._results.get(category, 0) + 1
 
-    def _next(self):
-        if self._closing:
+    def _next(self, token=None):
+        token = token or self._batch_token
+        if self._closing or token is not self._batch_token:
+            return
+        if not self._batch_collection_valid(token):
+            self._stop_batch("Anki collection closed or changed; batch stopped without further writes.")
+            self._finish(token)
             return
         if self._cancelled or self._cursor >= len(self._items):
-            self._finish(); return
-        nid = self._items[self._cursor]; self._cursor += 1
+            self._finish(token)
+            return
+
+        col = token["col"]
+        nid = self._items[self._cursor]
+        self._cursor += 1
         spec = self._snapshot
         try:
-            note = mw.col.get_note(nid)
+            note = col.get_note(nid)
             src, dst = spec["source"], spec["destination"]
             if src not in note or dst not in note:
-                self._count("skipped_invalid_fields"); self._advance(); return
+                self._count("skipped_invalid_fields")
+                self._advance(token)
+                return
             raw = get_field_content(note, src, "")
             text = _spoken_text(raw)
             if not text:
-                self._count("skipped_empty"); self._advance(); return
-            if spec["provider"] == "kokoro_gradio" and len(text) > 6000:
-                self._count("failed_validation"); self._advance(); return
+                self._count("skipped_empty")
+                self._advance(token)
+                return
+            if spec["provider"] in _LOCAL_PROVIDERS and len(text) > MAX_TEXT:
+                self._count("failed_validation")
+                self._advance(token)
+                return
             original = get_field_content(note, dst, "")
             old_tag = None
             if SOUND_RE.search(original):
                 if not spec["replace"]:
-                    self._count("skipped_existing_audio"); self._advance(); return
-                old_tag = owned_tag(nid, dst, original, mw.col.media.dir())
+                    self._count("skipped_existing_audio")
+                    self._advance(token)
+                    return
+                old_tag = owned_tag(nid, dst, original, col.media.dir())
                 if not old_tag:
-                    self._count("skipped_existing_audio"); self._advance(); return
+                    self._count("skipped_existing_audio")
+                    self._advance(token)
+                    return
             voice = _select_voice(spec["voices"])
-            if spec["provider"] == "kokoro_gradio":
+            if spec["provider"] in _LOCAL_PROVIDERS:
                 voice["base_url"] = spec["config"]["base_url"]
             snapshot = (nid, raw, original, old_tag, text, voice)
         except Exception as exc:
+            if not self._batch_collection_valid(token):
+                self._stop_batch("Anki collection closed or changed; batch stopped.")
+                self._finish(token)
+                return
             self._count("failed_validation")
             print(f"[AINotePro Audio] snapshot {nid}: {exc}")
-            self._advance(); return
+            self._advance(token)
+            return
+
         def work():
             return create_provider("audio", spec["provider"], {}).generate(snapshot[4], snapshot[5])
+
         def done(data):
+            if self._closing or token is not self._batch_token:
+                return
+            if not self._batch_collection_valid(token):
+                self._stop_batch("Anki collection closed or changed; late audio was discarded.")
+                self._finish(token)
+                return
             if self._cancelled:
                 self._count("cancelled")
             else:
-                self._commit(snapshot, data)
-            self._advance()
+                self._commit(snapshot, data, token)
+            self._advance(token)
+
         def failed(err):
-            if self._closing:
+            if self._closing or token is not self._batch_token:
+                return
+            if not self._batch_collection_valid(token):
+                self._stop_batch("Anki collection closed or changed; batch stopped.")
+                self._finish(token)
                 return
             category = str(err).split(":", 1)[0]
             if category not in ("failed_download", "failed_validation", "failed_probe", "failed_synthesis"):
                 category = "failed_synthesis"
             self._count(category)
             print(f"[AINotePro Audio] {category} note={nid}: {err}")
-            self._advance()
+            self._advance(token)
+
         _task(work, done, failed)
 
     def _stop_batch(self, reason):
-        """Stop dispatch without altering the already committed notes."""
+        """Stop dispatch without altering already committed notes."""
         self._halt_reason = reason
         self._cancelled = True
         print(f"[AINotePro Audio] BATCH STOPPED: {reason}")
 
-    def _commit(self, snapshot, data):
-        if self._closing:
+    def _commit(self, snapshot, data, token=None):
+        token = token or self._batch_token
+        if self._closing or token is not self._batch_token:
             return
-        nid, raw, original, old_tag, _text, voice = snapshot
+        if not self._batch_collection_valid(token):
+            self._stop_batch("Anki collection closed or changed before commit; nothing written.")
+            return
+        col = token["col"]
+        nid, raw, original, old_tag, _text, _voice = snapshot
         spec = self._snapshot
         if self._cancelled:
             self._count("cancelled")
             return
+
+        counted = False
+        attempted_note_update = False
+        confirmed_persisted = False
+
+        def record_once(category):
+            nonlocal counted
+            if not counted:
+                self._count(category)
+                counted = True
+
         try:
-            note = mw.col.get_note(nid)
+            note = col.get_note(nid)
             src, dst = spec["source"], spec["destination"]
             if src not in note or dst not in note or note[src] != raw or note[dst] != original:
-                self._count("conflict_skipped")
+                record_once("conflict_skipped")
                 return
             if old_tag:
-                if owned_tag(nid, dst, original, mw.col.media.dir()) != old_tag:
-                    self._count("conflict_skipped")
+                if owned_tag(nid, dst, original, col.media.dir()) != old_tag:
+                    record_once("conflict_skipped")
                     return
             elif SOUND_RE.search(original):
-                self._count("conflict_skipped")
+                record_once("conflict_skipped")
                 return
 
-            add = getattr(mw.col, "add_custom_undo_entry", None)
-            merge = getattr(mw.col, "merge_undo_entries", None)
+            add = getattr(col, "add_custom_undo_entry", None)
+            merge = getattr(col, "merge_undo_entries", None)
             if not callable(add) or not callable(merge):
-                self._count("failed_commit")
+                record_once("failed_commit")
                 self._stop_batch("Anki single-step undo API unavailable; no media was written")
                 return
 
-            # Final cancellation gate: all following media/note/provenance operations
-            # are a single non-interruptible main-thread commit for this note.
-            if self._cancelled:
-                self._count("cancelled")
+            # Final cancellation and Collection identity gate before any side effect.
+            if not self._batch_collection_valid(token):
+                self._stop_batch("Anki collection closed or changed before commit; nothing written.")
                 return
+            if self._cancelled:
+                record_once("cancelled")
+                return
+
             self._committing = True
             try:
                 if self._undo_id is None:
                     try:
                         self._undo_id = add("AINotePro audio generation")
                     except Exception as exc:
-                        self._count("failed_commit")
+                        record_once("failed_commit")
                         self._stop_batch(f"Cannot create Anki undo group: {exc}")
                         return
+                if not self._batch_collection_valid(token):
+                    record_once("failed_commit")
+                    self._stop_batch("Anki collection invalidated before media write; stopped")
+                    return
                 try:
-                    filename = add_audio_to_media_collection(data, f"ainotepro-{nid}.mp3")
+                    filename = add_audio_to_media_collection(
+                        data, f"ainotepro-{nid}.mp3", col=col
+                    )
                 except Exception as exc:
-                    self._count("failed_commit")
+                    record_once("failed_commit")
                     print(f"[AINotePro Audio] media write failed note={nid}: {exc}")
+                    if not self._batch_collection_valid(token):
+                        self._stop_batch("Anki collection invalidated during media write; stopped")
+                    return
+
+                if not self._batch_collection_valid(token):
+                    record_once("failed_commit")
+                    self._stop_batch("Anki collection invalidated before note update; stopped")
                     return
 
                 tag = f"[sound:{filename}]"
@@ -1003,77 +1681,122 @@ class TTSTab(QWidget):
                            if old_tag else (original + " " + tag).strip())
                 note[dst] = content
                 update_error = None
+                attempted_note_update = True
                 try:
-                    mw.col.update_note(note)
+                    col.update_note(note)
                 except Exception as exc:
                     update_error = exc
 
-                # Re-read even when update_note raised: an exception can happen
-                # after the collection has persisted the field change.
+                # Re-read only from the frozen original Collection to verify persistence (F10/F12).
+                if not self._batch_collection_valid(token):
+                    record_once("commit_unverified")
+                    self._stop_batch(
+                        f"Anki collection became invalid after updating note {nid}; "
+                        "cannot confirm persistence"
+                    )
+                    return
                 try:
-                    persisted = mw.col.get_note(nid)[dst] == content
+                    persisted = col.get_note(nid)[dst] == content
                 except Exception as exc:
-                    # This is an indeterminate commit, NOT a confirmed failed write.
-                    # Never retry automatically: the new sound tag may be present.
-                    self._count("commit_unverified")
+                    record_once("commit_unverified")
                     self._stop_batch(
                         f"Cannot determine whether note {nid} was committed: {exc}; "
-                        "inspect the note and its media before retrying")
-                    return
-                if not persisted:
-                    self._count("failed_commit")
-                    if update_error:
-                        print(f"[AINotePro Audio] note update failed note={nid}: {update_error}")
-                    # Even a confirmed non-persisted note can leave a changed undo
-                    # state or an unreferenced media file. Never continue the batch.
-                    self._stop_batch(
-                        f"Note {nid} did not retain its audio reference; "
-                        "inspect collection and unreferenced media before retrying")
+                        "inspect the note and its media before retrying"
+                    )
                     return
 
-                # The note IS committed. An undo merge failure must never turn it
-                # into failed_commit or prevent provenance from being recorded.
-                undo_error = None
-                try:
-                    merge(self._undo_id)
-                except Exception as exc:
-                    undo_error = exc
+                if not persisted:
+                    record_once("failed_commit")
+                    if update_error:
+                        print(f"[AINotePro Audio] note update failed note={nid}: {update_error}")
                     self._stop_batch(
-                        f"Undo grouping failed after note {nid} was written: {exc}; "
-                        "no further notes will be submitted")
+                        f"Note {nid} did not retain its audio reference; "
+                        "inspect collection and unreferenced media before retrying"
+                    )
+                    return
+
+                confirmed_persisted = True
+                undo_error = None
+                if self._batch_collection_valid(token):
+                    try:
+                        merge(self._undo_id)
+                    except Exception as exc:
+                        undo_error = exc
+                        self._stop_batch(
+                            f"Undo grouping failed after note {nid} was written: {exc}; "
+                            "no further notes will be submitted"
+                        )
+                else:
+                    undo_error = RuntimeError("Collection invalidated before undo merge")
+                    self._stop_batch(
+                        f"Collection invalidated after note {nid} was written; "
+                        "no further notes will be submitted"
+                    )
+
+                if not self._batch_collection_valid(token):
+                    record_once("generated_unmanaged")
+                    self._stop_batch(
+                        f"Collection invalidated after note {nid} was written; "
+                        "provenance was not updated"
+                    )
+                    return
+
                 try:
                     record(nid, dst, filename, data, spec["provider"])
                 except Exception as exc:
-                    self._count("generated_unmanaged")
+                    record_once("generated_unmanaged")
                     print(f"[AINotePro Audio] provenance unavailable note={nid}: {exc}")
                 else:
-                    self._count("success")
+                    record_once("success")
+
                 if update_error:
                     print(f"[AINotePro Audio] note={nid} persisted despite update exception: {update_error}")
                 if undo_error:
                     print(f"[AINotePro Audio] note={nid} persisted; undo grouping requires manual review")
-                self._refresh_editor(nid)
+                if self._batch_collection_valid(token):
+                    self._refresh_editor(nid)
             finally:
                 self._committing = False
         except Exception as exc:
-            self._count("failed_commit")
-            self._stop_batch(f"Unexpected commit error for note {nid}: {exc}")
+            if not counted:
+                if confirmed_persisted:
+                    record_once("generated_unmanaged")
+                elif attempted_note_update:
+                    record_once("commit_unverified")
+                else:
+                    record_once("failed_commit")
+            if not self._halt_reason:
+                self._stop_batch(f"Unexpected commit error for note {nid}: {exc}")
 
-    def _advance(self):
-        if not self._running or self._closing: return
+    def _advance(self, token=None):
+        token = token or self._batch_token
+        if not self._running or self._closing or token is not self._batch_token:
+            return
         self._progress.setValue(self._cursor)
+        if not self._batch_collection_valid(token):
+            self._stop_batch("Anki collection closed or changed; batch stopped.")
+            self._finish(token)
+            return
         delay = 500 if self._snapshot["provider"] == "edge_tts" else 0
-        QTimer.singleShot(delay, self._next)
+        QTimer.singleShot(delay, lambda t=token: self._next(t))
 
-    def _finish(self):
-        if not self._running or self._closing: return
+    def _finish(self, token=None):
+        if not self._running or self._closing:
+            return
+        if token is not None and token is not self._batch_token:
+            return
         if self._cancelled:
             self._results["cancelled"] = self._results.get("cancelled", 0) + len(self._items) - self._cursor
+        col_valid = self._batch_collection_valid(token)
         self._running = False
+        self._batch_token = None
         self._progress.close()
         self._refresh_availability()
-        try: mw.reset()
-        except Exception: pass
+        if col_valid:
+            try:
+                mw.reset()
+            except Exception:
+                pass
         summary = ", ".join(f"{k}: {v}" for k, v in sorted(self._results.items()))
         message = "Audio batch complete. " + (summary or "No notes changed.")
         if self._halt_reason:
@@ -1086,5 +1809,6 @@ class TTSTab(QWidget):
 
     def closeEvent(self, event):
         if not self.can_close():
-            event.ignore(); return
+            event.ignore()
+            return
         super().closeEvent(event)
