@@ -406,6 +406,31 @@ class AudioStudioMigrationAndLibraryTests(unittest.TestCase):
         self.assertEqual(Path(self.backup_path).read_bytes(), b"different-backup")
         self.assertEqual(Path(self.config_path).read_bytes(), orig_bytes)
 
+        # F18: Identical-byte existing backup with overly permissive mode (0644) or symlink is rejected!
+        Path(self.backup_path).write_bytes(orig_bytes)
+        os.chmod(self.backup_path, 0o644)
+        with self.assertRaisesRegex(RuntimeError, "permissive"):
+            manager.ConfigManager()
+        self.assertEqual(Path(self.config_path).read_bytes(), orig_bytes)
+        self.assertEqual(stat.S_IMODE(os.stat(self.backup_path).st_mode), 0o644)
+
+        os.unlink(self.backup_path)
+        secret_target = os.path.join(self.root, "target.json")
+        Path(secret_target).write_bytes(orig_bytes)
+        os.chmod(secret_target, 0o600)
+        os.symlink(secret_target, self.backup_path)
+        with self.assertRaisesRegex(RuntimeError, "unsafe|unreadable|symlink"):
+            manager.ConfigManager()
+        self.assertEqual(Path(self.config_path).read_bytes(), orig_bytes)
+        os.unlink(self.backup_path)
+
+        # F18: Identical-byte existing backup with stricter/valid 0600 mode IS reused safely.
+        Path(self.backup_path).write_bytes(orig_bytes)
+        os.chmod(self.backup_path, 0o600)
+        cfg_reused = manager.ConfigManager()
+        self.assertIn("breeze_gradio", cfg_reused.get_audio()["profiles"]["11111111-1111-1111-1111-111111111111"]["provider_configs"])
+        self.assertEqual(Path(self.backup_path).read_bytes(), orig_bytes)
+
         # 5. Malformed breeze_gradio is rejected (not silently repaired).
         os.unlink(self.backup_path)
         bad_studio = copy.deepcopy(pre_studio)

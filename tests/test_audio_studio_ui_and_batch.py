@@ -886,6 +886,163 @@ class StudioAudioUIAndBatchTests(unittest.TestCase):
         edge_task.resolve_ok({"Female": ["en-US-AriaNeural"], "Male": ["en-US-GuyNeural"]})
         self.assertTrue(parent.generate_button.isEnabled())
 
+    def test_f16_studio_disconnect_recovery_and_ignore_ordinary_or_stale_errors(self):
+        from ainotepro.services.audio._gradio_transport import CONNECTION_FAILURE_MARKER
+        tab, parent = self._new_tab()
+        self.pending_tasks[0].resolve_ok(_make_studio_voices())
+        self.assertTrue(parent.generate_button.isEnabled())
+        self.assertFalse(tab.retry_button.isVisible())
+
+        # 1. Ordinary synthesis error does NOT mark Studio disconnected.
+        tab._preview(0)
+        p_ord = self.pending_tasks[-1]
+        p_ord.resolve_err("failed_synthesis: Gradio server reported an error")
+        self.assertIn("Ready · 6 voices", tab.status_label.text())
+        self.assertFalse(tab.retry_button.isVisible())
+        self.assertTrue(parent.generate_button.isEnabled())
+
+        # 2. Stale preview connection error after URL change does NOT pollute current endpoint.
+        tab._preview(0)
+        p_stale = self.pending_tasks[-1]
+        tab.url_edit.setText("http://127.0.0.1:7899")
+        tab.url_edit.editingFinished.emit()
+        self.pending_tasks[-1].resolve_ok(_make_studio_voices())
+        p_stale.resolve_err(f"failed_synthesis: {CONNECTION_FAILURE_MARKER} (ConnectionRefusedError)")
+        self.assertIn("Ready · 6 voices", tab.status_label.text())
+        self.assertFalse(tab.retry_button.isVisible())
+
+        # 3. Current active endpoint connection failure on Preview -> Unavailable + Retry visible/enabled.
+        tab._preview(0)
+        p_conn = self.pending_tasks[-1]
+        p_conn.resolve_err(f"failed_synthesis: {CONNECTION_FAILURE_MARKER} (ConnectionRefusedError)")
+        self.assertIn("Unavailable", tab.status_label.text())
+        self.assertTrue(tab.retry_button.isVisible())
+        self.assertTrue(tab.retry_button.isEnabled())
+        self.assertFalse(parent.generate_button.isEnabled())
+
+        # 4. Explicit Retry re-discovers and restores Ready.
+        tab.retry_button.clicked.emit()
+        self.pending_tasks[-1].resolve_ok(_make_studio_voices())
+        self.assertIn("Ready · 6 voices", tab.status_label.text())
+        self.assertFalse(tab.retry_button.isVisible())
+        self.assertTrue(parent.generate_button.isEnabled())
+
+        # 5. Connection failure during Generate batch also transitions to Unavailable + Retry.
+        tab.on_generate_tts()
+        b_task1 = self.pending_tasks[-1]
+        b_task1.resolve_err(f"failed_synthesis: {CONNECTION_FAILURE_MARKER} (ConnectionResetError)")
+        self.assertIn("Unavailable", tab.status_label.text())
+        self.assertTrue(tab.retry_button.isVisible())
+        # Finish note 2 so batch completes and Retry becomes enabled.
+        b_task2 = self.pending_tasks[-1]
+        b_task2.resolve_err(f"failed_synthesis: {CONNECTION_FAILURE_MARKER} (ConnectionRefusedError)")
+        self.assertTrue(tab.retry_button.isVisible())
+        self.assertTrue(tab.retry_button.isEnabled())
+        self.assertEqual(tab._results, {"failed_synthesis": 2})
+
+    def test_f17_preview_pending_cleared_on_profile_save_as_delete_and_library_import(self):
+        tab, _parent = self._new_tab()
+        self.pending_tasks[0].resolve_ok(_make_studio_voices())
+        with patch.object(tts_tab, "play_preview") as play_mock:
+            # 1. Save As new Profile name changes _profile_id -> clears pending & re-enables Preview.
+            tab._preview(0)
+            p1 = self.pending_tasks[-1]
+            self.assertFalse(tab.voice_blocks[0]["button"].isEnabled())
+            tab.profile_combo.setEditText("StudioCopied")
+            self.assertTrue(tab.save_profile())
+            self.assertIsNone(tab._preview_pending)
+            self.assertTrue(tab.voice_blocks[0]["button"].isEnabled())
+            p1.resolve_ok(b"OLD-MP3")
+            p1.resolve_err("OLD-ERR")
+            play_mock.assert_not_called()
+
+            # 2. Failed Save does NOT invalidate valid pending preview.
+            tab._preview(0)
+            p2 = self.pending_tasks[-1]
+            tab.profile_combo.setEditText("")  # invalid blank name
+            self.assertFalse(tab.save_profile())
+            self.assertIsNotNone(tab._preview_pending)
+            self.assertFalse(tab.voice_blocks[0]["button"].isEnabled())
+
+            # 3. Deleting the CURRENT active profile clears pending & re-enables Preview.
+            tab.profile_combo.setEditText("StudioCopied")
+            tts_tab.QMessageBox.next_response = tts_tab.QMessageBox.StandardButton.Yes
+            self.assertTrue(tab.delete_profile())
+            self.assertIsNone(tab._profile_id)
+            self.assertIsNone(tab._preview_pending)
+            self.assertTrue(tab.voice_blocks[0]["button"].isEnabled())
+            p2.resolve_ok(b"DELETED-MP3")
+            play_mock.assert_not_called()
+
+            # 4. Deleting a DIFFERENT profile does NOT invalidate active preview.
+            tab._preview(0)
+            p3 = self.pending_tasks[-1]
+            other_idx = tab.profile_combo.findData("22222222-2222-2222-2222-222222222222")
+            tab.profile_combo.setEditText("StudioB")
+            self.assertTrue(tab.delete_profile())
+            self.assertIsNotNone(tab._preview_pending)
+            p3.resolve_ok(b"STILL-VALID")
+            play_mock.assert_called_once_with(b"STILL-VALID")
+            self.assertEqual(other_idx >= 0, True)
+
+            # 5. refresh_after_library_import clears pending preview cleanly.
+            tab._draft = copy.deepcopy(tab._saved)
+            tab._preview(0)
+            p4 = self.pending_tasks[-1]
+            self.assertTrue(tab.refresh_after_library_import())
+            self.assertIsNone(tab._preview_pending)
+            p4.resolve_ok(b"IMPORT-STALE")
+            self.assertEqual(play_mock.call_count, 1)
+
+    def test_f19_per_note_accounting_on_collection_invalidation_and_cancel(self):
+        # 1. Collection invalidated during synthesis, late success callback -> in-flight note counted as cancelled.
+        tab1, _ = self._new_tab()
+        self.pending_tasks[-1].resolve_ok(_make_studio_voices())
+        tab1.on_generate_tts()
+        t1 = self.pending_tasks[-1]
+        tts_tab.mw.col = _FakeCollection(self.media_dir, {1: {"Front": "A", "Audio": ""}, 2: {"Front": "B", "Audio": ""}})
+        t1.resolve_ok(b"MP3")
+        self.assertEqual(sum(tab1._results.values()), 2)
+        self.assertEqual(tab1._results, {"cancelled": 2})
+
+        # 2. Collection invalidated during synthesis, late failure callback -> in-flight note counted as cancelled.
+        self.col = _FakeCollection(self.media_dir, {1: {"Front": "A", "Audio": ""}, 2: {"Front": "B", "Audio": ""}})
+        tts_tab.mw.col = self.col
+        tab2, _ = self._new_tab()
+        self.pending_tasks[-1].resolve_ok(_make_studio_voices())
+        tab2.on_generate_tts()
+        t2 = self.pending_tasks[-1]
+        tts_tab.mw.col = None
+        t2.resolve_err("failed_synthesis: some error")
+        self.assertEqual(sum(tab2._results.values()), 2)
+        self.assertEqual(tab2._results, {"cancelled": 2})
+
+        # 3. Same-instance col.db replaced (reopen) stops batch & accounts every note once.
+        self.col = _FakeCollection(self.media_dir, {1: {"Front": "A", "Audio": ""}, 2: {"Front": "B", "Audio": ""}})
+        tts_tab.mw.col = self.col
+        tab3, _ = self._new_tab()
+        self.pending_tasks[-1].resolve_ok(_make_studio_voices())
+        tab3.on_generate_tts()
+        t3 = self.pending_tasks[-1]
+        self.col.db = object()  # Simulates same Collection instance closed & reopened!
+        t3.resolve_ok(b"MP3-REOPENED")
+        self.assertEqual(self.col.update_calls, 0)
+        self.assertEqual(sum(tab3._results.values()), 2)
+        self.assertEqual(tab3._results, {"cancelled": 2})
+
+        # 4. Cancel mid-flight counts in-flight note + remaining notes once each.
+        self.col = _FakeCollection(self.media_dir, {1: {"Front": "A", "Audio": ""}, 2: {"Front": "B", "Audio": ""}})
+        tts_tab.mw.col = self.col
+        tab4, _ = self._new_tab()
+        self.pending_tasks[-1].resolve_ok(_make_studio_voices())
+        tab4.on_generate_tts()
+        t4 = self.pending_tasks[-1]
+        tab4.request_cancel()
+        t4.resolve_ok(b"MP3-CANCELLED")
+        self.assertEqual(self.col.update_calls, 0)
+        self.assertEqual(sum(tab4._results.values()), 2)
+        self.assertEqual(tab4._results, {"cancelled": 2})
+
 
 try:
     import PyQt6  # noqa: F401
@@ -1005,6 +1162,228 @@ class RealQtAndAnkiCollectionTests(unittest.TestCase):
                     col.close()
                 except Exception:
                     pass
+
+    def test_real_qthread_and_same_instance_collection_reopen_with_real_http_gradio(self):
+        """Exercise real AsyncTask QThread + real BreezeGradioProvider + real Collection.reopen()."""
+        import http.server
+        import socketserver
+        import time
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication, QPushButton
+        from anki.collection import Collection
+
+        app = QApplication.instance() or QApplication([])
+        mp3 = (bytes([0xFF, 0xFB, 0x90, 0x04]) + b"\x00" * (417 - 4)) * 2
+        voices_payload = {
+            "schema_version": 1,
+            "voices": [
+                {
+                    "id": "registered:us_female__Emma",
+                    "name": "Warm — Emma",
+                    "language": "en",
+                    "category": "us_female",
+                    "accent": "American",
+                    "gender": "Female",
+                }
+            ],
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path == "/gradio_api/info":
+                    info = {
+                        "named_endpoints": {
+                            "/synthesize": {
+                                "parameters": [
+                                    {"parameter_name": n}
+                                    for n in ("text", "voice", "speed", "instruction", "seed", "cfg_scale")
+                                ],
+                                "returns": [{}, {}, {}],
+                            },
+                            "/list_voices": {"parameters": [], "returns": [{"component": "Json"}]},
+                        }
+                    }
+                    body = json.dumps(info).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/gradio_api/call/list_voices/lv1"):
+                    body = f"event: complete\ndata: {json.dumps([voices_payload])}\n\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/gradio_api/call/synthesize/s1"):
+                    if server_state["delay"] > 0:
+                        time.sleep(server_state["delay"])
+                    payload = [{"url": "/gradio_api/file=/tmp/studio.mp3"}, {"url": "/gradio_api/file=/tmp/studio.mp3"}, "ok"]
+                    body = f"event: complete\ndata: {json.dumps(payload)}\n\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/gradio_api/file="):
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(mp3)))
+                    self.end_headers()
+                    self.wfile.write(mp3)
+
+            def do_POST(self):
+                eid = "lv1" if "list_voices" in self.path else "s1"
+                body = json.dumps({"event_id": eid}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        server_state = {"delay": 0.0}
+        srv = Server(("127.0.0.1", 0), Handler)
+        srv_thread = __import__("threading").Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        def spin_until(predicate, timeout_s=5.0):
+            deadline = time.monotonic() + timeout_s
+            while not predicate():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out waiting for real QThread callback")
+                app.processEvents()
+                time.sleep(0.01)
+            app.processEvents()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                col_path = os.path.join(tmp, "collection.anki2")
+                col = Collection(col_path)
+                try:
+                    model = col.models.by_name("Basic")
+                    note1 = col.new_note(model)
+                    note1["Front"] = "Real QThread One"
+                    note1["Back"] = ""
+                    col.add_note(note1, 1)
+                    note2 = col.new_note(model)
+                    note2["Front"] = "Real QThread Two"
+                    note2["Back"] = ""
+                    col.add_note(note2, 1)
+
+                    fake_mw = types.SimpleNamespace(col=col, reset=lambda: None)
+                    warnings = []
+                    with (
+                        patch.object(tts_tab, "mw", fake_mw),
+                        patch("ainotepro.core.utils.mw", fake_mw),
+                        patch.object(manager, "USER_FILES_DIR", tmp),
+                        patch.object(manager, "CONFIG_FILE", os.path.join(tmp, "user_config.json")),
+                        patch.object(manager, "LEGACY_USER_DATA_DIR", os.path.join(tmp, "missing")),
+                        patch.object(prov, "USER_FILES_DIR", tmp),
+                        patch.object(prov, "PATH", os.path.join(tmp, "audio_provenance_v1.json")),
+                        patch.object(tts_tab, "showInfo"),
+                        patch.object(tts_tab, "showWarning", side_effect=warnings.append),
+                        patch.object(tts_tab.QMessageBox, "question", return_value=tts_tab.QMessageBox.StandardButton.Yes),
+                        patch.object(tts_tab, "play_preview") as play_mock,
+                    ):
+                        cfg = manager.ConfigManager()
+                        audio, rev = cfg.get_audio_snapshot()
+                        pid = next(iter(audio["profiles"]))
+                        prof = audio["profiles"][pid]
+                        prof["provider"] = "breeze_gradio"
+                        prof["source_field"] = "Front"
+                        prof["destination_field"] = "Back"
+                        prof["provider_configs"]["breeze_gradio"]["base_url"] = base_url
+                        prof["provider_configs"]["breeze_gradio"]["voices"][0].update(
+                            enabled=True, voice="registered:us_female__Emma", name="Warm — Emma"
+                        )
+                        cfg.replace_audio(audio, expected_revision=rev)
+
+                        tab = None
+                        parent = tts_tab.QWidget()
+                        parent.generate_button = QPushButton("Generate")
+                        parent.tab_widget = types.SimpleNamespace(currentWidget=lambda: tab)
+                        tab = tts_tab.TTSTab(parent=parent, note_ids=[note1.id, note2.id])
+
+                        # 1. Real QThread probe finishes against local HTTP server.
+                        spin_until(lambda: (tab._studio_entry(base_url) or {}).get("state") == "ready")
+                        self.assertIn("Ready · 1 voices", tab.status_label.text())
+
+                        # 2. Real QThread Preview + F17 Save As new Profile clears pending cleanly.
+                        server_state["delay"] = 0.2
+                        tab._preview(0)
+                        self.assertIsNotNone(tab._preview_pending)
+                        tab.profile_combo.setEditText("RenamedProfile")
+                        self.assertTrue(tab.save_profile())
+                        self.assertIsNone(tab._preview_pending)
+                        self.assertTrue(tab.voice_blocks[0]["button"].isEnabled())
+                        spin_until(lambda: not tts_tab._WORKERS)
+                        play_mock.assert_not_called()
+
+                        # 3. Real QThread Preview plays real synthesized MP3 bytes.
+                        server_state["delay"] = 0.0
+                        tab._preview(0)
+                        spin_until(lambda: play_mock.call_count == 1)
+                        self.assertEqual(play_mock.call_args.args[0], mp3)
+
+                        # 4. Real QThread batch commit -> media write + update_note + Undo + provenance.
+                        tab.on_generate_tts()
+                        spin_until(lambda: not tab._running)
+                        self.assertEqual(tab._results, {"success": 2})
+                        self.assertRegex(col.get_note(note1.id)["Back"], r"\[sound:.*\.mp3\]")
+                        self.assertRegex(col.get_note(note2.id)["Back"], r"\[sound:.*\.mp3\]")
+                        col.undo()
+                        self.assertEqual(col.get_note(note1.id)["Back"], "")
+                        self.assertEqual(col.get_note(note2.id)["Back"], "")
+
+                        # 5. Same-instance col.close(downgrade=False) + col.reopen() during real QThread batch -> 0 writes!
+                        server_state["delay"] = 0.25
+                        tab.on_generate_tts()
+                        col.close(downgrade=False)
+                        col.reopen()
+                        spin_until(lambda: not tab._running and not tts_tab._WORKERS)
+                        self.assertEqual(col.get_note(note1.id)["Back"], "")
+                        self.assertEqual(col.get_note(note2.id)["Back"], "")
+                        self.assertEqual(sum(tab._results.values()), 2)
+                        self.assertEqual(tab._results, {"cancelled": 2})
+
+                        # 6. F16: Stop server -> real QThread Preview hits connection error -> Retry visible -> restart -> Retry recovers!
+                        srv.shutdown()
+                        srv.server_close()
+                        tab._preview(0)
+                        spin_until(lambda: not tab.retry_button.isHidden() and not tts_tab._WORKERS)
+                        self.assertTrue(tab.retry_button.isEnabled())
+                        self.assertFalse(parent.generate_button.isEnabled())
+
+                        srv2 = Server(("127.0.0.1", srv.server_address[1]), Handler)
+                        __import__("threading").Thread(target=srv2.serve_forever, daemon=True).start()
+                        try:
+                            tab.retry_button.clicked.emit()
+                            spin_until(lambda: (tab._studio_entry(base_url) or {}).get("state") == "ready")
+                            self.assertTrue(tab.retry_button.isHidden())
+                            self.assertTrue(parent.generate_button.isEnabled())
+                        finally:
+                            srv2.shutdown()
+                            srv2.server_close()
+                        tab.close()
+                        app.processEvents()
+                finally:
+                    try:
+                        col.close()
+                    except Exception:
+                        pass
+        finally:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

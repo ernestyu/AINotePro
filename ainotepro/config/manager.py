@@ -197,21 +197,53 @@ class ConfigManager:
         ).hexdigest()
 
     @staticmethod
+    def _read_verified_backup(backup_path: str, allowed_mask: int) -> bytes:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(backup_path, flags)
+        except OSError as exc:
+            raise RuntimeError(
+                "Existing pre-Studio configuration backup is unsafe or unreadable"
+            ) from exc
+        try:
+            with os.fdopen(fd, "rb") as stream:
+                st = os.fstat(stream.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise RuntimeError(
+                        "Pre-Studio configuration backup path is not a regular file"
+                    )
+                if os.name == "posix":
+                    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                        raise RuntimeError(
+                            "Existing pre-Studio configuration backup is not owned by the current user"
+                        )
+                    mode = stat.S_IMODE(st.st_mode)
+                    if (mode & ~allowed_mask) != 0 or (mode & 0o400) == 0:
+                        raise RuntimeError(
+                            "Existing pre-Studio configuration backup permissions are too permissive; "
+                            "restrict or resolve it before migrating"
+                        )
+                return stream.read()
+        except RuntimeError:
+            raise
+        except OSError as exc:
+            raise RuntimeError(
+                "Existing pre-Studio configuration backup could not be verified"
+            ) from exc
+
+    @staticmethod
     def _ensure_studio_backup(original_bytes: bytes) -> None:
         """Write or verify the pre-Studio full-config backup before any upgrade write."""
         backup_path = CONFIG_FILE + ".pre-studio-audio.bak"
+        allowed_mask = 0o600
+        try:
+            orig_mode = stat.S_IMODE(os.stat(CONFIG_FILE).st_mode)
+            if orig_mode & 0o400:
+                allowed_mask = (orig_mode & 0o600) or 0o400
+        except OSError:
+            pass
         if os.path.lexists(backup_path):
-            if os.path.islink(backup_path) or not os.path.isfile(backup_path):
-                raise RuntimeError(
-                    "Pre-Studio configuration backup path is unsafe; resolve it before migrating"
-                )
-            try:
-                with open(backup_path, "rb") as stream:
-                    existing = stream.read()
-            except OSError as exc:
-                raise RuntimeError(
-                    f"Existing pre-Studio configuration backup is unreadable: {exc}"
-                ) from exc
+            existing = ConfigManager._read_verified_backup(backup_path, allowed_mask)
             if existing != original_bytes:
                 raise RuntimeError(
                     "Existing pre-Studio configuration backup differs from current configuration; "
@@ -220,12 +252,6 @@ class ConfigManager:
             return
 
         os.makedirs(USER_FILES_DIR, exist_ok=True)
-        target_mode = 0o600
-        try:
-            orig_mode = stat.S_IMODE(os.stat(CONFIG_FILE).st_mode)
-            target_mode = (orig_mode & 0o600) or 0o600
-        except OSError:
-            pass
         fd, tmp = tempfile.mkstemp(prefix=".pre-studio-bak-", suffix=".tmp", dir=USER_FILES_DIR)
         try:
             with os.fdopen(fd, "wb") as stream:
@@ -233,7 +259,7 @@ class ConfigManager:
                 stream.flush()
                 os.fsync(stream.fileno())
             if os.name == "posix":
-                os.chmod(tmp, target_mode)
+                os.chmod(tmp, allowed_mask)
             os.link(tmp, backup_path)
             os.unlink(tmp)
             try:
@@ -244,13 +270,14 @@ class ConfigManager:
                     os.close(dfd)
             except OSError:
                 pass
-            with open(backup_path, "rb") as verify_stream:
-                if verify_stream.read() != original_bytes:
-                    raise RuntimeError("Pre-Studio configuration backup verification failed")
+            if ConfigManager._read_verified_backup(backup_path, allowed_mask) != original_bytes:
+                raise RuntimeError("Pre-Studio configuration backup verification failed")
         except FileExistsError as exc:
             raise RuntimeError(
                 "Pre-Studio configuration backup appeared concurrently; resolve before retrying"
             ) from exc
+        except RuntimeError:
+            raise
         except OSError as exc:
             raise RuntimeError(f"Failed to create pre-Studio configuration backup: {exc}") from exc
         finally:

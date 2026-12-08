@@ -35,6 +35,7 @@ from ..services.audio._gradio_transport import (
     breeze_accents_for_language,
     breeze_category_for,
     canonical_loopback_url,
+    is_local_connection_error_message,
     kokoro_accents_for_language,
     kokoro_locale_for,
     kokoro_metadata_for_voice,
@@ -55,8 +56,14 @@ RATINGS = {
     "bm_daniel": "D",
 }
 _LOCAL_PROVIDERS = ("kokoro_gradio", "breeze_gradio")
+_NO_DB = object()
 # Keep a strong reference until each QThread has actually finished.
 _WORKERS = set()
+
+
+def _safe_error_text(err):
+    text = " ".join(str(err or "Unknown error").splitlines()).strip()
+    return text[:180] if text else "Unknown error"
 
 
 def _task(target, success, failure):
@@ -192,10 +199,12 @@ class TTSTab(QWidget):
         if token is None or token is not self._batch_token or token.get("invalidated"):
             return False
         col = token.get("col")
+        db_ref = token.get("db", _NO_DB)
         if (
             self._collection_epoch != token.get("epoch")
             or getattr(mw, "col", None) is not col
             or not _collection_is_open(col)
+            or (db_ref is not _NO_DB and getattr(col, "db", None) is not db_ref)
         ):
             token["invalidated"] = True
             return False
@@ -395,6 +404,7 @@ class TTSTab(QWidget):
         self._profile_id = pid
         self._draft = profile
         self._saved = copy.deepcopy(profile)
+        self._invalidate_preview()
         self._refresh_profiles(profile["name"])
         self._apply_draft()
         return True
@@ -1065,7 +1075,7 @@ class TTSTab(QWidget):
                 return
             cur["state"] = "unavailable"
             cur["voices"] = []
-            cur["error"] = str(err)
+            cur["error"] = _safe_error_text(err)
             if (
                 self._draft["provider"] == "breeze_gradio"
                 and _canonical_local_url(self._draft["provider_configs"]["breeze_gradio"]["base_url"]) == canon
@@ -1075,6 +1085,27 @@ class TTSTab(QWidget):
                 self._refresh_availability()
 
         _task(fetch, done, failed)
+
+    def _mark_studio_disconnected(self, canonical_url, expected_gen, err_text):
+        """F16: transition ready Studio endpoint to unavailable on explicit connection failure."""
+        if self._closing or not canonical_url or expected_gen is None:
+            return
+        safe_err = _safe_error_text(err_text)
+        if not is_local_connection_error_message(safe_err):
+            return
+        entry = self._studio_discovery.get(canonical_url)
+        if entry is None or entry["state"] != "ready" or entry["gen"] != expected_gen:
+            return
+        entry["state"] = "unavailable"
+        entry["voices"] = []
+        entry["error"] = safe_err
+        if (
+            self._draft["provider"] == "breeze_gradio"
+            and _canonical_local_url(self._draft["provider_configs"]["breeze_gradio"]["base_url"]) == canonical_url
+        ):
+            self._apply_studio_status_to_ui(entry)
+            self._repopulate_local_slots_from_draft("breeze_gradio")
+            self._refresh_availability()
 
     def _probe(self, *_):
         if self._draft["provider"] != "kokoro_gradio":
@@ -1112,7 +1143,7 @@ class TTSTab(QWidget):
                 return
             self._available = []
             self._probe_state = "unavailable"
-            self.status_label.setText(f"Kokoro: Unavailable · {str(err)[:150]}")
+            self.status_label.setText(f"Kokoro: Unavailable · {_safe_error_text(err)[:150]}")
             self._repopulate_local_slots_from_draft("kokoro_gradio")
             self._refresh_availability()
 
@@ -1145,6 +1176,7 @@ class TTSTab(QWidget):
                 parent.generate_button.setEnabled(not self._running and ready)
 
     def _save(self, profile_id, profile):
+        old_profile_id = self._profile_id
         new_audio = copy.deepcopy(self._audio)
         new_audio["profiles"][profile_id] = copy.deepcopy(profile)
         new_audio["last_profile_id"] = profile_id
@@ -1154,6 +1186,8 @@ class TTSTab(QWidget):
         self._profile_id = profile_id
         self._draft = copy.deepcopy(profile)
         self._saved = copy.deepcopy(profile)
+        if profile_id != old_profile_id and hasattr(self, "_invalidate_preview"):
+            self._invalidate_preview()
         self._refresh_profiles(profile["name"])
         return True
 
@@ -1230,6 +1264,7 @@ class TTSTab(QWidget):
             if self._profile_id == pid:
                 self._profile_id = None
                 self._saved = copy.deepcopy(self._draft)
+                self._invalidate_preview()
             self._refresh_profiles("")
             return True
         except Exception as exc:
@@ -1326,12 +1361,18 @@ class TTSTab(QWidget):
 
         self._preview_gen += 1
         req_gen = self._preview_gen
+        canon_url = _canonical_local_url(conf["base_url"]) if provider in _LOCAL_PROVIDERS else ""
+        studio_gen = None
+        if provider == "breeze_gradio":
+            entry = self._studio_entry(conf["base_url"])
+            studio_gen = entry["gen"] if entry else None
         pending = {
             "gen": req_gen,
             "slot": index,
             "provider": provider,
             "profile_id": self._profile_id,
-            "canonical_url": _canonical_local_url(conf["base_url"]) if provider in _LOCAL_PROVIDERS else "",
+            "canonical_url": canon_url,
+            "studio_gen": studio_gen,
             "text": text,
             "voice": copy.deepcopy(config),
         }
@@ -1349,14 +1390,19 @@ class TTSTab(QWidget):
             try:
                 play_preview(data)
             except Exception as exc:
-                showWarning(f"Preview failed: {exc}")
+                showWarning(f"Preview failed: {_safe_error_text(exc)}")
 
         def failed(err):
             if not self._preview_context_matches(pending) or pending["gen"] != self._preview_gen:
                 return
+            safe_err = _safe_error_text(err)
             self._preview_pending = None
+            if pending["provider"] == "breeze_gradio":
+                self._mark_studio_disconnected(
+                    pending["canonical_url"], pending.get("studio_gen"), safe_err
+                )
             self._refresh_availability()
-            showWarning(f"Preview failed: {err}")
+            showWarning(f"Preview failed: {safe_err}")
 
         _task(work, done, failed)
 
@@ -1470,12 +1516,21 @@ class TTSTab(QWidget):
 
         self._invalidate_preview()
         self._batch_id += 1
-        token = {"id": self._batch_id, "col": col, "epoch": epoch, "invalidated": False}
+        token = {
+            "id": self._batch_id,
+            "col": col,
+            "db": getattr(col, "db", _NO_DB),
+            "epoch": epoch,
+            "invalidated": False,
+            "counted": set(),
+        }
         self._batch_token = token
+        studio_canon = _canonical_local_url(config["base_url"]) if provider == "breeze_gradio" else ""
+        studio_gen = entry["gen"] if provider == "breeze_gradio" else None
         self._snapshot = dict(
             provider=provider, config=config, voices=copy.deepcopy(voices),
             source=src, destination=dst, replace=self.replace_check.isChecked(),
-            collection=col,
+            collection=col, studio_canon=studio_canon, studio_gen=studio_gen,
         )
         self._items = ids
         self._cursor = 0
@@ -1497,6 +1552,16 @@ class TTSTab(QWidget):
     def _count(self, category):
         self._results[category] = self._results.get(category, 0) + 1
 
+    def _count_note(self, token, item_index, category):
+        """Record at most one final outcome per batch note index (F19)."""
+        if token is not None and item_index is not None:
+            counted = token.setdefault("counted", set())
+            if item_index in counted:
+                return False
+            counted.add(item_index)
+        self._count(category)
+        return True
+
     def _next(self, token=None):
         token = token or self._batch_token
         if self._closing or token is not self._batch_token:
@@ -1510,36 +1575,37 @@ class TTSTab(QWidget):
             return
 
         col = token["col"]
-        nid = self._items[self._cursor]
+        item_index = self._cursor
+        nid = self._items[item_index]
         self._cursor += 1
         spec = self._snapshot
         try:
             note = col.get_note(nid)
             src, dst = spec["source"], spec["destination"]
             if src not in note or dst not in note:
-                self._count("skipped_invalid_fields")
+                self._count_note(token, item_index, "skipped_invalid_fields")
                 self._advance(token)
                 return
             raw = get_field_content(note, src, "")
             text = _spoken_text(raw)
             if not text:
-                self._count("skipped_empty")
+                self._count_note(token, item_index, "skipped_empty")
                 self._advance(token)
                 return
             if spec["provider"] in _LOCAL_PROVIDERS and len(text) > MAX_TEXT:
-                self._count("failed_validation")
+                self._count_note(token, item_index, "failed_validation")
                 self._advance(token)
                 return
             original = get_field_content(note, dst, "")
             old_tag = None
             if SOUND_RE.search(original):
                 if not spec["replace"]:
-                    self._count("skipped_existing_audio")
+                    self._count_note(token, item_index, "skipped_existing_audio")
                     self._advance(token)
                     return
                 old_tag = owned_tag(nid, dst, original, col.media.dir())
                 if not old_tag:
-                    self._count("skipped_existing_audio")
+                    self._count_note(token, item_index, "skipped_existing_audio")
                     self._advance(token)
                     return
             voice = _select_voice(spec["voices"])
@@ -1548,11 +1614,12 @@ class TTSTab(QWidget):
             snapshot = (nid, raw, original, old_tag, text, voice)
         except Exception as exc:
             if not self._batch_collection_valid(token):
+                self._count_note(token, item_index, "cancelled")
                 self._stop_batch("Anki collection closed or changed; batch stopped.")
                 self._finish(token)
                 return
-            self._count("failed_validation")
-            print(f"[AINotePro Audio] snapshot {nid}: {exc}")
+            self._count_note(token, item_index, "failed_validation")
+            print(f"[AINotePro Audio] snapshot {nid}: {type(exc).__name__}")
             self._advance(token)
             return
 
@@ -1563,27 +1630,35 @@ class TTSTab(QWidget):
             if self._closing or token is not self._batch_token:
                 return
             if not self._batch_collection_valid(token):
+                self._count_note(token, item_index, "cancelled")
                 self._stop_batch("Anki collection closed or changed; late audio was discarded.")
                 self._finish(token)
                 return
             if self._cancelled:
-                self._count("cancelled")
+                self._count_note(token, item_index, "cancelled")
             else:
-                self._commit(snapshot, data, token)
+                self._commit(snapshot, data, token, item_index)
             self._advance(token)
 
         def failed(err):
             if self._closing or token is not self._batch_token:
                 return
             if not self._batch_collection_valid(token):
+                self._count_note(token, item_index, "cancelled")
                 self._stop_batch("Anki collection closed or changed; batch stopped.")
                 self._finish(token)
                 return
-            category = str(err).split(":", 1)[0]
-            if category not in ("failed_download", "failed_validation", "failed_probe", "failed_synthesis"):
-                category = "failed_synthesis"
-            self._count(category)
-            print(f"[AINotePro Audio] {category} note={nid}: {err}")
+            if self._cancelled:
+                self._count_note(token, item_index, "cancelled")
+            else:
+                safe_err = _safe_error_text(err)
+                category = safe_err.split(":", 1)[0]
+                if category not in ("failed_download", "failed_validation", "failed_probe", "failed_synthesis"):
+                    category = "failed_synthesis"
+                self._count_note(token, item_index, category)
+                print(f"[AINotePro Audio] {category} note={nid}: {safe_err}")
+                if spec["provider"] == "breeze_gradio":
+                    self._mark_studio_disconnected(spec.get("studio_canon"), spec.get("studio_gen"), safe_err)
             self._advance(token)
 
         _task(work, done, failed)
@@ -1594,29 +1669,32 @@ class TTSTab(QWidget):
         self._cancelled = True
         print(f"[AINotePro Audio] BATCH STOPPED: {reason}")
 
-    def _commit(self, snapshot, data, token=None):
+    def _commit(self, snapshot, data, token=None, item_index=None):
         token = token or self._batch_token
         if self._closing or token is not self._batch_token:
-            return
-        if not self._batch_collection_valid(token):
-            self._stop_batch("Anki collection closed or changed before commit; nothing written.")
             return
         col = token["col"]
         nid, raw, original, old_tag, _text, _voice = snapshot
         spec = self._snapshot
-        if self._cancelled:
-            self._count("cancelled")
-            return
 
         counted = False
-        attempted_note_update = False
-        confirmed_persisted = False
 
         def record_once(category):
             nonlocal counted
             if not counted:
-                self._count(category)
+                self._count_note(token, item_index, category)
                 counted = True
+
+        if not self._batch_collection_valid(token):
+            record_once("cancelled")
+            self._stop_batch("Anki collection closed or changed before commit; nothing written.")
+            return
+        if self._cancelled:
+            record_once("cancelled")
+            return
+
+        attempted_note_update = False
+        confirmed_persisted = False
 
         try:
             note = col.get_note(nid)
@@ -1641,6 +1719,7 @@ class TTSTab(QWidget):
 
             # Final cancellation and Collection identity gate before any side effect.
             if not self._batch_collection_valid(token):
+                record_once("cancelled")
                 self._stop_batch("Anki collection closed or changed before commit; nothing written.")
                 return
             if self._cancelled:
@@ -1786,7 +1865,11 @@ class TTSTab(QWidget):
         if token is not None and token is not self._batch_token:
             return
         if self._cancelled:
-            self._results["cancelled"] = self._results.get("cancelled", 0) + len(self._items) - self._cursor
+            if token is not None:
+                for idx in range(self._cursor, len(self._items)):
+                    self._count_note(token, idx, "cancelled")
+            else:
+                self._results["cancelled"] = self._results.get("cancelled", 0) + len(self._items) - self._cursor
         col_valid = self._batch_collection_valid(token)
         self._running = False
         self._batch_token = None
