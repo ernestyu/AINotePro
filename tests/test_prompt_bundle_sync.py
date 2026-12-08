@@ -25,7 +25,7 @@ class BundleTests(unittest.TestCase):
         parsed = parse_bundle(json.loads(serialize_bundle(example)))
         self.assertEqual(parsed, example)
         self.assertEqual(parsed["format"], "AINotePro.library")
-        self.assertEqual(parsed["version"], 1)
+        self.assertEqual(parsed["version"], 2)
         self.assertEqual(len(parsed["audio_profiles"]), 2)
         self.assertEqual(len(parsed["audio_profiles"][0]
                              ["provider_configs"]["edge_tts"]["voices"]), 4)

@@ -169,12 +169,12 @@ def validate_breeze_voice_id(voice_id):
 def validate_single_line_name(name, *, allow_empty=False, max_len=120):
     if not isinstance(name, str):
         return False
+    if any(unicodedata.category(c) in {"Cc", "Cs"} for c in name):
+        return False
     stripped = name.strip()
     if not stripped:
         return allow_empty
-    if len(stripped) > max_len:
-        return False
-    return not any(unicodedata.category(c) in {"Cc", "Cs"} for c in name)
+    return len(stripped) <= max_len
 
 
 def validate_finite_speed(speed):
@@ -475,6 +475,9 @@ def call_gradio_sse(endpoint: LoopbackEndpoint, endpoint_name: str, data, deadli
         conn.abort_transport()
 
 
+_NO_EVENT = object()
+
+
 def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPResponse,
                           deadline: float, *, error_class=LocalGradioQueueError,
                           validation_class=LocalGradioValidationError):
@@ -488,7 +491,7 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
     def dispatch_event():
         nonlocal event_name, data_lines, event_data_bytes
         if not data_lines and not event_name:
-            return None
+            return _NO_EVENT
         name = event_name
         payload = "\n".join(data_lines)
         event_name = ""
@@ -503,7 +506,7 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
             raise error_class(f"Gradio queue ended: {payload[:120]}")
         # "heartbeat", "queued", "generating", "processing", "started", and unknown
         # events never reset or extend the single wall-clock deadline.
-        return None
+        return _NO_EVENT
 
     def handle_line(raw_line: bytes):
         nonlocal event_name, event_data_bytes
@@ -511,7 +514,7 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
         if text == "":
             return dispatch_event()
         if text.startswith(":"):
-            return None
+            return _NO_EVENT
         if text.startswith("event:"):
             event_name = text[6:].strip()
         elif text.startswith("data:"):
@@ -521,7 +524,7 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
                 raise validation_class("Gradio SSE event exceeds size limit")
             event_data_bytes += added
             data_lines.append(part)
-        return None
+        return _NO_EVENT
 
     while True:
         conn.refresh_socket_timeout()
@@ -557,7 +560,7 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
             else:
                 raw_line = segment
             completed = handle_line(raw_line)
-            if completed is not None:
+            if completed is not _NO_EVENT:
                 return completed
             start = nl + 1
 
@@ -565,11 +568,11 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
         if len(line_buf) > MAX_SSE_LINE:
             raise validation_class("Gradio SSE line exceeds size limit")
         completed = handle_line(bytes(line_buf))
-        if completed is not None:
+        if completed is not _NO_EVENT:
             return completed
     if data_lines:
         completed = dispatch_event()
-        if completed is not None:
+        if completed is not _NO_EVENT:
             return completed
     raise error_class("Gradio queue ended: stream closed before completion")
 

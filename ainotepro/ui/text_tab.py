@@ -1598,7 +1598,10 @@ class TextTab(QWidget):
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            showInfo(f"All saved Text prompts and Audio Profiles exported to:\n{target}")
+            showInfo(
+                f"All saved Text prompts and Audio Profiles exported (Library v2) to:\n{target}\n\n"
+                "Note: Library v2 files cannot be read by older AINotePro versions."
+            )
         except Exception as exc:
             showWarning(f"Failed to export AINotePro library: {exc}")
 
@@ -1728,8 +1731,13 @@ class TextTab(QWidget):
         if not result["changed"]:
             showInfo("GitHub AINotePro library is already up to date.")
         else:
+            note = (
+                "\n\nThe remote GitHub library was upgraded to Library v2; "
+                "older AINotePro clients must be updated before reading it."
+                if result.get("upgraded_version") else ""
+            )
             showInfo("AINotePro library saved to GitHub. "
-                     + self._prompt_merge_summary(result["stats"]))
+                     + self._prompt_merge_summary(result["stats"]) + note)
 
     def _on_load_from_github(self):
         if self._github_busy:

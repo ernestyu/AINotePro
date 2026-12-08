@@ -14,7 +14,8 @@ from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..core.prompt_bundle import (
-    MAX_LIBRARY_BYTES, make_bundle, merge_bundles, parse_bundle, serialize_bundle,
+    MAX_LIBRARY_BYTES, VERSION, make_bundle, merge_bundles, parse_bundle,
+    parse_bundle_with_version, serialize_bundle,
 )
 
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -203,10 +204,10 @@ def _request(settings, token, method="GET", payload=None):
     raise ValueError("Unsupported GitHub request method")
 
 
-def fetch_remote(settings, token):
+def _fetch_remote_with_version(settings, token):
     doc = _request(settings, token)
     if doc is None:
-        return None, None
+        return None, None, None
     if not isinstance(doc, dict) or doc.get("type") != "file" or doc.get("encoding") != "base64":
         raise ValueError("GitHub path must reference a small JSON file")
     encoded = doc.get("content")
@@ -219,7 +220,13 @@ def fetch_remote(settings, token):
     sha = doc.get("sha")
     if not isinstance(sha, str) or not sha:
         raise ValueError("GitHub response has no file revision")
-    return parse_bundle(raw), sha
+    bundle, source_version = parse_bundle_with_version(raw)
+    return bundle, sha, source_version
+
+
+def fetch_remote(settings, token):
+    bundle, sha, _version = _fetch_remote_with_version(settings, token)
+    return bundle, sha
 
 
 def load_from_github(settings, token):
@@ -234,12 +241,13 @@ def save_to_github(settings, token, local_bundle):
         raise ValueError("GitHub Save requires a token; enter one in GitHub Settings")
     local = parse_bundle(local_bundle)
     for attempt in range(3):
-        current, sha = fetch_remote(settings, token)
+        current, sha, remote_version = _fetch_remote_with_version(settings, token)
         if current is None:
             current = make_bundle({}, {}, [])
         combined, stats = merge_bundles(current, local, protect_default=False)
-        if sha is not None and combined == current:
-            return {"changed": False, "stats": stats}
+        if sha is not None and remote_version == VERSION and combined == current:
+            return {"changed": False, "stats": stats, "upgraded_version": False}
+        upgraded = sha is not None and remote_version != VERSION
         payload = {"message": "chore(library): sync AINotePro prompts and Audio Profiles",
                    "content": base64.b64encode(
                        serialize_bundle(combined, max_bytes=MAX_LIBRARY_BYTES)
@@ -253,5 +261,5 @@ def save_to_github(settings, token, local_bundle):
             if exc.status in (409, 422) and attempt < 2:
                 continue
             raise
-        return {"changed": True, "stats": stats}
+        return {"changed": True, "stats": stats, "upgraded_version": upgraded}
     raise RuntimeError("GitHub file was modified repeatedly; retry later")

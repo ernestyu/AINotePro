@@ -110,10 +110,13 @@ def _discover_voices(endpoint, params, deadline):
     component = voice_param.get("component")
     if isinstance(component, dict):
         props = component.get("props") or {}
-        if isinstance(props.get("choices"), list):
+        if "choices" in props:
+            if not isinstance(props["choices"], list):
+                raise KokoroProbeError("Invalid Kokoro voice component choices")
             voices = sorted(set(_voice_choices(props["choices"])))
-            if voices:
-                return voices
+            if not voices:
+                raise KokoroProbeError("No valid Kokoro voices in /synthesize component choices")
+            return voices
     cfg = request_json(
         endpoint, "/config", deadline,
         error_class=KokoroProbeError, validation_class=KokoroProbeError,

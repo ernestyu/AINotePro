@@ -4,13 +4,20 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import hashlib
 import copy
 from urllib.parse import urlsplit, urlunsplit, unquote_plus
 
-from .audio_profiles import migrate_audio, validate_audio, new_profile_id, profile_name_key
+from .audio_profiles import (
+    migrate_audio,
+    needs_studio_migration,
+    new_profile_id,
+    profile_name_key,
+    validate_audio,
+)
 from ..core.prompt_bundle import make_bundle, merge_bundles, parse_bundle
 from ..services.github_prompts import validate_settings
 from ..provider_presets import PROVIDER_PRESETS, default_provider_config
@@ -189,12 +196,75 @@ class ConfigManager:
                        separators=(",", ":")).encode("utf-8")
         ).hexdigest()
 
+    @staticmethod
+    def _ensure_studio_backup(original_bytes: bytes) -> None:
+        """Write or verify the pre-Studio full-config backup before any upgrade write."""
+        backup_path = CONFIG_FILE + ".pre-studio-audio.bak"
+        if os.path.lexists(backup_path):
+            if os.path.islink(backup_path) or not os.path.isfile(backup_path):
+                raise RuntimeError(
+                    "Pre-Studio configuration backup path is unsafe; resolve it before migrating"
+                )
+            try:
+                with open(backup_path, "rb") as stream:
+                    existing = stream.read()
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Existing pre-Studio configuration backup is unreadable: {exc}"
+                ) from exc
+            if existing != original_bytes:
+                raise RuntimeError(
+                    "Existing pre-Studio configuration backup differs from current configuration; "
+                    "keep the existing backup and resolve the conflict before retrying"
+                )
+            return
+
+        os.makedirs(USER_FILES_DIR, exist_ok=True)
+        target_mode = 0o600
+        try:
+            orig_mode = stat.S_IMODE(os.stat(CONFIG_FILE).st_mode)
+            target_mode = (orig_mode & 0o600) or 0o600
+        except OSError:
+            pass
+        fd, tmp = tempfile.mkstemp(prefix=".pre-studio-bak-", suffix=".tmp", dir=USER_FILES_DIR)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(original_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if os.name == "posix":
+                os.chmod(tmp, target_mode)
+            os.link(tmp, backup_path)
+            os.unlink(tmp)
+            try:
+                dfd = os.open(USER_FILES_DIR, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+            with open(backup_path, "rb") as verify_stream:
+                if verify_stream.read() != original_bytes:
+                    raise RuntimeError("Pre-Studio configuration backup verification failed")
+        except FileExistsError as exc:
+            raise RuntimeError(
+                "Pre-Studio configuration backup appeared concurrently; resolve before retrying"
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(f"Failed to create pre-Studio configuration backup: {exc}") from exc
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
     def _load_config(self):
         with _CONFIG_LOCK:
             migrate_legacy_user_data()
             os.makedirs(USER_FILES_DIR, exist_ok=True)
-            raw = self._read_raw()
-            if raw is None:
+            if not os.path.exists(CONFIG_FILE):
                 raw = _get_default_config()
                 # prompt_snapshot() needs to distinguish this synthetic
                 # baseline from an existing user's authoritative Text config
@@ -203,6 +273,11 @@ class ConfigManager:
                 raw["audio"] = migrate_audio(raw["audio"])
                 self._atomic_write(raw)
             else:
+                with open(CONFIG_FILE, "rb") as stream:
+                    original_bytes = stream.read()
+                raw = json.loads(original_bytes.decode("utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("AINotePro config root must be a JSON object")
                 needs_write = _prune_removed_config_keys(raw)
                 # Earlier development versions wrote raw endpoint strings in
                 # Schema metadata. Remove that copy and invalidate its proof;
@@ -227,19 +302,24 @@ class ConfigManager:
                 audio = raw.get("audio", {})
                 if not isinstance(audio, dict):
                     raise ValueError("Invalid Audio configuration; original file retained")
-                if "profiles" not in audio and not audio.get("migration", {}).get("legacy_edge_v1_done"):
-                    backup = CONFIG_FILE + ".pre-audio-v2.bak"
-                    if not os.path.exists(backup):
-                        shutil.copy2(CONFIG_FILE, backup)
-                    raw["audio"] = migrate_audio(audio)
+                audio_before = copy.deepcopy(audio)
+                is_legacy_edge = (
+                    "profiles" not in audio_before
+                    and not audio_before.get("migration", {}).get("legacy_edge_v1_done")
+                )
+                needs_studio = needs_studio_migration(audio_before)
+                upgraded = migrate_audio(audio_before)
+                if upgraded != audio_before:
+                    raw["audio"] = upgraded
                     needs_write = True
-                else:
-                    upgraded = migrate_audio(audio)
-                    if upgraded != audio:
-                        raw["audio"] = upgraded
-                        needs_write = True
                 if needs_write:
-                    # This is a one-time, targeted cleanup.  Keep the in-memory
+                    if is_legacy_edge:
+                        backup = CONFIG_FILE + ".pre-audio-v2.bak"
+                        if not os.path.exists(backup):
+                            shutil.copy2(CONFIG_FILE, backup)
+                    if needs_studio:
+                        self._ensure_studio_backup(original_bytes)
+                    # This is a one-time, targeted cleanup. Keep the in-memory
                     # snapshot identical to the just-written disk snapshot.
                     self._atomic_write(raw)
             merged = _deep_merge_dicts(_get_default_config(), copy.deepcopy(raw))
@@ -293,6 +373,8 @@ class ConfigManager:
             if (expected_audio_revision is not None
                     and self._audio_digest(current.get("audio")) != expected_audio_revision):
                 raise RuntimeError("Audio Profiles changed in another window; reopen Audio before saving")
+            # Reject unmigrated or malformed disk Audio before any normal save mutates disk.
+            validate_audio(copy.deepcopy(current.get("audio")))
             updated = copy.deepcopy(current)
             mutator(updated)
             if updated == current:
@@ -301,8 +383,7 @@ class ConfigManager:
                 self._baseline = copy.deepcopy(self.config)
                 self._raw_config = copy.deepcopy(current)
                 return self._revision()
-            if "audio" in updated and "profiles" in updated["audio"]:
-                validate_audio(updated["audio"])
+            validate_audio(updated.get("audio"))
             self._atomic_write(updated)
             self.config = _deep_merge_dicts(_get_default_config(), copy.deepcopy(updated))
             self.config["audio"] = copy.deepcopy(updated["audio"])
@@ -576,6 +657,10 @@ class ConfigManager:
     def library_snapshot(self):
         """Read both Prompt modes and saved Audio Profiles from one locked store."""
         with _CONFIG_LOCK:
+            pre = self._read_raw()
+            if pre is None:
+                raise ValueError("Configuration file disappeared")
+            validate_audio(copy.deepcopy(pre.get("audio")))
             self.prompt_snapshot("easy")
             self.prompt_snapshot("advanced")
             raw = self._read_raw()
@@ -595,6 +680,10 @@ class ConfigManager:
         """
         incoming = parse_bundle(incoming)
         with _CONFIG_LOCK:
+            pre = self._read_raw()
+            if pre is None:
+                raise ValueError("Configuration file disappeared")
+            validate_audio(copy.deepcopy(pre.get("audio")))
             self.prompt_snapshot("easy")
             self.prompt_snapshot("advanced")
             raw = self._read_raw()
