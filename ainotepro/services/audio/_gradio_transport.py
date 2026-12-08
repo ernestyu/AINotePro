@@ -21,6 +21,18 @@ MAX_TEXT = 6000
 PROBE_SECONDS = 10.0
 TOTAL_SECONDS = 420.0
 _READ_CHUNK = 16 * 1024
+CONNECTION_FAILURE_MARKER = "Local Gradio service unreachable"
+_CONNECTION_ERRORS = (
+    ConnectionRefusedError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+    http.client.RemoteDisconnected,
+)
+
+
+def is_local_connection_error_message(message) -> bool:
+    return isinstance(message, str) and CONNECTION_FAILURE_MARKER in message
 
 # Canonical Kokoro 18-prefix metadata shared across probe, config, and Qt UI.
 KOKORO_PREFIX_ROWS = (
@@ -202,7 +214,7 @@ def canonical_loopback_url(url, *, error_class=LocalGradioValidationError):
         raise error_class("Invalid local Gradio port") from exc
     if (
         parts.scheme != "http"
-        or parts.hostname not in ("127.0.0.1", "localhost")
+        or parts.hostname not in ("127.0.0.1", "::1", "localhost")
         or parts.username
         or parts.password
         or parts.path not in ("", "/")
@@ -211,22 +223,24 @@ def canonical_loopback_url(url, *, error_class=LocalGradioValidationError):
         or (not port and parts.netloc.endswith(":"))
     ):
         raise error_class("Only local loopback HTTP Gradio endpoints are permitted")
-    return f"http://{parts.hostname}:{port or 80}"
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return f"http://{host}:{port or 80}"
 
 
 class LoopbackEndpoint:
-    """Resolved loopback address pinned once so redirects or DNS shifts cannot bypass checks."""
+    """Loopback target with static numeric candidates pinned on first connect."""
 
-    def __init__(self, canonical_url, hostname, port, family, ip):
+    def __init__(self, canonical_url, hostname, port, candidates):
         self.canonical_url = canonical_url
         self.hostname = hostname
         self.port = port
-        self.family = family
-        self.ip = ip
+        self.candidates = tuple(candidates)
+        self.pinned = None
 
     @property
     def host_header(self):
-        return f"{self.hostname}:{self.port}"
+        host = f"[{self.hostname}]" if ":" in self.hostname else self.hostname
+        return f"{host}:{self.port}"
 
 
 def resolve_loopback_endpoint(url, deadline, *, error_class=LocalGradioValidationError):
@@ -236,27 +250,18 @@ def resolve_loopback_endpoint(url, deadline, *, error_class=LocalGradioValidatio
     hostname = parts.hostname
     port = parts.port or 80
     if hostname == "127.0.0.1":
-        return LoopbackEndpoint(canonical, hostname, port, socket.AF_INET, "127.0.0.1")
-    try:
-        addresses = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise error_class("Cannot resolve local Gradio host") from exc
-    remaining_deadline(deadline, error_class)
-    if not addresses:
-        raise error_class("Cannot resolve local Gradio host")
-    resolved = []
-    for family, _socktype, _proto, _canonname, sockaddr in addresses:
-        ip = sockaddr[0]
-        if ip not in ("127.0.0.1", "::1"):
-            raise error_class("localhost must resolve only to loopback")
-        resolved.append((family, ip))
-    # Prefer IPv4 loopback when available since local Gradio servers bind 127.0.0.1.
-    family, ip = next(((f, addr) for f, addr in resolved if addr == "127.0.0.1"), resolved[0])
-    return LoopbackEndpoint(canonical, hostname, port, family, ip)
+        candidates = ((socket.AF_INET, "127.0.0.1"),)
+    elif hostname == "::1":
+        candidates = ((socket.AF_INET6, "::1"),)
+    else:
+        # Static loopback candidates eliminate blocking OS getaddrinfo() calls
+        # and ensure localhost never leaves loopback or bypasses the deadline.
+        candidates = ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"))
+    return LoopbackEndpoint(canonical, hostname, port, candidates)
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    """Direct socket connection to a pre-validated numeric loopback IP (no proxy, no re-resolve)."""
+    """Direct socket connection to verified numeric loopback IPs (no proxy, no DNS)."""
 
     def __init__(self, endpoint: LoopbackEndpoint, deadline: float, timeout_error):
         super().__init__(endpoint.hostname, endpoint.port, timeout=max(0.001, deadline - time.monotonic()))
@@ -315,22 +320,45 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
             timer.cancel()
 
     def connect(self):
-        left = remaining_deadline(self._deadline, self._timeout_error)
-        sock = socket.socket(self._endpoint.family, socket.SOCK_STREAM)
-        try:
-            sock.settimeout(left)
-            sock.connect((self._endpoint.ip, self._endpoint.port))
-            with self._lock:
-                if self.expired:
-                    raise self._timeout_error("Deadline exceeded")
-                self.sock = sock
-                self._active_sock = sock
-        except Exception:
+        targets = (self._endpoint.pinned,) if self._endpoint.pinned else self._endpoint.candidates
+        last_exc = None
+        for family, ip in targets:
+            left = remaining_deadline(self._deadline, self._timeout_error)
+            sock = socket.socket(family, socket.SOCK_STREAM)
             try:
-                sock.close()
-            except OSError:
-                pass
-            raise
+                with self._lock:
+                    if self.expired:
+                        raise self._timeout_error("Deadline exceeded")
+                    self._active_sock = sock
+                sock.settimeout(left)
+                sock.connect((ip, self._endpoint.port))
+                with self._lock:
+                    if self.expired:
+                        raise self._timeout_error("Deadline exceeded")
+                    self.sock = sock
+                    self._active_sock = sock
+                self._endpoint.pinned = (family, ip)
+                return
+            except LocalGradioError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise
+            except (OSError, TimeoutError) as exc:
+                last_exc = exc
+                with self._lock:
+                    if self._active_sock is sock:
+                        self._active_sock = None
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                if self.expired or time.monotonic() >= self._deadline:
+                    raise self._timeout_error("Deadline exceeded") from exc
+        if last_exc is not None:
+            raise last_exc
+        raise self._timeout_error("Local Gradio host unreachable")
 
     def refresh_socket_timeout(self):
         left = remaining_deadline(self._deadline, self._timeout_error)
@@ -349,6 +377,20 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         # Do NOT shutdown self._active_sock here: HTTPConnection.getresponse()
         # calls close() on Connection: close while HTTPResponse.fp still reads.
         super().close()
+
+
+def _classify_transport_exception(exc, expired, deadline, error_class, *, mid_transfer=False):
+    if expired or time.monotonic() >= deadline:
+        return error_class("Deadline exceeded")
+    if isinstance(exc, http.client.IncompleteRead):
+        return error_class("Incomplete HTTP response")
+    if isinstance(exc, _CONNECTION_ERRORS):
+        return error_class(f"{CONNECTION_FAILURE_MARKER} ({type(exc).__name__})")
+    if isinstance(exc, TimeoutError):
+        return error_class("Deadline exceeded" if mid_transfer else f"{CONNECTION_FAILURE_MARKER} (TimeoutError)")
+    if isinstance(exc, OSError) and not mid_transfer:
+        return error_class(f"{CONNECTION_FAILURE_MARKER} ({type(exc).__name__})")
+    return error_class(f"Local Gradio transport error ({type(exc).__name__})")
 
 
 def _open_direct(endpoint: LoopbackEndpoint, path: str, deadline: float, *,
@@ -385,9 +427,7 @@ def _open_direct(endpoint: LoopbackEndpoint, path: str, deadline: float, *,
     except (OSError, TimeoutError, http.client.HTTPException) as exc:
         expired = conn.expired
         conn.abort_transport()
-        if expired or time.monotonic() >= deadline:
-            raise error_class("Deadline exceeded") from exc
-        raise error_class(f"Gradio connection failed: {exc}") from exc
+        raise _classify_transport_exception(exc, expired, deadline, error_class, mid_transfer=False) from exc
     except Exception:
         conn.abort_transport()
         raise
@@ -398,6 +438,21 @@ def _read_bounded(conn: _PinnedHTTPConnection, resp: http.client.HTTPResponse,
                   error_class=LocalGradioError,
                   size_error_class=LocalGradioValidationError,
                   size_message="Gradio response exceeds size limit"):
+    declared_length = None
+    if not getattr(resp, "chunked", False):
+        headers = getattr(resp, "headers", None)
+        cl_values = (
+            headers.get_all("Content-Length")
+            if headers is not None and hasattr(headers, "get_all")
+            else ([resp.getheader("Content-Length")] if resp.getheader("Content-Length") is not None else [])
+        )
+        if cl_values:
+            if len(cl_values) > 1 or not isinstance(cl_values[0], str) or not re.fullmatch(r"\s*[0-9]+\s*", cl_values[0]):
+                raise size_error_class("Invalid Content-Length header")
+            declared_length = int(cl_values[0].strip())
+            if declared_length > max_bytes:
+                raise size_error_class(size_message)
+
     chunks = []
     total = 0
     while True:
@@ -405,9 +460,7 @@ def _read_bounded(conn: _PinnedHTTPConnection, resp: http.client.HTTPResponse,
         try:
             chunk = resp.read1(_READ_CHUNK) if hasattr(resp, "read1") else resp.read(_READ_CHUNK)
         except (OSError, TimeoutError, http.client.HTTPException) as exc:
-            if conn.expired or time.monotonic() >= deadline:
-                raise error_class("Deadline exceeded") from exc
-            raise error_class(f"Gradio transfer interrupted: {exc}") from exc
+            raise _classify_transport_exception(exc, conn.expired, deadline, error_class, mid_transfer=True) from exc
         if conn.expired or time.monotonic() >= deadline:
             raise error_class("Deadline exceeded")
         if not chunk:
@@ -416,6 +469,10 @@ def _read_bounded(conn: _PinnedHTTPConnection, resp: http.client.HTTPResponse,
         if total > max_bytes:
             raise size_error_class(size_message)
         chunks.append(chunk)
+    if declared_length is not None and total != declared_length:
+        raise error_class("Incomplete HTTP response")
+    if not getattr(resp, "chunked", False) and declared_length is not None and getattr(resp, "length", 0) not in (None, 0):
+        raise error_class("Incomplete HTTP response")
     return b"".join(chunks)
 
 
@@ -502,15 +559,20 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
                 return json.loads(payload)
             except (UnicodeError, ValueError) as exc:
                 raise validation_class("Invalid Gradio completion JSON") from exc
-        if name in ("error", "failed"):
-            raise error_class(f"Gradio queue ended: {payload[:120]}")
+        if name == "error":
+            raise error_class("Gradio server reported an error")
+        if name == "failed":
+            raise error_class("Gradio job failed")
         # "heartbeat", "queued", "generating", "processing", "started", and unknown
         # events never reset or extend the single wall-clock deadline.
         return _NO_EVENT
 
     def handle_line(raw_line: bytes):
         nonlocal event_name, event_data_bytes
-        text = raw_line.rstrip(b"\r\n").decode("utf-8", "replace")
+        try:
+            text = raw_line.rstrip(b"\r\n").decode("utf-8", "strict")
+        except UnicodeDecodeError as exc:
+            raise validation_class("Invalid UTF-8 in Gradio SSE stream") from exc
         if text == "":
             return dispatch_event()
         if text.startswith(":"):
@@ -531,9 +593,7 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
         try:
             chunk = resp.read1(_READ_CHUNK) if hasattr(resp, "read1") else resp.read(_READ_CHUNK)
         except (OSError, TimeoutError, http.client.HTTPException) as exc:
-            if conn.expired or time.monotonic() >= deadline:
-                raise error_class("Deadline exceeded") from exc
-            raise error_class(f"Gradio SSE connection failed: {exc}") from exc
+            raise _classify_transport_exception(exc, conn.expired, deadline, error_class, mid_transfer=True) from exc
         if conn.expired or time.monotonic() >= deadline:
             raise error_class("Deadline exceeded")
         if not chunk:
@@ -567,13 +627,9 @@ def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPRes
     if line_buf:
         if len(line_buf) > MAX_SSE_LINE:
             raise validation_class("Gradio SSE line exceeds size limit")
-        completed = handle_line(bytes(line_buf))
-        if completed is not _NO_EVENT:
-            return completed
-    if data_lines:
-        completed = dispatch_event()
-        if completed is not _NO_EVENT:
-            return completed
+        # Validate encoding of partial trailing bytes; never treat an unterminated
+        # event at EOF as a complete SSE message.
+        handle_line(bytes(line_buf))
     raise error_class("Gradio queue ended: stream closed before completion")
 
 

@@ -586,11 +586,16 @@ class LocalGradioTransportTests(unittest.TestCase):
                     KokoroGradioProvider().probe({"base_url": target_url})
                 TargetHandler.redirect = False
 
-            # Non-loopback localhost resolution rejected.
-            with patch.object(gt.socket, "getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.1.10", port))]):
-                with self.assertRaises(KokoroValidationError):
-                    KokoroGradioProvider().generate("hi", {"base_url": localhost_url, "voice": "af_heart", "speed": 1.0})
-            for bad_url in ("http://192.168.1.5:7860", "https://127.0.0.1:7860", "http://user@127.0.0.1:7860", "http://127.0.0.1:7860/sub"):
+            # Non-loopback hostnames/IPs rejected; localhost never invokes blocking OS getaddrinfo.
+            with patch.object(gt.socket, "getaddrinfo", side_effect=AssertionError("must not call getaddrinfo")):
+                self.assertEqual(KokoroGradioProvider().probe({"base_url": localhost_url}), ["af_heart", "zf_xiaobei"])
+            for bad_url in (
+                "http://192.168.1.5:7860",
+                "https://127.0.0.1:7860",
+                "http://user@127.0.0.1:7860",
+                "http://127.0.0.1:7860/sub",
+                "http://[::2]:7860",
+            ):
                 with self.assertRaises(KokoroValidationError):
                     KokoroGradioProvider().generate("hi", {"base_url": bad_url, "voice": "af_heart", "speed": 1.0})
         finally:
@@ -790,6 +795,181 @@ class LocalGradioTransportTests(unittest.TestCase):
                 Handler.payload = bad
                 with self.assertRaises(BreezeProbeError):
                     BreezeGradioProvider().probe({"base_url": base})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_f13_ipv6_loopback_and_slow_connect_bounded_by_deadline(self):
+        # 1. Slow socket.connect() is interrupted by the wall-clock deadline with zero leaked threads.
+        aborted = threading.Event()
+        orig_close = gt.socket.socket.close
+
+        def slow_connect(self_sock, _addr):
+            if not aborted.wait(timeout=2.0):
+                raise TimeoutError("real connect waited 2s")
+            raise OSError("socket aborted")
+
+        def tracked_close(self_sock):
+            aborted.set()
+            return orig_close(self_sock)
+
+        with patch.object(gt.socket, "getaddrinfo", side_effect=AssertionError("must not call getaddrinfo")), \
+             patch.object(gt.socket.socket, "connect", slow_connect), \
+             patch.object(gt.socket.socket, "close", tracked_close):
+            t0 = time.monotonic()
+            with self.assertRaises(BreezeProbeError):
+                BreezeGradioProvider().probe({"base_url": "http://localhost:7861"}, timeout=0.2)
+            self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertTrue(aborted.is_set())
+        time.sleep(0.05)
+        self.assertEqual([t for t in threading.enumerate() if isinstance(t, threading.Timer) and t.is_alive()], [])
+
+        # 2. IPv6 [::1] loopback works if supported by host stack.
+        try:
+            srv6 = socketserver.TCPServer(("::1", 0), type(
+                "V6Handler", (http.server.BaseHTTPRequestHandler,), {
+                    "log_message": lambda *_: None,
+                    "do_GET": lambda h: (
+                        h.send_response(200),
+                        h.send_header("Content-Length", str(len(b'{"named_endpoints":{"/synthesize":{"parameters":[{"parameter_name":"text"},{"parameter_name":"voice","type":{"enum":["af_heart"]}},{"parameter_name":"speed"}],"returns":[{},{},{}]}}}') )),
+                        h.end_headers(),
+                        h.wfile.write(b'{"named_endpoints":{"/synthesize":{"parameters":[{"parameter_name":"text"},{"parameter_name":"voice","type":{"enum":["af_heart"]}},{"parameter_name":"speed"}],"returns":[{},{},{}]}}}')
+                    ),
+                }
+            ))
+        except OSError:
+            return
+        srv6.address_family = socket.AF_INET6
+        t = threading.Thread(target=srv6.serve_forever, daemon=True)
+        t.start()
+        try:
+            port6 = srv6.server_address[1]
+            self.assertEqual(KokoroGradioProvider().probe({"base_url": f"http://[::1]:{port6}"}), ["af_heart"])
+        finally:
+            srv6.shutdown()
+            srv6.server_close()
+
+    def test_f14_truncated_content_length_chunked_eof_and_invalid_utf8_sse_rejected(self):
+        mp3 = _valid_mp3()
+        valid_json = json.dumps({"event_id": "e1"}).encode("utf-8")
+
+        class RawTruncHandler(socketserver.BaseRequestHandler):
+            mode = "trunc_mp3"
+
+            def handle(self):
+                req = self.request.recv(4096)
+                first_line = req.split(b"\r\n", 1)[0].decode("ascii", "replace")
+                if self.mode == "trunc_json" and "/gradio_api/info" in first_line:
+                    # Declares 100 bytes, sends valid-looking 2-byte JSON "{}" then closes!
+                    self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}")
+                    return
+                if self.mode == "chunked_eof" and "/gradio_api/info" in first_line:
+                    self.request.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n")
+                    return
+                if "POST /gradio_api/call/synthesize" in first_line:
+                    self.request.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(valid_json)}\r\n\r\n".encode() + valid_json
+                    )
+                    return
+                if "GET /gradio_api/call/synthesize/e1" in first_line:
+                    if self.mode == "sse_bad_utf8":
+                        self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: complete\ndata: \xff\xfe\n\n")
+                        return
+                    if self.mode == "sse_unterminated":
+                        payload = json.dumps([{"url": "/gradio_api/file=/a.mp3"}, {"url": "/gradio_api/file=/a.mp3"}, "ok"]).encode()
+                        # Complete JSON data line WITHOUT terminating blank line before EOF!
+                        self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: complete\ndata: " + payload + b"\n")
+                        return
+                    payload = json.dumps([{"url": "/gradio_api/file=/a.mp3"}, {"url": "/gradio_api/file=/a.mp3"}, "ok"]).encode()
+                    body = b"event: complete\ndata: " + payload + b"\n\n"
+                    self.request.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+                    )
+                    return
+                if "/gradio_api/file=" in first_line:
+                    # Send complete, valid MP3 frames whose byte length is shorter than declared Content-Length!
+                    declared = len(mp3) + 500
+                    self.request.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n".encode() + mp3
+                    )
+
+        class ReuseTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        srv = ReuseTCPServer(("127.0.0.1", 0), RawTruncHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            RawTruncHandler.mode = "trunc_json"
+            with self.assertRaises(BreezeProbeError):
+                BreezeGradioProvider().probe({"base_url": base})
+
+            RawTruncHandler.mode = "chunked_eof"
+            with self.assertRaises(BreezeProbeError):
+                BreezeGradioProvider().probe({"base_url": base})
+
+            RawTruncHandler.mode = "sse_bad_utf8"
+            with self.assertRaisesRegex(BreezeValidationError, "UTF-8"):
+                BreezeGradioProvider().generate("hi", {"base_url": base, "voice": "registered:us_female__Emma", "speed": 1.0})
+
+            RawTruncHandler.mode = "sse_unterminated"
+            with self.assertRaises(KokoroQueueError):
+                KokoroGradioProvider().generate("hi", {"base_url": base, "voice": "af_heart", "speed": 1.0})
+
+            RawTruncHandler.mode = "trunc_mp3"
+            with self.assertRaisesRegex(KokoroDownloadError, "Incomplete"):
+                BreezeGradioProvider().generate("hi", {"base_url": base, "voice": "registered:us_female__Emma", "speed": 1.0})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_f15_upstream_sensitive_error_payload_never_leaks(self):
+        secret_marker = "SENSITIVE-NOTE-FRAGMENT-XYZ-99123"
+
+        class LeakyHandler(http.server.BaseHTTPRequestHandler):
+            mode = "sse_error"
+
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                if self.mode == "http_500":
+                    body = json.dumps({"detail": secret_marker}).encode()
+                    self.send_response(500, message=f"Internal {secret_marker}")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = json.dumps({"event_id": "leak1"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/gradio_api/info":
+                    self.send_response(500, message=secret_marker)
+                    self.end_headers()
+                    self.wfile.write(secret_marker.encode())
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                ev = "error" if self.mode == "sse_error" else "failed"
+                self.wfile.write(f"event: {ev}\ndata: {json.dumps({'error': secret_marker})}\n\n".encode())
+
+        server, base = _start_server(LeakyHandler)
+        try:
+            for mode in ("sse_error", "sse_failed", "http_500"):
+                LeakyHandler.mode = mode
+                with self.assertRaises(KokoroError) as ctx:
+                    BreezeGradioProvider().generate("hi", {"base_url": base, "voice": "registered:us_female__Emma", "speed": 1.0})
+                self.assertNotIn(secret_marker, str(ctx.exception))
+            with self.assertRaises(BreezeProbeError) as pctx:
+                BreezeGradioProvider().probe({"base_url": base})
+            self.assertNotIn(secret_marker, str(pctx.exception))
         finally:
             server.shutdown()
             server.server_close()
