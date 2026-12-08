@@ -1,0 +1,692 @@
+"""Shared local loopback Gradio transport and Audio V2/Studio catalog metadata."""
+from __future__ import annotations
+
+import http.client
+import json
+import math
+import re
+import socket
+import threading
+import time
+import unicodedata
+import urllib.parse
+
+MAX_JSON = 2 * 1024 * 1024
+MAX_SSE_LINE = 2 * 1024 * 1024
+MAX_SSE_EVENT = 2 * 1024 * 1024
+MAX_SSE_STREAM = 8 * 1024 * 1024
+MAX_MP3 = 20 * 1024 * 1024
+MAX_VOICES = 1000
+MAX_TEXT = 6000
+PROBE_SECONDS = 10.0
+TOTAL_SECONDS = 420.0
+_READ_CHUNK = 16 * 1024
+
+# Canonical Kokoro 18-prefix metadata shared across probe, config, and Qt UI.
+KOKORO_PREFIX_ROWS = (
+    ("en", "en-US", "American", "Female", "af"),
+    ("en", "en-US", "American", "Male", "am"),
+    ("en", "en-GB", "British", "Female", "bf"),
+    ("en", "en-GB", "British", "Male", "bm"),
+    ("zh", "zh-CN", "Mandarin", "Female", "zf"),
+    ("zh", "zh-CN", "Mandarin", "Male", "zm"),
+    ("ja", "ja-JP", "Japanese", "Female", "jf"),
+    ("ja", "ja-JP", "Japanese", "Male", "jm"),
+    ("es", "es", "Spanish", "Female", "ef"),
+    ("es", "es", "Spanish", "Male", "em"),
+    ("fr", "fr", "French", "Female", "ff"),
+    ("fr", "fr", "French", "Male", "fm"),
+    ("hi", "hi", "Hindi", "Female", "hf"),
+    ("hi", "hi", "Hindi", "Male", "hm"),
+    ("it", "it", "Italian", "Female", "if"),
+    ("it", "it", "Italian", "Male", "im"),
+    ("pt", "pt-BR", "Brazilian", "Female", "pf"),
+    ("pt", "pt-BR", "Brazilian", "Male", "pm"),
+)
+KOKORO_PREFIX_MAP = {
+    prefix: (lang, locale, accent, gender)
+    for lang, locale, accent, gender, prefix in KOKORO_PREFIX_ROWS
+}
+KOKORO_LANGUAGE_NAMES = {
+    "en": "English",
+    "zh": "Chinese",
+    "ja": "Japanese",
+    "es": "Spanish",
+    "fr": "French",
+    "hi": "Hindi",
+    "it": "Italian",
+    "pt": "Portuguese",
+}
+KOKORO_RE = re.compile(
+    r"^(af|am|bf|bm|zf|zm|jf|jm|ef|em|ff|fm|hf|hm|if|im|pf|pm)_[a-z0-9_]+$"
+)
+
+# Canonical Breeze category metadata; Accent/Gender are derived from category only.
+BREEZE_CATEGORY_MAP = {
+    "us_female": ("en", "American", "Female"),
+    "us_male": ("en", "American", "Male"),
+    "uk_female": ("en", "British", "Female"),
+    "uk_male": ("en", "British", "Male"),
+    "zh_female": ("zh", "Mandarin", "Female"),
+    "zh_male": ("zh", "Mandarin", "Male"),
+    "registered": ("registered", None, None),
+}
+BREEZE_LANGUAGE_NAMES = {
+    "en": "English",
+    "zh": "Chinese",
+    "registered": "Reference voices",
+}
+BREEZE_NATIVE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+BREEZE_CLASSIFIED_RE = re.compile(
+    r"^(us_female|us_male|uk_female|uk_male|zh_female|zh_male)__([A-Za-z0-9_-]+)\Z"
+)
+
+
+class LocalGradioError(RuntimeError):
+    code = "failed_synthesis"
+
+    def __str__(self):
+        return f"{self.code}: {super().__str__()}"
+
+
+class LocalGradioProbeError(LocalGradioError):
+    code = "failed_probe"
+
+
+class LocalGradioDownloadError(LocalGradioError):
+    code = "failed_download"
+
+
+class LocalGradioValidationError(LocalGradioError):
+    code = "failed_validation"
+
+
+class LocalGradioQueueError(LocalGradioError):
+    code = "failed_synthesis"
+
+
+def kokoro_metadata_for_voice(voice_id):
+    if not isinstance(voice_id, str) or not KOKORO_RE.fullmatch(voice_id):
+        return None
+    return KOKORO_PREFIX_MAP.get(voice_id[:2])
+
+
+def kokoro_accents_for_language(language):
+    accents = []
+    for lang, _locale, accent, _gender, _prefix in KOKORO_PREFIX_ROWS:
+        if lang == language and accent not in accents:
+            accents.append(accent)
+    return accents
+
+
+def kokoro_prefix_for(language, accent, gender):
+    for lang, _locale, acc, gen, prefix in KOKORO_PREFIX_ROWS:
+        if lang == language and acc == accent and gen == gender:
+            return prefix
+    return None
+
+
+def kokoro_locale_for(language, accent):
+    for lang, locale, acc, _gen, _prefix in KOKORO_PREFIX_ROWS:
+        if lang == language and acc == accent:
+            return locale
+    return None
+
+
+def breeze_accent_gender(category):
+    meta = BREEZE_CATEGORY_MAP.get(category)
+    if meta is None:
+        return None, None
+    return meta[1], meta[2]
+
+
+def breeze_accents_for_language(language):
+    accents = []
+    for _cat, (lang, accent, _gender) in BREEZE_CATEGORY_MAP.items():
+        if lang == language and accent and accent not in accents:
+            accents.append(accent)
+    return accents
+
+
+def breeze_category_for(language, accent, gender):
+    if language == "registered":
+        return "registered"
+    for cat, (lang, acc, gen) in BREEZE_CATEGORY_MAP.items():
+        if lang == language and acc == accent and gen == gender:
+            return cat
+    return None
+
+
+def validate_breeze_voice_id(voice_id):
+    if not isinstance(voice_id, str) or not voice_id.startswith("registered:"):
+        return None
+    native = voice_id.partition(":")[2]
+    if not BREEZE_NATIVE_RE.fullmatch(native) or native.lower().startswith("v_"):
+        return None
+    return native
+
+
+def validate_single_line_name(name, *, allow_empty=False, max_len=120):
+    if not isinstance(name, str):
+        return False
+    stripped = name.strip()
+    if not stripped:
+        return allow_empty
+    if len(stripped) > max_len:
+        return False
+    return not any(unicodedata.category(c) in {"Cc", "Cs"} for c in name)
+
+
+def validate_finite_speed(speed):
+    return (
+        type(speed) in (int, float)
+        and math.isfinite(speed)
+        and 0.7 <= float(speed) <= 1.3
+    )
+
+
+def remaining_deadline(deadline, error_class=LocalGradioError):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise error_class("Deadline exceeded")
+    return left
+
+
+def canonical_loopback_url(url, *, error_class=LocalGradioValidationError):
+    if not isinstance(url, str):
+        raise error_class("Only local loopback HTTP Gradio endpoints are permitted")
+    parts = urllib.parse.urlsplit(url.strip())
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise error_class("Invalid local Gradio port") from exc
+    if (
+        parts.scheme != "http"
+        or parts.hostname not in ("127.0.0.1", "localhost")
+        or parts.username
+        or parts.password
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+        or (not port and parts.netloc.endswith(":"))
+    ):
+        raise error_class("Only local loopback HTTP Gradio endpoints are permitted")
+    return f"http://{parts.hostname}:{port or 80}"
+
+
+class LoopbackEndpoint:
+    """Resolved loopback address pinned once so redirects or DNS shifts cannot bypass checks."""
+
+    def __init__(self, canonical_url, hostname, port, family, ip):
+        self.canonical_url = canonical_url
+        self.hostname = hostname
+        self.port = port
+        self.family = family
+        self.ip = ip
+
+    @property
+    def host_header(self):
+        return f"{self.hostname}:{self.port}"
+
+
+def resolve_loopback_endpoint(url, deadline, *, error_class=LocalGradioValidationError):
+    canonical = canonical_loopback_url(url, error_class=error_class)
+    remaining_deadline(deadline, error_class)
+    parts = urllib.parse.urlsplit(canonical)
+    hostname = parts.hostname
+    port = parts.port or 80
+    if hostname == "127.0.0.1":
+        return LoopbackEndpoint(canonical, hostname, port, socket.AF_INET, "127.0.0.1")
+    try:
+        addresses = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise error_class("Cannot resolve local Gradio host") from exc
+    remaining_deadline(deadline, error_class)
+    if not addresses:
+        raise error_class("Cannot resolve local Gradio host")
+    resolved = []
+    for family, _socktype, _proto, _canonname, sockaddr in addresses:
+        ip = sockaddr[0]
+        if ip not in ("127.0.0.1", "::1"):
+            raise error_class("localhost must resolve only to loopback")
+        resolved.append((family, ip))
+    # Prefer IPv4 loopback when available since local Gradio servers bind 127.0.0.1.
+    family, ip = next(((f, addr) for f, addr in resolved if addr == "127.0.0.1"), resolved[0])
+    return LoopbackEndpoint(canonical, hostname, port, family, ip)
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """Direct socket connection to a pre-validated numeric loopback IP (no proxy, no re-resolve)."""
+
+    def __init__(self, endpoint: LoopbackEndpoint, deadline: float, timeout_error):
+        super().__init__(endpoint.hostname, endpoint.port, timeout=max(0.001, deadline - time.monotonic()))
+        self._endpoint = endpoint
+        self._deadline = deadline
+        self._timeout_error = timeout_error
+        self._lock = threading.Lock()
+        self._timer = None
+        self._active_sock = None
+        self.expired = False
+
+    def _force_abort(self):
+        with self._lock:
+            self.expired = True
+            sock = self._active_sock or self.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def abort_transport(self):
+        """Force-close the underlying socket after response handling finishes or fails."""
+        self._cancel_timer()
+        with self._lock:
+            sock = self._active_sock or self.sock
+            self._active_sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _arm_timer(self):
+        left = remaining_deadline(self._deadline, self._timeout_error)
+        timer = threading.Timer(left, self._force_abort)
+        timer.daemon = True
+        with self._lock:
+            self._timer = timer
+        timer.start()
+        return left
+
+    def _cancel_timer(self):
+        with self._lock:
+            timer = self._timer
+            self._timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def connect(self):
+        left = remaining_deadline(self._deadline, self._timeout_error)
+        sock = socket.socket(self._endpoint.family, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(left)
+            sock.connect((self._endpoint.ip, self._endpoint.port))
+            with self._lock:
+                if self.expired:
+                    raise self._timeout_error("Deadline exceeded")
+                self.sock = sock
+                self._active_sock = sock
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+
+    def refresh_socket_timeout(self):
+        left = remaining_deadline(self._deadline, self._timeout_error)
+        with self._lock:
+            if self.expired:
+                raise self._timeout_error("Deadline exceeded")
+            sock = self._active_sock or self.sock
+        if sock is not None:
+            try:
+                sock.settimeout(left)
+            except OSError:
+                pass
+        return left
+
+    def close(self):
+        # Do NOT shutdown self._active_sock here: HTTPConnection.getresponse()
+        # calls close() on Connection: close while HTTPResponse.fp still reads.
+        super().close()
+
+
+def _open_direct(endpoint: LoopbackEndpoint, path: str, deadline: float, *,
+                 method: str = "GET", data=None,
+                 error_class=LocalGradioError,
+                 redirect_class=LocalGradioValidationError):
+    conn = _PinnedHTTPConnection(endpoint, deadline, error_class)
+    body = None if data is None else json.dumps(data).encode("utf-8")
+    headers = {"Host": endpoint.host_header, "Connection": "close"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    conn._arm_timer()
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        conn.refresh_socket_timeout()
+        resp = conn.getresponse()
+        if 300 <= resp.status < 400:
+            resp.close()
+            conn.abort_transport()
+            raise redirect_class("Gradio redirect rejected")
+        if resp.status == 429:
+            resp.close()
+            conn.abort_transport()
+            raise LocalGradioQueueError("Gradio queue rejected request (HTTP 429)") if error_class is not LocalGradioProbeError else LocalGradioProbeError("Gradio queue rejected request (HTTP 429)")
+        if resp.status >= 400:
+            code = resp.status
+            resp.close()
+            conn.abort_transport()
+            raise error_class(f"Gradio HTTP {code}")
+        return conn, resp
+    except LocalGradioError:
+        conn.abort_transport()
+        raise
+    except (OSError, TimeoutError, http.client.HTTPException) as exc:
+        expired = conn.expired
+        conn.abort_transport()
+        if expired or time.monotonic() >= deadline:
+            raise error_class("Deadline exceeded") from exc
+        raise error_class(f"Gradio connection failed: {exc}") from exc
+    except Exception:
+        conn.abort_transport()
+        raise
+
+
+def _read_bounded(conn: _PinnedHTTPConnection, resp: http.client.HTTPResponse,
+                  max_bytes: int, deadline: float, *,
+                  error_class=LocalGradioError,
+                  size_error_class=LocalGradioValidationError,
+                  size_message="Gradio response exceeds size limit"):
+    chunks = []
+    total = 0
+    while True:
+        conn.refresh_socket_timeout()
+        try:
+            chunk = resp.read1(_READ_CHUNK) if hasattr(resp, "read1") else resp.read(_READ_CHUNK)
+        except (OSError, TimeoutError, http.client.HTTPException) as exc:
+            if conn.expired or time.monotonic() >= deadline:
+                raise error_class("Deadline exceeded") from exc
+            raise error_class(f"Gradio transfer interrupted: {exc}") from exc
+        if conn.expired or time.monotonic() >= deadline:
+            raise error_class("Deadline exceeded")
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise size_error_class(size_message)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def request_json(endpoint: LoopbackEndpoint, path: str, deadline: float, *,
+                 method: str = "GET", data=None,
+                 error_class=LocalGradioError,
+                 validation_class=LocalGradioValidationError):
+    conn, resp = _open_direct(
+        endpoint, path, deadline, method=method, data=data,
+        error_class=error_class, redirect_class=validation_class,
+    )
+    try:
+        raw = _read_bounded(
+            conn, resp, MAX_JSON, deadline,
+            error_class=error_class,
+            size_error_class=validation_class,
+            size_message="Gradio JSON response exceeds size limit",
+        )
+    finally:
+        try:
+            resp.close()
+        except OSError:
+            pass
+        conn.abort_transport()
+    try:
+        return json.loads(raw)
+    except (UnicodeError, ValueError) as exc:
+        raise validation_class("Invalid Gradio JSON") from exc
+
+
+def call_gradio_sse(endpoint: LoopbackEndpoint, endpoint_name: str, data, deadline: float, *,
+                    error_class=LocalGradioQueueError,
+                    validation_class=LocalGradioValidationError):
+    event = request_json(
+        endpoint, f"/gradio_api/call/{endpoint_name}", deadline,
+        method="POST", data={"data": data},
+        error_class=error_class, validation_class=validation_class,
+    )
+    event_id = event.get("event_id") if isinstance(event, dict) else None
+    if not isinstance(event_id, str) or not re.fullmatch(r"[\w-]{1,128}", event_id):
+        raise error_class("Gradio queue returned no valid event_id")
+    sse_path = f"/gradio_api/call/{endpoint_name}/" + urllib.parse.quote(event_id, safe="")
+    conn, resp = _open_direct(
+        endpoint, sse_path, deadline, method="GET",
+        error_class=error_class, redirect_class=validation_class,
+    )
+    try:
+        return _consume_sse_response(
+            conn, resp, deadline,
+            error_class=error_class, validation_class=validation_class,
+        )
+    finally:
+        try:
+            resp.close()
+        except OSError:
+            pass
+        conn.abort_transport()
+
+
+def _consume_sse_response(conn: _PinnedHTTPConnection, resp: http.client.HTTPResponse,
+                          deadline: float, *, error_class=LocalGradioQueueError,
+                          validation_class=LocalGradioValidationError):
+    """Incrementally parse SSE under strict line, event, stream, and wall-clock bounds."""
+    stream_bytes = 0
+    line_buf = bytearray()
+    event_name = ""
+    data_lines = []
+    event_data_bytes = 0
+
+    def dispatch_event():
+        nonlocal event_name, data_lines, event_data_bytes
+        if not data_lines and not event_name:
+            return None
+        name = event_name
+        payload = "\n".join(data_lines)
+        event_name = ""
+        data_lines = []
+        event_data_bytes = 0
+        if name == "complete":
+            try:
+                return json.loads(payload)
+            except (UnicodeError, ValueError) as exc:
+                raise validation_class("Invalid Gradio completion JSON") from exc
+        if name in ("error", "failed"):
+            raise error_class(f"Gradio queue ended: {payload[:120]}")
+        # "heartbeat", "queued", "generating", "processing", "started", and unknown
+        # events never reset or extend the single wall-clock deadline.
+        return None
+
+    def handle_line(raw_line: bytes):
+        nonlocal event_name, event_data_bytes
+        text = raw_line.rstrip(b"\r\n").decode("utf-8", "replace")
+        if text == "":
+            return dispatch_event()
+        if text.startswith(":"):
+            return None
+        if text.startswith("event:"):
+            event_name = text[6:].strip()
+        elif text.startswith("data:"):
+            part = text[5:].strip()
+            added = len(part.encode("utf-8")) + (1 if data_lines else 0)
+            if event_data_bytes + added > MAX_SSE_EVENT:
+                raise validation_class("Gradio SSE event exceeds size limit")
+            event_data_bytes += added
+            data_lines.append(part)
+        return None
+
+    while True:
+        conn.refresh_socket_timeout()
+        try:
+            chunk = resp.read1(_READ_CHUNK) if hasattr(resp, "read1") else resp.read(_READ_CHUNK)
+        except (OSError, TimeoutError, http.client.HTTPException) as exc:
+            if conn.expired or time.monotonic() >= deadline:
+                raise error_class("Deadline exceeded") from exc
+            raise error_class(f"Gradio SSE connection failed: {exc}") from exc
+        if conn.expired or time.monotonic() >= deadline:
+            raise error_class("Deadline exceeded")
+        if not chunk:
+            break
+        stream_bytes += len(chunk)
+        if stream_bytes > MAX_SSE_STREAM:
+            raise validation_class("Gradio SSE stream exceeds size limit")
+        start = 0
+        while start < len(chunk):
+            nl = chunk.find(b"\n", start)
+            if nl == -1:
+                tail = chunk[start:]
+                if len(line_buf) + len(tail) > MAX_SSE_LINE:
+                    raise validation_class("Gradio SSE line exceeds size limit")
+                line_buf.extend(tail)
+                break
+            segment = chunk[start : nl + 1]
+            if len(line_buf) + len(segment) > MAX_SSE_LINE:
+                raise validation_class("Gradio SSE line exceeds size limit")
+            if line_buf:
+                line_buf.extend(segment)
+                raw_line = bytes(line_buf)
+                line_buf.clear()
+            else:
+                raw_line = segment
+            completed = handle_line(raw_line)
+            if completed is not None:
+                return completed
+            start = nl + 1
+
+    if line_buf:
+        if len(line_buf) > MAX_SSE_LINE:
+            raise validation_class("Gradio SSE line exceeds size limit")
+        completed = handle_line(bytes(line_buf))
+        if completed is not None:
+            return completed
+    if data_lines:
+        completed = dispatch_event()
+        if completed is not None:
+            return completed
+    raise error_class("Gradio queue ended: stream closed before completion")
+
+
+def resolve_file_target(endpoint: LoopbackEndpoint, value, *,
+                        error_class=LocalGradioValidationError):
+    if isinstance(value, dict):
+        url = value.get("url")
+        path = value.get("path")
+    else:
+        url, path = None, value
+    if not url and isinstance(path, str):
+        url = "/gradio_api/file=" + urllib.parse.quote(path, safe="/")
+    if not isinstance(url, str):
+        raise error_class("Gradio file result has no URL/path")
+    if url.startswith("/"):
+        url = endpoint.canonical_url + url
+    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed_port = parsed.port or (80 if parsed.scheme == "http" else None)
+    except ValueError as exc:
+        raise error_class("Unexpected or nonlocal Gradio download URL") from exc
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != endpoint.hostname
+        or parsed_port != endpoint.port
+        or parsed.username
+        or parsed.password
+        or not parsed.path.startswith(("/gradio_api/file=", "/file="))
+    ):
+        raise error_class("Unexpected or nonlocal Gradio download URL")
+    return parsed.path + (f"?{parsed.query}" if parsed.query else "")
+
+
+def download_mp3(endpoint: LoopbackEndpoint, request_target: str, deadline: float):
+    conn, resp = _open_direct(
+        endpoint, request_target, deadline, method="GET",
+        error_class=LocalGradioDownloadError,
+        redirect_class=LocalGradioValidationError,
+    )
+    try:
+        data = _read_bounded(
+            conn, resp, MAX_MP3, deadline,
+            error_class=LocalGradioDownloadError,
+            size_error_class=LocalGradioValidationError,
+            size_message="MP3 exceeds size limit",
+        )
+    finally:
+        try:
+            resp.close()
+        except OSError:
+            pass
+        conn.abort_transport()
+    validate_mp3(data)
+    return data
+
+
+def get_named_endpoint(info, names):
+    named = info.get("named_endpoints", {}) if isinstance(info, dict) else {}
+    if not isinstance(named, dict):
+        return None
+    for name in names:
+        ep = named.get(name)
+        if isinstance(ep, dict):
+            return ep
+    return None
+
+
+def fetch_gradio_info(endpoint: LoopbackEndpoint, deadline: float):
+    try:
+        return request_json(
+            endpoint, "/gradio_api/info", deadline,
+            error_class=LocalGradioProbeError,
+            validation_class=LocalGradioProbeError,
+        )
+    except LocalGradioProbeError:
+        remaining_deadline(deadline, LocalGradioProbeError)
+        return request_json(
+            endpoint, "/info", deadline,
+            error_class=LocalGradioProbeError,
+            validation_class=LocalGradioProbeError,
+        )
+
+
+def validate_mp3(data):
+    """Reject empty/truncated/non-MP3 output using MPEG frame structure."""
+    if not isinstance(data, bytes) or not 128 <= len(data) <= MAX_MP3:
+        raise LocalGradioValidationError("Empty or oversized MP3")
+    offset = 0
+    if data.startswith(b"ID3") and len(data) >= 10:
+        offset = (
+            10
+            + ((data[6] & 127) << 21)
+            + ((data[7] & 127) << 14)
+            + ((data[8] & 127) << 7)
+            + (data[9] & 127)
+        )
+    for pos in range(offset, min(offset + 4096, len(data) - 4)):
+        header = int.from_bytes(data[pos : pos + 4], "big")
+        if header >> 21 != 0x7FF:
+            continue
+        version = (header >> 19) & 3
+        layer = (header >> 17) & 3
+        bitrate_index = (header >> 12) & 15
+        sample_index = (header >> 10) & 3
+        if version == 1 or layer != 1 or bitrate_index in (0, 15) or sample_index == 3:
+            continue
+        rates = (44100, 48000, 32000)
+        sample = rates[sample_index] // (1 if version == 3 else 2 if version == 2 else 4)
+        bitrates = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+        bitrate = (
+            bitrates[bitrate_index] * 1000
+            if version == 3
+            else (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)[bitrate_index] * 1000
+        )
+        frame_len = (144 if version == 3 else 72) * bitrate // sample + ((header >> 9) & 1)
+        next_pos = pos + frame_len
+        if frame_len > 4 and next_pos + 2 <= len(data) and data[next_pos] == 0xFF and data[next_pos + 1] & 0xE0 == 0xE0:
+            return
+    raise LocalGradioValidationError("MP3 frame structure validation failed")
