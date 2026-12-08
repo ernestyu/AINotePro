@@ -1,7 +1,7 @@
 # AINotePro — UtterFolio Studio 接入与本地 TTS 多语言候选 SPEC
 
 日期：2026-12-08（第六版，B01–B03 架构把关精简）  
-状态：**DRAFT / NOT AUTHORIZED**，待 B01–B03 增量技术复核、独立架构局部复核与用户最终实施授权。用户要求提交候选 SPEC 供审计，不授权实现。首版 12d42f833c3a71b06e0672100b969733b9c0ae42 的独立技术设计审计裁决 FAIL；第二版 bc7f632f01d54ac553af7648a9e86c4b8a303064 的第二轮独立审计裁决 BLOCK，F01–F04 修订方向总体合理但尚未全部确认关闭，新增 F05/F06。第三版 0059155c9f43afe1250b045a2e8030c19119dc57 的第三轮独立审计仍裁决 BLOCK；F05/F06 设计整改通过，F02 核心版本转换、SHA 与重试合同通过，新增 F07/F08/F09。第四版 4da52c38e79beb00cd6dc1074adcb16b07abae9b 的第四轮独立审计裁决 FAIL，正式关闭 F01–F09，新增 F10/F11/F12。第五版 b27b59b4e732014c7ca75e264d51a65f7cf586b0 获第五轮独立技术设计 PASS（F01–F12 关闭）。新版架构把关规则复核撤回此前 ARCHITECTURE PASS，裁决 ARCHITECTURE BLOCK（B01–B03）；本版局部精简，保留必要正确性和安全不变量。修订版尚未取得增量技术 PASS、架构 PASS 或实施许可。
+状态：**IN DEVELOPMENT**（用户已批准本阶段实施；独立技术设计审计 PASS；独立架构把关 PASS；已由 **APPROVED / AUTHORIZED** 转入开发，遵循 SPEC 固定基线 `46d5e6a6c673ffae1df2d28dd3b4da7074831dc4`）。首版 12d42f833c3a71b06e0672100b969733b9c0ae42 的独立技术设计审计裁决 FAIL；第二版 bc7f632f01d54ac553af7648a9e86c4b8a303064 的第二轮独立审计裁决 BLOCK，F01–F04 修订方向总体合理但尚未全部确认关闭，新增 F05/F06。第三版 0059155c9f43afe1250b045a2e8030c19119dc57 的第三轮独立审计仍裁决 BLOCK；F05/F06 设计整改通过，F02 核心版本转换、SHA 与重试合同通过，新增 F07/F08/F09。第四版 4da52c38e79beb00cd6dc1074adcb16b07abae9b 的第四轮独立审计裁决 FAIL，正式关闭 F01–F09，新增 F10/F11/F12。第五版 b27b59b4e732014c7ca75e264d51a65f7cf586b0 获第五轮独立技术设计 PASS（F01–F12 关闭）。新版架构把关规则复核撤回此前 ARCHITECTURE PASS，裁决 ARCHITECTURE BLOCK（B01–B03）；第六版完成 B01–B03 精简后通过独立技术设计审计及独立架构把关，并获得用户实施授权（2026-12-08）。
 
 固定基线：
 - [AINotePro c22f957e7f1877c843c05e74521fb4d6dd681561](https://github.com/ernestyu/AINotePro/tree/c22f957e7f1877c843c05e74521fb4d6dd681561)。
