@@ -478,7 +478,12 @@ class GenerationWorker(QObject):
 
         raw_root = spec.get("media_root") or ""
         candidate_path = spec.get("candidate_path") or ""
-        if not raw_root or not candidate_path or "\x00" in raw_root or "\x00" in candidate_path:
+        if (
+            not raw_root
+            or not candidate_path
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_root)
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate_path)
+        ):
             return None, "Refusing to read an invalid image path"
 
         media_root = os.path.realpath(raw_root)
@@ -511,6 +516,8 @@ class GenerationWorker(QObject):
                 reparse_flag and (getattr(st_leaf, "st_file_attributes", 0) & reparse_flag)
             ):
                 return None, "Refusing to read an image through an unsafe symbolic link or reparse point"
+            if not stat.S_ISREG(st_leaf.st_mode):
+                return None, "Refusing to read a non-regular image file"
         except FileNotFoundError:
             return None, "Image file not found"
         except PermissionError:
@@ -596,14 +603,18 @@ class GenerationWorker(QObject):
                         if isinstance(image_ref, dict) and image_ref.get("kind") == "local_media_image":
                             image_data, load_error = self._load_local_image(image_ref)
                             if load_error or not image_data:
-                                raise ValueError(load_error or "Failed to read local image file")
-                            if self.gate.is_set():
+                                result = f"[Error] {load_error or 'Failed to read local image file'}"
+                                response = None
+                            elif self.gate.is_set():
                                 break
-                            response = provider.generate_image_response(image_data, prompt, cfg)
+                            else:
+                                response = provider.generate_image_response(image_data, prompt, cfg)
+                                result = (_easy_schema_content(response.content) if cfg.get("json_schema_enabled")
+                                          else clean_html_output(remove_think_tags(response.content)))
                         else:
                             response = provider.generate_image_response(image_ref, prompt, cfg)
-                        result = (_easy_schema_content(response.content) if cfg.get("json_schema_enabled")
-                                  else clean_html_output(remove_think_tags(response.content)))
+                            result = (_easy_schema_content(response.content) if cfg.get("json_schema_enabled")
+                                      else clean_html_output(remove_think_tags(response.content)))
                     else:
                         prompt = prompt_tpl.replace("{Source Field}", payload).replace("{Source}", payload)
                         response = provider.generate_response(prompt, cfg)
@@ -620,8 +631,6 @@ class GenerationWorker(QObject):
                     detail = getattr(exc, "safe_summary", None)
                     if isinstance(detail, str):
                         result = f"[Error] {detail}"
-                    elif ocr and getattr(exc, "category", None) is None and str(exc):
-                        result = f"[Error] {str(exc)}"
                     else:
                         result = "[Error] Generation failed; see terminal diagnostics."
                 finally:
@@ -1952,12 +1961,14 @@ class TextTab(QWidget):
             config.pop("provider_key", None)
             if self.cfg.set_provider_config("text", pv, config):
                 diagnostic_call(print, f"[AINotePro] Saved settings for Text/{pv}")
+            if hasattr(self, "base_url_edit"):
+                self._last_saved_endpoint_text = self.base_url_edit.text().strip()
             return True
         except Exception:
             showWarning("Could not save Text provider settings.")
             return False
 
-    def _model_selection_changed(self, *_):
+    def _model_selection_changed(self, *_, _out_config: Optional[Dict[str, Any]] = None):
         if self._loading_provider:
             return True
         new_model = self.model_combo.currentText().strip()
@@ -1968,7 +1979,6 @@ class TextTab(QWidget):
             self._schema_probe_active = False
             if was_schema_active:
                 self._set_provider_controls_busy(False)
-            self.json_schema_checkbox.setEnabled(True)
             invalidate_pa = getattr(self, "_invalidate_provider_action", None)
             if callable(invalidate_pa):
                 invalidate_pa()
@@ -1997,7 +2007,28 @@ class TextTab(QWidget):
         self.json_schema_checkbox.blockSignals(True)
         self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
         self.json_schema_checkbox.blockSignals(False)
-        return self._save_current_provider_config()
+        endpoint_changed = (
+            hasattr(self, "base_url_edit")
+            and (hasattr(self, "_last_saved_endpoint_text") or hasattr(self, "_shown_chat_endpoint"))
+            and self.base_url_edit.text().strip() != getattr(
+                self, "_last_saved_endpoint_text", getattr(self, "_shown_chat_endpoint", "")
+            )
+        )
+        if not self._save_current_provider_config():
+            return False
+        if _out_config is not None:
+            if endpoint_changed:
+                try:
+                    form_fn = getattr(self, "_form_provider_config", None)
+                    form_cfg = form_fn() if callable(form_fn) else self._current_provider_config()
+                    state, _key = self.cfg.schema_model_state(self._service_map(), form_cfg, new_model)
+                except Exception:
+                    self._schema_config_unavailable = True
+                    showWarning("Could not read the saved JSON Schema setting.")
+                    return False
+            _out_config.update(form_cfg)
+            _out_config["json_schema_enabled"] = bool(state.get("enabled") and state.get("verified"))
+        return True
 
     def _reasoning_selection_changed(self, *_):
         if not self._loading_provider:
@@ -2141,7 +2172,6 @@ class TextTab(QWidget):
             self._schema_probe_active = False
             if was_schema_active:
                 self._set_provider_controls_busy(False)
-            self.json_schema_checkbox.setEnabled(True)
             invalidate_pa = getattr(self, "_invalidate_provider_action", None)
             if callable(invalidate_pa):
                 invalidate_pa()
@@ -2162,6 +2192,7 @@ class TextTab(QWidget):
             else:
                 shown_chat = self._stored_chat_endpoint or self._legacy_chat_endpoint(self._legacy_base_url)
             self._shown_chat_endpoint = shown_chat
+            self._last_saved_endpoint_text = shown_chat
             self.base_url_edit.setText(shown_chat)
             local = pv in {"llama_cpp", "vllm", "ollama"}
             self.endpoint_label.setText("<b>Server Address:</b>" if local else "<b>Chat Endpoint:</b>")
@@ -2242,7 +2273,6 @@ class TextTab(QWidget):
             self._schema_probe_active = False
             if was_schema_active:
                 self._set_provider_controls_busy(False)
-            self.json_schema_checkbox.setEnabled(True)
             invalidate_pa = getattr(self, "_invalidate_provider_action", None)
             if callable(invalidate_pa):
                 invalidate_pa()
@@ -2286,8 +2316,18 @@ class TextTab(QWidget):
             else:
                 chat = legacy_chat_endpoint(provider_cfg.get("base_url", ""))
             models_ready = bool(models_endpoint_from_chat(chat))
-        self.reasoning_combo.setEnabled(True)
-        self.refresh_button.setEnabled(models_ready)
+        controls_busy = getattr(self, "_advanced_closing", False) or any(
+            getattr(self, attr, False)
+            for attr in (
+                "_generation_active",
+                "_advanced_active",
+                "_schema_probe_active",
+                "_provider_action_active",
+            )
+        )
+        if not controls_busy:
+            self.reasoning_combo.setEnabled(True)
+            self.refresh_button.setEnabled(models_ready)
         self.refresh_button.setToolTip(
             "Model list is unavailable or its URL is ambiguous; enter a model manually."
             if not models_ready else ""
@@ -2356,6 +2396,8 @@ class TextTab(QWidget):
             self._provider_action_active = False
             self._provider_action_gate = None
             self._provider_action_task = None
+            if callable(set_busy):
+                set_busy(False)
             models = models or []
             diagnostic_call(print, f"[AINotePro] Refresh fetched {len(models)} models.")
             if models:
@@ -2376,8 +2418,6 @@ class TextTab(QWidget):
             if not models:
                 showWarning("The Models Endpoint returned no models. Your manual Model was kept.")
             self._save_current_provider_config()
-            if callable(set_busy):
-                set_busy(False)
 
         def failed(err_text):
             if serial != getattr(self, "_provider_action_serial", 0) or getattr(self, "_advanced_closing", False):
@@ -2458,11 +2498,11 @@ class TextTab(QWidget):
             self._provider_action_active = False
             self._provider_action_gate = None
             self._provider_action_task = None
+            if callable(set_busy):
+                set_busy(False)
             text = content or ""
             diagnostic_call(print, "[AINotePro] Check OK. Got response length:", len(text))
             self._save_current_provider_config()
-            if callable(set_busy):
-                set_busy(False)
             showInfo(f"Test result:\n{text[:200]}")
 
         def failed(_message):
@@ -2521,9 +2561,6 @@ class TextTab(QWidget):
         if self._advanced_active:
             showWarning("Advanced generation is already running.")
             return
-        if getattr(self, "_provider_action_active", False):
-            showWarning("Wait for the current provider request to finish.")
-            return
         if self._field_mode == "advanced":
             self._start_advanced_generation()
             return
@@ -2545,15 +2582,21 @@ class TextTab(QWidget):
         if not self._confirm_write_risk(note_ids, src, dst):
             return
 
-        # Save the chosen model even if Generate is the first action after selection.
-        if not self._model_selection_changed():
-            return
-        try:
-            request_cfg = self._current_provider_config()
-        except Exception:
-            self._schema_config_unavailable = True
-            showWarning("Could not read the saved JSON Schema setting.")
-            return
+        # Save the chosen model even if Generate is the first action after selection,
+        # reusing the same-call authoritative Schema state without cross-op caching.
+        if callable(getattr(self, "_form_provider_config", None)):
+            request_cfg = {}
+            if not self._model_selection_changed(_out_config=request_cfg):
+                return
+        else:
+            if not self._model_selection_changed():
+                return
+            try:
+                request_cfg = self._current_provider_config()
+            except Exception:
+                self._schema_config_unavailable = True
+                showWarning("Could not read the saved JSON Schema setting.")
+                return
         self.json_schema_checkbox.blockSignals(True)
         self.json_schema_checkbox.setChecked(bool(request_cfg.get("json_schema_enabled")))
         self.json_schema_checkbox.blockSignals(False)
@@ -3083,13 +3126,13 @@ class TextTab(QWidget):
         raw_src = unescape((raw_match or "").strip())
         if not raw_src:
             return None, "Image tag has an empty src attribute"
-        if any(ord(ch) < 32 for ch in raw_src):
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_src):
             return None, "Refusing to read an invalid image path"
 
         if raw_src.startswith("data:image/"):
             return raw_src, None
 
-        if raw_src.startswith("\\\\") or raw_src.startswith("//"):
+        if raw_src.startswith("\\\\") or raw_src.startswith("//") or raw_src.startswith("/\\\\"):
             return None, "Refusing to read an unsafe image path"
 
         parsed = urlparse(raw_src)
@@ -3108,16 +3151,28 @@ class TextTab(QWidget):
             if parsed.netloc and parsed.netloc.lower() != "localhost":
                 return None, "Refusing to read an image outside the Anki media folder"
             path = unquote(parsed.path)
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+                return None, "Refusing to read an invalid image path"
+            if path.startswith("\\\\") or path.startswith("//") or path.startswith("/\\\\"):
+                return None, "Refusing to read an unsafe image path"
             if os.name == "nt" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
                 path = path[1:]
+            if path.startswith("\\\\?\\") or path.startswith("\\\\.\\"):
+                return None, "Refusing to read an unsafe image path"
         else:
             src = unquote(raw_src.split("?", 1)[0].split("#", 1)[0])
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in src):
+                return None, "Refusing to read an invalid image path"
+            if src.startswith("\\\\") or src.startswith("//") or src.startswith("\\"):
+                return None, "Refusing to read an unsafe image path"
             src = src.lstrip("/")
-            if os.name == "nt" and len(src) >= 2 and src[1] == ":":
+            if src.startswith("\\\\") or src.startswith("\\"):
+                return None, "Refusing to read an unsafe image path"
+            if os.name == "nt" and (len(src) >= 2 and src[1] == ":" or os.path.splitdrive(src)[0]):
                 return None, "Refusing to read an image outside the Anki media folder"
             path = os.path.join(media_dir, src)
 
-        if "\x00" in path:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
             return None, "Refusing to read an invalid image path"
         real_path = os.path.realpath(path)
         try:

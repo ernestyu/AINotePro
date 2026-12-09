@@ -11,13 +11,14 @@
 
 | 基线类型 | 分支 / 引用 | 固定 Commit | 说明 |
 |---|---|---|---|
-| **仓库最新已接受基线** | `origin/main` | `0a03fdbe38fc6ee841992e17480146b2fcfba2f3` | 当前唯一已合并到 `main` 的代码与治理规则基线；本候选 SPEC 分支自此切出 |
-| **Issue #7 源码证据参考基线** | PR #6 (`feat/utterfolio-studio-audio-integration`) | `8efad687c6177c01e82fd12524f878b79623a9ac` | 创建与核查 Issue #7 时的固定引用提交；**核实 PR #6 当前仍为 OPEN 未合并状态，严禁误称为已发布版本** |
-| **实际实施基线（待对齐）** | 届时用户最终接受的提交 | 实施授权时锁定 | 本 SPEC 在用户批准实施前必须重新对齐届时实际接受并合入的代码基线 |
+| **仓库历史 `main` 基线** | `origin/main` | `0a03fdbe38fc6ee841992e17480146b2fcfba2f3` | 当前已合入 `main` 的代码基线（未包含 Studio 音频集成与 Issue #7 变更） |
+| **Issue #7 源码证据参考基线** | `feat/utterfolio-studio-audio-integration`（原 PR #6） | `8efad687c6177c01e82fd12524f878b79623a9ac` | 创建与核查 Issue #7 时的原 Studio 功能提交；PR #6 已关闭未合入 `main`，历史提交完整保留 |
+| **正式批准 SPEC 基线** | `feat/utterfolio-studio-audio-integration` | `751fd8e5731ce4755f5beb629471a264cc51f0d0` | 第四版获准技术合同（P07/D06/V05 增量技术复核 PASS，最终架构把关 `ARCHITECTURE PASS`） |
+| **实际统一实施基线（已锁定）** | `feat/utterfolio-studio-audio-integration` | `5df82169c3aac1f35d89c7f29fe6afe28910f1be` | 用户完成原 Studio 功能代码与正式 SPEC 整合后正式批准开发的统一起点（相对 `8efad687` 仅新增本 SPEC 文档） |
 
-**基线差异边界（静态核实 `0a03fdbe..8efad687`）**：
-- **Text 受影响路径**（`openai_text.py`、`ollama_text.py`、`_protocol.py`、`_diagnostics.py`、`advanced_batch.py` 及 `text_tab.py` 的全部 P06/P07/P08/P09/P10/P12/P13 路径）：在 `origin/main` 与 PR #6 间实质一致（`text_tab.py` 仅差 Library v2 导入导出提示文案）。
-- **Audio 受影响路径**（P01/P02/P03 涉及 `tts_tab.py`、`kokoro_gradio.py`、`audio_provenance.py`）：PR #6 引入了 Breeze/Studio、共用 `_gradio_transport.py`、Collection 身份（F10）与提交阶段分类（F12）。本 SPEC 按 Issue #7 固定引用基线 `8efad687` 定义完整的 Audio 边界（保留 F10/F12 及 Breeze B02 对齐）；固定 `main` 与 PR #6 基线之间尚未完整核查的必要回归证据仍须在实施前按最终接受基线完成对齐，不因 B01 局部整改而取消；若实施前 PR #6 先行修订或未合入 `main`，必须先按最终接受基线增量对齐受影响的 Audio 条款与行号，再启动实施。
+**基线差异边界（静态核实 `0a03fdbe..8efad687` 与统一基线 `5df82169`）**：
+- **Text 受影响路径**（`openai_text.py`、`ollama_text.py`、`_protocol.py`、`_diagnostics.py`、`advanced_batch.py` 及 `text_tab.py` 的全部 P06/P07/P08/P09/P10/P12/P13 路径）：在 `origin/main` 与 `8efad687` 间实质一致（`text_tab.py` 仅差 Library v2 导入导出提示文案）。
+- **Audio 受影响路径**（P01/P02/P03 涉及 `tts_tab.py`、`kokoro_gradio.py`、`audio_provenance.py`）：`8efad687` 引入了 Breeze/Studio、共用 `_gradio_transport.py`、Collection 身份（F10）与提交阶段分类（F12）。本 SPEC 按统一实施基线 `5df82169` 定义并落实完整的 Audio 边界（保留 F10/F12 及 Breeze B02 对齐），并在实施交付中补充跨基线回归核查证据（见实现记录）。
 
 ---
 
@@ -25,14 +26,14 @@
 
 ### 1.1 用户已确认的产品范围决定
 
-| 决策 | 用户已批准内容 | 授权性质 |
+| 决策 | 用户已批准内容 | 授权与当前状态 |
 |---|---|---|
-| **D01** | Audio Replace 移除目标字段中全部匹配的旧 `[sound:...]` 引用，在字段末尾追加一个新引用；其余文字、HTML 与原有空白保持不变，不主动删除旧媒体文件 | 产品范围已确认，实施待授权 |
-| **D02** | 勾选 Replace 后通过现有生成前确认框明确提醒：所有来源的音频（包括真人录音）均可能被替换（单卡同样适用）；不新增独立弹窗机制 | 产品范围已确认，实施待授权 |
-| **D03** | Text Debug Logging 开关从下一批次生效；每批/独立操作开始时读取一次最新权威值 | 产品范围已确认，实施待授权 |
-| **D04** | OCR 处理当前卡片时按需读取当前图片文件内容；文件删除、路径非法或读取失败则该项失败并显示安全具体原因 | 产品范围已确认，实施待授权 |
-| **D05** | 纳入 **P01、P02、P03、P06、P07、P08、P09、P10、P12、P13** 共 10 项；**P04、P05 不做**，**P11 暂缓** | 产品范围已确认，实施待授权 |
-| **D06** | 批准方案 A：保留必要的 OCR 路径及媒体安全检查，接受针对同用户并发进程主动路径替换攻击的残余 TOCTOU 风险，删除加强型 POSIX/Windows 路径竞争防御协议；其余九项保持不变，暂不授权开发 | 安全模型已确认，实施待授权 |
+| **D01** | Audio Replace 移除目标字段中全部匹配的旧 `[sound:...]` 引用，在字段末尾追加一个新引用；其余文字、HTML 与原有空白保持不变，不主动删除旧媒体文件 | 已批准并获准于 `5df82169` 实施；`PENDING IMPLEMENTATION AUDIT` |
+| **D02** | 勾选 Replace 后通过现有生成前确认框明确提醒：所有来源的音频（包括真人录音）均可能被替换（单卡同样适用）；不新增独立弹窗机制 | 已批准并获准于 `5df82169` 实施；`PENDING IMPLEMENTATION AUDIT` |
+| **D03** | Text Debug Logging 开关从下一批次生效；每批/独立操作开始时读取一次最新权威值 | 已批准并获准于 `5df82169` 实施；`PENDING IMPLEMENTATION AUDIT` |
+| **D04** | OCR 处理当前卡片时按需读取当前图片文件内容；文件删除、路径非法或读取失败则该项失败并显示安全具体原因 | 已批准并获准于 `5df82169` 实施；`PENDING IMPLEMENTATION AUDIT` |
+| **D05** | 纳入 **P01、P02、P03、P06、P07、P08、P09、P10、P12、P13** 共 10 项；**P04、P05 不做**，**P11 暂缓** | 已批准并获准于 `5df82169` 实施；`PENDING IMPLEMENTATION AUDIT` |
+| **D06** | 原裁决批准方案 A：保留必要的 OCR 路径及媒体安全检查，接受针对同用户并发进程主动路径替换攻击的残余 TOCTOU 风险，删除加强型 POSIX/Windows 路径竞争防御协议；其余九项保持不变（SPEC 阶段暂不授权，后随第四版门禁通过获准实施） | 安全模型已批准并获准于 `5df82169` 实施；`PENDING IMPLEMENTATION AUDIT` |
 
 ### 1.2 明确排除项（不做 / 暂缓）
 
@@ -305,7 +306,7 @@
 
 ## 5. 审阅与授权门禁
 
-1. 当前文件处于 **`DRAFT / NOT AUTHORIZED`**；
-2. 提交原**独立技术设计审计人**仅针对 P07 / D06 / V05 受影响范围做增量复核（不重复全量技术设计审计，其余九项优化保持已关闭/不变状态）；
-3. 增量技术复核通过后，交原**独立架构把关人**关闭 B01（不新增审批节点）；
-4. 仅在完成上述门禁、对齐届时用户最终接受的代码基线（含 `main` 与 PR #6 间必要回归证据对齐）并获得**用户明确实施授权**后，方可进入代码开发。
+1. 当前文件处于 **`PENDING IMPLEMENTATION AUDIT`**（第四版技术合同原文锁定于 `751fd8e5731ce4755f5beb629471a264cc51f0d0`，P07/D06/V05 增量技术复核 PASS、最终架构把关 `ARCHITECTURE PASS`，并经用户正式批准在统一基线 `5df82169c3aac1f35d89c7f29fe6afe28910f1be` 上于 `feat/utterfolio-studio-audio-integration` 分支实施）；
+2. 已完成 S01–S09 开发实现及首轮独立代码审计后的 F01–F06 局部整改，现交回**独立代码技术审计人**复核并完成全量测试核查；
+3. 独立代码技术审计 PASS 后，交**独立架构把关人**执行开发后最终范围复核；
+4. 仅在取得代码审计 PASS、开发后架构把关 PASS 与用户在本地真实 Anki 桌面端完成最终实机验收后，方可由用户手动决定合入 `main` 与发布；严禁提前标记 `ACCEPTED` 或擅自合入/发布。

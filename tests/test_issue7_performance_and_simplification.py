@@ -806,6 +806,46 @@ class V04DebugFreezeAndConfigTrimTests(unittest.TestCase):
                     app.processEvents()
                     self.assertEqual(dbg_spy.call_count, 1)
                     self.assertIn("request-body", buf.getvalue())
+
+                    # F05: Real on_generate_text must query schema_model_state ONCE when Model/Endpoint unchanged,
+                    # query fresh state on change, and abort safely on read error.
+                    post_count[0] = 0
+                    with patch.object(manager.ConfigManager, "schema_model_state", wraps=cfg.schema_model_state) as schema_gen_spy:
+                        tab2.on_generate_text()
+                        while tab2._generation_active:
+                            app.processEvents()
+                            time.sleep(0.005)
+                        app.processEvents()
+                        self.assertEqual(schema_gen_spy.call_count, 1)
+
+                        # Switch model cleanly and verify Generate queries the newly selected model once
+                        schema_gen_spy.reset_mock()
+                        tab2.model_combo.setEditText("gpt-4.1-mini")
+                        tab2.on_generate_text()
+                        while tab2._generation_active:
+                            app.processEvents()
+                            time.sleep(0.005)
+                        app.processEvents()
+                        self.assertEqual(schema_gen_spy.call_count, 1)
+                        self.assertEqual(schema_gen_spy.call_args[0][2], "gpt-4.1-mini")
+
+                        # Unsaved endpoint edit before Generate re-verifies post-save state
+                        schema_gen_spy.reset_mock()
+                        tab2.base_url_edit.setText("https://alt.example.test/v1/chat/completions")
+                        tab2.on_generate_text()
+                        while tab2._generation_active:
+                            app.processEvents()
+                            time.sleep(0.005)
+                        app.processEvents()
+                        self.assertGreaterEqual(schema_gen_spy.call_count, 1)
+
+                    # Read error safely aborts without starting a worker thread
+                    prev_post = post_count[0]
+                    with patch.object(manager.ConfigManager, "schema_model_state", side_effect=OSError("disk err")):
+                        tab2.on_generate_text()
+                    self.assertEqual(post_count[0], prev_post)
+                    self.assertFalse(tab2._generation_active)
+
                     tab2.close()
                     tab2.deleteLater()
                     app.processEvents()
@@ -846,6 +886,14 @@ class V05OcrOnDemandTests(unittest.TestCase):
                 '<img src="../outside.png">',
                 '<img src="file://attacker.example/secret.png">',
                 '<img src="\\\\server\\share\\x.png">',
+                '<img src="bad%0A.png">',
+                '<img src="bad%0D.png">',
+                '<img src="bad%09.png">',
+                '<img src="bad%7F.png">',
+                '<img src="bad%00.png">',
+                '<img src="%5C%5Cserver%5Cshare%5Ca.png">',
+                '<img src="%2F%2Fserver%2Fshare%2Fa.png">',
+                '<img src="file://localhost/%5C%5C%3F%5CC%3A%5Cx.png">',
                 '<img src="">',
                 'no image tag',
             ):
@@ -962,6 +1010,81 @@ class V05OcrOnDemandTests(unittest.TestCase):
             with patch("builtins.open") as open_mock:
                 worker2.run()
                 open_mock.assert_not_called()
+
+    @unittest.skipUnless(_HAS_ANKI_AND_QT, "Requires PyQt6 for TextTab/GenerationWorker")
+    def test_ocr_uncategorized_provider_exception_sanitized_and_nonregular_rejected_before_open(self):
+        with _real_anki_and_qt_env():
+            from ainotepro.ui import text_tab
+            return self._run_ocr_exception_and_preopen(text_tab)
+
+    def _run_ocr_exception_and_preopen(self, text_tab):
+        with tempfile.TemporaryDirectory() as tmp:
+            media_dir = os.path.join(tmp, "media")
+            os.makedirs(media_dir, exist_ok=True)
+            real_media = os.path.realpath(media_dir)
+            subdir = os.path.join(media_dir, "subdir")
+            os.makedirs(subdir, exist_ok=True)
+            img_ok = os.path.join(media_dir, "ok.png")
+            Path(img_ok).write_bytes(b"\x89PNG\r\n\x1a\nOK")
+
+            owner = types.SimpleNamespace(_frozen_ocr_media_root=real_media)
+            ref_ok, err_ok = text_tab.TextTab._extract_image_reference(owner, '<img src="ok.png">')
+            ref_missing, _ = text_tab.TextTab._extract_image_reference(owner, '<img src="missing.png">')
+            ref_dir, _ = text_tab.TextTab._extract_image_reference(owner, '<img src="subdir">')
+            self.assertIsNone(err_ok)
+
+            # F02b: Directory (and POSIX FIFO) must be rejected via lstat BEFORE os.open is called
+            real_os_open = os.open
+            opened_targets = []
+
+            def spy_open(path, *args, **kwargs):
+                opened_targets.append(os.fspath(path))
+                return real_os_open(path, *args, **kwargs)
+
+            with patch.object(os, "open", side_effect=spy_open):
+                data_dir, err_dir = text_tab.GenerationWorker._load_local_image(types.SimpleNamespace(), ref_dir)
+                self.assertIsNone(data_dir)
+                self.assertIn("non-regular", err_dir)
+                self.assertEqual(opened_targets, [])
+                if os.name == "posix":
+                    fifo_path = os.path.join(media_dir, "fifo.png")
+                    os.mkfifo(fifo_path)
+                    ref_fifo, _ = text_tab.TextTab._extract_image_reference(owner, '<img src="fifo.png">')
+                    data_fifo, err_fifo = text_tab.GenerationWorker._load_local_image(types.SimpleNamespace(), ref_fifo)
+                    self.assertIsNone(data_fifo)
+                    self.assertIn("non-regular", err_fifo)
+                    self.assertEqual(opened_targets, [])
+
+            # F01: Uncategorized OCR exception from Provider must NOT leak str(exc); local image error remains safe & specific
+            call_num = [0]
+
+            class SecretLeakingProvider:
+                def generate_image_response(self, _image_ref, _prompt, cfg):
+                    if not cfg["_request_gate"].try_start(cfg["_request_register"]):
+                        raise ProviderRequestError("cancelled", None, "", "cancelled")
+                    call_num[0] += 1
+                    if call_num[0] == 1:
+                        raise RuntimeError("/Users/secret/private_dir sk-live-secret-token-999")
+                    return TextResponse("ocr-ok", True, "normal")
+
+            worker = text_tab.GenerationWorker({
+                "items": [(1, (ref_ok, "p1")), (2, (ref_missing, "p2")), (3, (ref_ok, "p3"))],
+                "provider": SecretLeakingProvider(),
+                "prompt_tpl": "{Source}",
+                "dst": "Back",
+                "base_cfg": {},
+                "mode": "ocr",
+                "gate": BatchRequestGate(),
+            })
+            results = []
+            worker.resultReady.connect(results.append)
+            worker.run()
+            by_id = {nid: val for nid, _dst, val in results}
+            self.assertEqual(by_id[1], "[Error] Generation failed; see terminal diagnostics.")
+            self.assertNotIn("/Users/secret", by_id[1])
+            self.assertNotIn("sk-live-secret", by_id[1])
+            self.assertTrue(by_id[2].startswith("[Error] Image file not found"))
+            self.assertEqual(by_id[3], "ocr-ok")
 
     @unittest.skipUnless(_HAS_ANKI_AND_QT, "Requires PyQt6 for real on_generate_text")
     def test_main_thread_prep_zero_image_opens_and_single_html_to_prompt_text(self):
@@ -1324,7 +1447,10 @@ class V09AsyncRefreshAndCheckTests(unittest.TestCase):
                     self.send_response(500)
                     self.end_headers()
                     return
-                body = json.dumps({"data": [{"id": "srv-model-a"}, {"id": "srv-model-b"}]}).encode()
+                if mode[0] == "empty":
+                    body = json.dumps({"data": []}).encode()
+                else:
+                    body = json.dumps({"data": [{"id": "srv-model-a"}, {"id": "srv-model-b"}]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -1444,6 +1570,85 @@ class V09AsyncRefreshAndCheckTests(unittest.TestCase):
                         self.assertTrue(tab.test_button.isEnabled())
 
                         # Scenario 2: Window closing prevents re-enable
+                        tab._set_provider_controls_busy(True)
+                        tab._abandon_advanced_task()
+                        tab._set_provider_controls_busy(False)
+                        self.assertFalse(tab.test_button.isEnabled())
+
+                        # F03: Config change methods must NOT bypass centralized control ownership
+                        tab._advanced_closing = False
+                        tab._generation_active = True
+                        tab._set_provider_controls_busy(True)
+                        tab.model_combo.setEditText("other-model-x")
+                        tab._model_selection_changed()
+                        self.assertFalse(tab.json_schema_checkbox.isEnabled())
+                        tab.base_url_edit.setText(f"{base}/v3/chat/completions")
+                        tab._endpoint_edited()
+                        self.assertFalse(tab.json_schema_checkbox.isEnabled())
+                        self.assertFalse(tab.reasoning_combo.isEnabled())
+                        self.assertFalse(tab.refresh_button.isEnabled())
+                        tab._populate_provider_cfg()
+                        self.assertFalse(tab.json_schema_checkbox.isEnabled())
+                        self.assertFalse(tab.reasoning_combo.isEnabled())
+                        self.assertFalse(tab.refresh_button.isEnabled())
+                        tab._generation_active = False
+                        tab._set_provider_controls_busy(False)
+                        self.assertTrue(tab.json_schema_checkbox.isEnabled())
+                        self.assertTrue(tab.reasoning_combo.isEnabled())
+                        self.assertTrue(tab.refresh_button.isEnabled())
+
+                        # F04: Refresh empty-list warning & save failure must NOT hold controls busy
+                        tab.base_url_edit.setText(f"{base}/v1/chat/completions")
+                        tab._endpoint_edited()
+                        slow_delay[0] = 0.02
+                        mode[0] = "empty"
+                        refresh_unlocked_before_warn = []
+                        with patch.object(
+                            text_tab,
+                            "showWarning",
+                            side_effect=lambda msg: (
+                                warnings.append(msg),
+                                refresh_unlocked_before_warn.append(tab.refresh_button.isEnabled()),
+                            ),
+                        ):
+                            tab._refresh_models()
+                            spin_done(lambda: not tab._provider_action_active)
+                        self.assertEqual(refresh_unlocked_before_warn, [True])
+
+                        mode[0] = "ok"
+                        save_calls = [0]
+
+                        def fail_on_callback_save(*_a, **_kw):
+                            save_calls[0] += 1
+                            if save_calls[0] >= 2:
+                                raise RuntimeError("save boom")
+                            return True
+
+                        with patch.object(tab, "_save_current_provider_config", side_effect=fail_on_callback_save):
+                            old_excepthook = sys.excepthook
+                            caught_slot_excs = []
+                            sys.excepthook = lambda et, ev, _tb: caught_slot_excs.append(ev)
+                            try:
+                                tab._refresh_models()
+                                spin_done(lambda: not tab._provider_action_active and len(caught_slot_excs) >= 1)
+                            finally:
+                                sys.excepthook = old_excepthook
+                            self.assertFalse(tab._provider_action_active)
+                            self.assertTrue(tab.refresh_button.isEnabled())
+
+                            save_calls[0] = 0
+                            old_excepthook = sys.excepthook
+                            caught_slot_excs2 = []
+                            sys.excepthook = lambda et, ev, _tb: caught_slot_excs2.append(ev)
+                            try:
+                                tab._test_model()
+                                spin_done(lambda: not tab._provider_action_active and len(caught_slot_excs2) >= 1)
+                            finally:
+                                sys.excepthook = old_excepthook
+                            self.assertFalse(tab._provider_action_active)
+                            self.assertTrue(tab.test_button.isEnabled())
+
+                        # Scenario 2 cleanup & Wait for any lingering QThreads in _PROVIDER_ACTION_WORKERS
                         tab._set_provider_controls_busy(True)
                         tab._abandon_advanced_task()
                         tab._set_provider_controls_busy(False)

@@ -101,3 +101,25 @@
 4. **V04 Debug 冻结（D03）**：在 Tools → Add-ons → AINotePro → Config 将 `debug_logging` 设为 `false`，开始批处理中途改为 `true`，核对当前批终端不打印详细 `request-body`、下一批生效。
 5. **V05 OCR 按需读图（P07/D06）**：用含 `<img src=sample.png>`（无引号且含字母 `s`）、有效本地图片、缺失图片与 `https://` 远程图片的多张笔记跑 Easy OCR，确认缺失/远程项报安全具体错误且其余正常项成功写入，中途点 Cancel 不继续读后续图片。
 6. **V09 异步 Refresh / Check（P12）**：对慢速本地服务点击 Refresh 或 Check，确认弹出/控件禁用期间窗口可拖动关闭、取消切换 Endpoint 后控件立即恢复且不会误解锁另一正在运行的生成批。
+
+## 6. 首轮独立代码审计局部整改记录（F01–F06）
+
+基于被审计提交 `10c3f7855ae93b32e60b57f5952fa77f446548ec`，针对独立代码审计报告（`FAIL — LOCAL CORRECTIONS REQUIRED`）完成以下局部整改（状态保持 `PENDING IMPLEMENTATION AUDIT`）：
+
+| 整改项 | 修复位置 | 修复摘要 |
+|---|---|---|
+| **F01** (P07 异常脱敏) | `ainotepro/ui/text_tab.py` `GenerationWorker.run()` | 本地图片加载失败直接在 OCR 分支结算 `[Error] <safe_summary>` 并跳过 Provider 与 Schema 解析；删除 `elif ocr and getattr(exc, "category", None) is None and str(exc):` 泛化输出分支，未分类普通 OCR 异常统一回退固定安全提示 `"[Error] Generation failed; see terminal diagnostics."` |
+| **F02** (P07 路径与非普通文件边界) | `ainotepro/ui/text_tab.py` `_extract_image_reference()`、`_load_local_image()` | 对 `unquote()` 解码后的 `path`/`src` 及 `_load_local_image` 输入补全全量控制字符（`ord < 32` 或 `== 127`）与 UNC / Windows 设备命名空间拦截；在 `_load_local_image` 取得 `os.lstat` 后、`os.open`/`open` 调用前通过 `stat.S_ISREG(st_leaf.st_mode)` 拒绝目录、FIFO、socket 等静态非普通文件；保持 D06 方案 A（无 `dir_fd`、root inode 冻结或 Windows `ctypes`） |
+| **F03** (P12 控件所有权) | `ainotepro/ui/text_tab.py` `_model_selection_changed()`、`_populate_provider_cfg()`、`_endpoint_edited()`、`_apply_provider_capabilities()`、`on_generate_text()` | 删除三处配置变更函数直接调用 `json_schema_checkbox.setEnabled(True)` 绕过统一入口的路径；在 `_apply_provider_capabilities()` 中检查窗口关闭与四类活跃标志，忙/关闭期间不误解禁 `reasoning_combo` 与 `refresh_button`；移除 `on_generate_text()` 重复 `_provider_action_active` 检查 |
+| **F04** (P12 成功回调顺序) | `ainotepro/ui/text_tab.py` `_refresh_models::okay()`、`_test_model::okay()` | 严格按 SPEC §3.9.4 路径 A 在校验 `serial`/关闭并清除 `_provider_action_active`/`gate`/`task` 后**立即**调用 `_set_provider_controls_busy(False)`，再执行列表更新、空列表弹窗和配置保存 |
+| **F05** (P13 重复 Schema 状态读取) | `ainotepro/ui/text_tab.py` `_save_current_provider_config()`、`_model_selection_changed()`、`on_generate_text()` | 通过 `_model_selection_changed(_out_config=...)` 与 `_last_saved_endpoint_text` 在单次 Easy Generate 内复用同调用权威 `schema_model_state`（Model/Endpoint 无变化时仅读 **1** 次，未保存的 Endpoint 变化后补查最新失效状态），不引入跨操作缓存并兼容 AST 提取单测 |
+| **F06** (文档一致性) | `docs/specs/2026-12-09-batch-performance-and-simplification-SPEC.md`、`docs/ARCHITECTURE.md`、本报告 | 对齐 SPEC §0/§1.1/§5 统一基线 `5df82169`、SPEC 基线 `751fd8e5`、授权历史与 `PENDING IMPLEMENTATION AUDIT` 状态；在 `ARCHITECTURE.md` 恢复 Issue #4 历史验收与 2026-12-03 日志范围并与 Issue #7 明确隔离 |
+
+### 整改后本地测试核查结果
+
+- **定向 Anki/PyQt6 + Requests 套件**（`PYTHONPATH=/Applications/Anki.app/Contents/Resources/app_packages QT_QPA_PLATFORM=offscreen python3.13 -m unittest tests/test_issue7_performance_and_simplification.py tests/test_advanced_qt_controls.py tests/test_text_provider_minimal.py tests/test_issue4_regressions.py tests/test_batch_note_types.py -b -v`）：运行 **154** 个测试，**151 通过、0 失败、0 错误、3 跳过**（跳过仅限 headless `tts_tab` 替身的 V01/V03 注入测试）。
+- **全量发现测试**（`PYTHONPATH=/Applications/Anki.app/Contents/Resources/app_packages QT_QPA_PLATFORM=offscreen python3.13 -m unittest discover -b -s tests -p "test_*.py" -v`）：运行 **389** 个测试，**387 通过、0 失败、0 错误、2 跳过**（多模块同进程顺序导致的 `RealQtAndAnkiCollectionTests` 跳过）。
+- **独立真 Anki + Real Qt 音频测试**（`PYTHONPATH=/Applications/Anki.app/Contents/Resources/app_packages QT_QPA_PLATFORM=offscreen python3.13 -m unittest tests/test_audio_studio_ui_and_batch.py -b -v`）：运行 **11** 个测试，**2/2** `RealQtAndAnkiCollectionTests` 通过，0 失败，9 个 headless 替身测试跳过。
+- **无头 `python3` 套件**（`python3 -m unittest tests/test_issue7_performance_and_simplification.py tests/test_audio_studio_ui_and_batch.py tests/test_local_gradio_transport.py -b -v`）：运行 **46** 个测试，**34 通过、0 失败、0 错误、12 跳过**（执行全部 V01/V03 headless `tts_tab` 替身测试，无 PyQt6/Anki/`requests` 依赖环境按条件跳过其余 12 项）。
+- **字节码编译校验**（`python3 -m compileall -q __init__.py ainotepro tests`）：退出码 `0`。
+- 真实 Windows/Linux、真实外部服务及本地桌面 Anki 实机最终验收仍保持 **`NOT_VERIFIED`**。

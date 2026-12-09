@@ -1,6 +1,6 @@
 # AINotePro — 当前架构参考
 
-代码参考基线：[e85ed51c](https://github.com/ernestyu/AINotePro/commit/e85ed51c87b3b141f3af1286d037db4b9598dd82)（Issue #4 实现及旧 checkpoint 清理），[885e1f26](https://github.com/ernestyu/AINotePro/commit/885e1f26bb159779fce54b225a60ac3b522f4184)（默认温度调整）。当前工作分支 `feat/utterfolio-studio-audio-integration` 已集成 UtterFolio Studio/Audio v2 并在统一基线 `5df82169` 之上完成了 [Issue #7 正式 SPEC](specs/2026-12-09-batch-performance-and-simplification-SPEC.md) 的开发实现（当前状态：`PENDING IMPLEMENTATION AUDIT`，尚未合入 `main` 或获最终发布授权）。实际测试证据与未验证范围见 [Issue #4 实现记录](reports/2026-12-03-issue-4-implementation-record.md) 及 [Issue #7 实现记录](reports/2026-12-09-issue-7-implementation-record.md)。历史 SPEC 仅供追溯。
+代码参考基线：[e85ed51c](https://github.com/ernestyu/AINotePro/commit/e85ed51c87b3b141f3af1286d037db4b9598dd82)（Issue #4 实现及旧 checkpoint 清理），[885e1f26](https://github.com/ernestyu/AINotePro/commit/885e1f26bb159779fce54b225a60ac3b522f4184)（默认温度调整）。针对 Issue #4，用户此前已确认最终架构把关与用户验收通过，批准版本升级至 1.3.0 及分发准备（manifest 为 1.3.0，尚未执行 AnkiWeb 上传；历史证据见 [Issue #4 实现记录](reports/2026-12-03-issue-4-implementation-record.md)，**仅限 Issue #4 范围**）。当前工作分支 `feat/utterfolio-studio-audio-integration` 已集成 UtterFolio Studio/Audio v2 并在统一基线 `5df82169` 之上完成了 [Issue #7 正式 SPEC](specs/2026-12-09-batch-performance-and-simplification-SPEC.md) 的开发实现（当前状态：`PENDING IMPLEMENTATION AUDIT`，尚未合入 `main` 或获最终用户验收与发布授权；实际测试证据与未验证范围见 [Issue #7 实现记录](reports/2026-12-09-issue-7-implementation-record.md)）。历史验收记录不自动继承为 Issue #7 已验证结果，历史 SPEC 仅供追溯。
 
 ## 插件入口与 UI
 
@@ -28,4 +28,4 @@ Easy/OCR 由 `GenerationWorker` 后台生成并发送 Qt 结果信号，主线�
 
 ## 测试与核验边界
 
-`tests/` 包含独立单元测试、模拟 HTTP、Qt 替身及临时隔离 Anki Collection 集成测试；具体基线、实验数据与通过统计见 [Issue #7 实现记录](reports/2026-12-09-issue-7-implementation-record.md)。真实 Windows / Linux 运行、真实外部付费/远端 LLM 与 Edge/UtterFolio 服务端交互及用户桌面端实机最终验收均保持 `NOT_VERIFIED`，不以本地隔离测试或静态推断替代。现有 Actions 不启动 Anki，且不得用作本地开发替代。详见 [开发流程](DEVELOPMENT-WORKFLOW.md) 与 [发布检查](RELEASE_CHECKLIST.md)。
+`tests/` 包含独立单元测试、模拟 HTTP、Qt 替身及临时隔离 Anki Collection 集成测试。历史 Issue #4 阶段用户已确认最终验收与架构把关通过，用户提供的 2026-12-03 Anki 26.09.3 / Bonsai 日志显示 Advanced B=10、Schema On、Debug On 一次请求验证和写入 10/10，未重试（并非所有模式验收，且审计仍区分用户验收裁决与独立完整测试证据；该历史记录**不自动继承为 Issue #7 已验证证据**）。Issue #7 本轮具体实施基线、受控实验数据、本地测试统计与未验证范围见 [Issue #7 实现记录](reports/2026-12-09-issue-7-implementation-record.md)；真实 Windows / Linux 运行、真实外部付费/远端 LLM 与 Edge/UtterFolio 服务端交互及用户桌面端对 Issue #7 的实机最终验收均保持 `NOT_VERIFIED`，不以本地隔离测试或静态推断替代。现有 Actions 不启动 Anki，且不得用作本地开发替代。详见 [开发流程](DEVELOPMENT-WORKFLOW.md) 与 [发布检查](RELEASE_CHECKLIST.md)。
