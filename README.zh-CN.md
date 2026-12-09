@@ -24,7 +24,7 @@ AINotePro 是一款 Anki 插件，可根据笔记字段内容生成 AI 文本或
 - 远程 LLM 和 Edge TTS 需要网络连接；部分服务需要自己的 API Key。
 - 本地 Ollama、llama.cpp、vLLM 或 NInfer 必须提前独立启动；AINotePro 不负责部署服务。
 - OCR 需要实际支持 OpenAI 风格 `image_url` 消息的视觉模型接口。即使模型名称相同，不同服务端入口也可能只提供文本能力。
-- OCR 读取 Anki 媒体目录中的图像或 `data:image/...;base64,...`；不自动下载远程图片。远程图片应先加入 Anki 媒体库。
+- OCR 在后台生成当前卡片时按需读取 Anki 媒体目录中的本地图像或内嵌 `data:image/...;base64,...`；不自动下载远程图片，远程图片应先加入 Anki 媒体库。路径验证采用标准库安全边界，接受具备同用户本地写权限的并发进程主动替换路径时的残余 TOCTOU 风险。
 
 ## 安装
 
@@ -76,7 +76,7 @@ Advanced 不进行 OCR；Easy 和 Advanced 的提示词分别保存。Prompt 中
 
 **流式请求与取消：** Text 默认使用 SSE（OpenAI-compatible）或 NDJSON（原生 Ollama）。连接超时 15 秒，流式读取无数据超时 300 秒，不限制整个生成总时长。仅服务端明确拒绝 Streaming 时允许一次非流式兼容重发（读取超时 900 秒）。Cancel 停止新请求，不强行中断在途 HTTP，并保留合法结果。
 
-**调试日志：** 在 Anki 的“附加组件 → AINotePro → 配置”中开启 Debug Logging。它默认关闭，并在每次 HTTP 请求前重新读取。开启后终端可能显示完整 Prompt、序列化请求体和模型输出；日志副本会替换单个日志片段中完整出现的已知 API Key 并隐藏图片数据；跨片段或以其他编码形式出现的凭据可能未被识别，分享前请保护终端输出。
+**调试日志：** 在 Anki 的“附加组件 → AINotePro → 配置”中开启 Debug Logging。它默认关闭，并在每批生成、Check 或 Schema 探针开始时读取最新配置并冻结至该操作结束（运行中修改从下一批次生效）。开启后终端可能显示完整 Prompt、请求体和模型输出；日志副本会替换单个日志片段中完整出现的已知 API Key 并隐藏图片数据；跨片段或以其他编码形式出现的凭据可能未被识别，分享前请保护终端输出。
 
 **模型列表：** 点击 Refresh 从 Provider 的 Models Endpoint 查询；此界面不提供可编辑的 Models Endpoint 输入框。云端使用已保存或内置的模型列表地址；llama.cpp、vLLM 从当前 Server Address 推导 Chat 和 Models 路由。查询失败时可以手动输入模型名称并点击 Check。
 
@@ -162,7 +162,7 @@ Text Easy 和 Audio 会在生成前检查本批选中的所有笔记：必须属
 1. 选择 **Audio**，在 **Generate using** 选择 **Edge-TTS** 或 **Kokoro MLX (Local)**。Kokoro 需要自行启动本地 Gradio 服务，默认地址 `http://127.0.0.1:7860`；不可用时使用 Retry。
 2. 配置最多四个 Voice 区块。Kokoro 提供美式/英式口音、Female/Male、Voice 和速度（0.70–1.30 倍）；Edge 提供语言、性别筛选及 Speed、Volume 调节；现有音色列表在人名前显示地区代码（如 `US-AriaNeural`、`GB-SoniaNeural`），不增加 Accent 筛选器。界面已移除原有 Pitch 控件。每条笔记从完整启用的 Voice 区块中等概率选择一个。
 3. Speed、Volume 滑杆两端用 **Qt 绘制的左/右箭头按钮**调节，每次调整 1%。Kokoro 不支持的 Volume 控件仍保持原有禁用规则。
-4. 选择 Source/Destination。默认遇到已有声音标签时跳过；Replace managed audio only 需要匹配本地来源记录及媒体哈希。
+4. 选择 Source/Destination。默认遇到已有声音标签时跳过；勾选 `Replace existing audio` 时无论原有音频来源为何（含真人录音）都会替换为新引用，并在单卡与多卡时均会弹出确认提醒；原有文稿与空白保持不变，旧媒体文件不主动删除，遗留 `audio_provenance_v1.json` 已退役不再读写。
 5. 选择现有 Audio Profile 即立即加载其设置。有未保存更改时，切换会要求 Save / Discard / Cancel；Save 保存的是此前 Profile。新名称可用 Save 创建，Delete 只删除 Profile，不删除音频文件。Generate 可以使用未保存设置，不会自动保存 Profile。
 6. 预览使用 Qt Multimedia 和临时 MP3；语音在后台合成，Anki 媒体注册与集合写入由 UI 线程处理。
 

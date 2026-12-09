@@ -362,6 +362,16 @@ class ConfigManager:
     def get_all(self):
         return copy.deepcopy(self.config)
 
+    def get_text_setting(self, key, default=None):
+        """Read one text setting without deep-copying unrelated config domains."""
+        text_cfg = self.config.get("text")
+        if not isinstance(text_cfg, dict):
+            return default
+        value = text_cfg.get(key, default)
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        return copy.deepcopy(value)
+
     def get_provider_config(self, service_type, provider_name, *, latest=False):
         # An existing provider object is legacy when it has no explicit
         # endpoint.  Do not let the in-memory defaults turn displayed URLs into

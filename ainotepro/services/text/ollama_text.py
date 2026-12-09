@@ -11,6 +11,10 @@ from ._protocol import parse_ndjson, parse_sse, _finish
 
 
 class OllamaTextProvider(TextProvider):
+    def __init__(self, name: str = "ollama") -> None:
+        self.name = name
+        self._non_stream_keys: set[tuple[str, str, str, bool, bool]] = set()
+
     def _base(self, config: Dict) -> str:
         raw = (config or {}).get("base_url", "http://localhost:11434").rstrip("/")
         for suffix in ("/api/chat", "/api/tags", "/v1/chat/completions"):
@@ -108,9 +112,22 @@ class OllamaTextProvider(TextProvider):
         body = {"model": (config or {}).get("model") or "llama3", "messages": [{"role": "user", "content": prompt}], "stream": True, "options": {"temperature": (config or {}).get("temperature", .5)}}
         if (config or {}).get("json_schema"): body["format"] = config["json_schema"]
         self._apply_reasoning(body, config)
-        return self._with_fallback(self._native, f"{self._base(config)}/api/chat", body, config)
+        return self._with_fallback(self._native, f"{self._base(config)}/api/chat", body, config, protocol_kind="ollama_native")
 
-    def _with_fallback(self, call, url, body, config, **kwargs):
+    def _with_fallback(self, call, url, body, config, *, protocol_kind: str = "ollama_native", **kwargs):
+        compat_key = (
+            str(url or ""),
+            str(body.get("model", "")),
+            str(protocol_kind),
+            bool(kwargs.get("vision") or protocol_kind == "ollama_openai_vision"),
+            bool((config or {}).get("json_schema")),
+        )
+        if compat_key in self._non_stream_keys:
+            direct = dict(body)
+            direct["stream"] = False
+            config.pop("_request_id", None)
+            config.pop("_fallback_from", None)
+            return call(url, direct, config, **kwargs)
         try:
             return call(url, body, config, **kwargs)
         except ProviderRequestError as exc:
@@ -124,7 +141,9 @@ class OllamaTextProvider(TextProvider):
         config.pop("_request_id", None)
         config["_fallback_from"] = previous_id
         try:
-            return call(url, fallback, config, **kwargs)
+            result = call(url, fallback, config, **kwargs)
+            self._non_stream_keys.add(compat_key)
+            return result
         except ProviderRequestError as exc:
             if exc.category == "cancelled":
                 diagnostic_call(print, f"[AINotePro] LLM compatibility fallback previous_id={previous_id or 'N/A'} started=no reason=cancelled")
@@ -145,11 +164,11 @@ class OllamaTextProvider(TextProvider):
             body = {"model": (config or {}).get("model") or "llava", "messages": [{"role": "user", "content": prompt, "images": [image_url.split(";base64,", 1)[1]]}], "stream": True, "options": {"temperature": (config or {}).get("temperature", .5)}}
             if (config or {}).get("json_schema"): body["format"] = config["json_schema"]
             self._apply_reasoning(body, config)
-            result = self._with_fallback(self._native, f"{base}/api/chat", body, config, vision=True)
+            result = self._with_fallback(self._native, f"{base}/api/chat", body, config, protocol_kind="ollama_native", vision=True)
         else:
             body = {"model": (config or {}).get("model") or "llava", "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image_url}}]}], "stream": True, "temperature": (config or {}).get("temperature", .5)}
             if (config or {}).get("json_schema"): body["response_format"] = {"type": "json_schema", "json_schema": {"name": "ainotepro_output", "strict": True, "schema": config["json_schema"]}}
-            self._apply_reasoning(body, config); result = self._with_fallback(self._openai_vision, base + "/v1/chat/completions", body, config)
+            self._apply_reasoning(body, config); result = self._with_fallback(self._openai_vision, base + "/v1/chat/completions", body, config, protocol_kind="ollama_openai_vision")
         return result
 
     def generate_with_image(self, image_url: str, prompt: str, config: Dict) -> str:

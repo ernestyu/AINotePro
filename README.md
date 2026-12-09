@@ -26,7 +26,7 @@ AINotePro is an Anki add-on for adding AI-generated text and audio to note field
 - A compatible API key is required for paid or hosted LLM providers.
 - Ollama, llama.cpp, and vLLM require a local server to be running before generation.
 - Image OCR requires a vision-capable model and an endpoint that accepts OpenAI-style `image_url` message parts. Some servers expose the same model name in a text-only endpoint; in that case OCR will fail even if another UI can use a vision variant.
-- Image OCR supports images stored in Anki's media folder and `data:image/...;base64,...` images. Remote image URLs are not fetched or forwarded for privacy and security. If your note contains a remote image, download it and add it to Anki media first.
+- Image OCR reads the current local image file from Anki's media folder on demand in the background worker (supporting Anki media references and inline `data:image/...;base64,...` images). Remote image URLs are not fetched or forwarded for privacy and security; download remote images into Anki media first. For same-user concurrent processes modifying paths on disk, standard library path validation is used rather than OS-native atomic directory locking.
 
 ## Installation
 
@@ -93,7 +93,7 @@ For Audio (the compact Audio page has no internal scrollbar):
 1. Open `Audio`, select `Edge-TTS` or `Kokoro MLX (Local)` under `Generate using`.
 2. For Kokoro, run your separate local Gradio service at `http://127.0.0.1:7860`; use `Retry` if the status is unavailable. The plugin does not start Kokoro or install models.
 3. Configure one to four enabled Voice blocks. Kokoro has per-block American/British accent, Female/Male, voice and speed (0.70–1.30×); Edge provides language, gender filtering, Speed, and Volume controls. Edge voice names show their region codes (for example, `US-AriaNeural` and `GB-SoniaNeural`) in the existing voice list, without adding an Accent selector. The former Pitch control is no longer shown. A different complete enabled block is chosen uniformly for each note.
-4. Choose Source/Destination fields. The default policy is Skip if any sound tag already exists. `Replace managed audio only` requires a matching local provenance record and exact media hash.
+4. Choose Source/Destination fields. The default policy is Skip if any sound tag already exists. Check `Replace existing audio` to replace all existing audio tags in the destination field regardless of source (a confirmation dialog warns before replacing, including for a single note; old media files are left for Anki's Check Media). Legacy `audio_provenance_v1.json` is retired and unused.
 5. At the bottom of the Audio page, select an existing Profile to load its complete settings immediately. If the current Profile was edited, switching offers `Save` (save the **previous** Profile), `Discard` or `Cancel`. Type a new name and click `Save` to create a Profile; `Save` with an existing name updates that Profile. `Delete` removes a saved Profile, not Anki media. There is no `Load`, New or Save As button. Generation does not save Profile edits.
 6. Use the visible left/right arrow buttons beside each Speed/Volume slider to adjust by 1% (the buttons use Qt-drawn icons rather than font symbols). Click `Generate` with either saved or unsaved Audio settings. Generating never saves a Profile. Synthesis runs in the background; collection writes and media registration are handled by the Anki UI thread. Preview uses a managed Qt Multimedia player and a temporary MP3, not an Anki media file.
 
@@ -186,7 +186,7 @@ AINotePro uses OpenAI-compatible HTTP requests for most text providers. A provid
 
 **Streaming and Cancel:** Text requests normally use SSE (OpenAI-compatible) or NDJSON (native Ollama). Connection timeout is 15 seconds and streaming read timeout is 300 seconds of inactivity, not a total generation limit. Only an explicit unsupported-stream response permits one non-streaming retry (900-second read timeout). Cancel stops new requests and retains valid in-flight results; it does not abort HTTP already in progress.
 
-**Diagnostics:** Enable Debug Logging in Anki's Add-ons → AINotePro → Config. It is off by default and is read again for every HTTP attempt. When enabled, terminal diagnostics can include the actual prompt, serialized request body and model output; complete known API keys in each log fragment and image payloads are redacted in the log copy; credentials split across fragments or encoded differently may appear. Protect terminal output before sharing it.
+**Diagnostics:** Enable Debug Logging in Anki's Add-ons → AINotePro → Config. It is off by default and is frozen at the start of each generation batch or manual Check/Schema check (changes take effect from the next batch or operation; direct API calls read the latest saved setting). When enabled, terminal diagnostics can include the actual prompt, serialized request body and model output; complete known API keys in each log fragment and image payloads are redacted in the log copy; credentials split across fragments or encoded differently may appear. Protect terminal output before sharing it.
 
 Provider URL examples (the UI edits **Chat Endpoint**, not these base URLs, for cloud providers):
 

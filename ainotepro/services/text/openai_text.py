@@ -15,6 +15,7 @@ from ._protocol import parse_sse, _finish
 class OpenAITextProvider(TextProvider):
     def __init__(self, name: str = "openai") -> None:
         self.name = name
+        self._non_stream_keys: set[tuple[str, str, str, bool, bool]] = set()
 
     def _headers(self, config: Dict) -> Dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -110,9 +111,23 @@ class OpenAITextProvider(TextProvider):
             if callable(close): close()
 
     def _response(self, body: Dict, config: Dict, *, vision=False) -> TextResponse:
+        url = self._chat_endpoint(config)
+        compat_key = (
+            str(url or ""),
+            str(body.get("model", "")),
+            "openai_chat",
+            bool(vision),
+            bool((config or {}).get("json_schema")),
+        )
+        if compat_key in self._non_stream_keys:
+            direct = dict(body)
+            direct["stream"] = False
+            config.pop("_request_id", None)
+            config.pop("_fallback_from", None)
+            return self._post(url, direct, config, stream=False, vision=vision)
         body = dict(body); body["stream"] = True
         try:
-            return self._post(self._chat_endpoint(config), body, config, stream=True, vision=vision)
+            return self._post(url, body, config, stream=True, vision=vision)
         except ProviderRequestError as exc:
             # This is intentionally narrower than a generic 400 fallback.
             if exc.category != "stream-unsupported":
@@ -124,7 +139,9 @@ class OpenAITextProvider(TextProvider):
         config.pop("_request_id", None)
         config["_fallback_from"] = previous_id
         try:
-            return self._post(self._chat_endpoint(config), fallback, config, stream=False, vision=vision)
+            result = self._post(self._chat_endpoint(config), fallback, config, stream=False, vision=vision)
+            self._non_stream_keys.add(compat_key)
+            return result
         except ProviderRequestError as exc:
             if exc.category == "cancelled":
                 diagnostic_call(print, f"[AINotePro] LLM compatibility fallback previous_id={previous_id or 'N/A'} started=no reason=cancelled")

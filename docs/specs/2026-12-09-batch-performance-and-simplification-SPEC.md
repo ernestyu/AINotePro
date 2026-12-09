@@ -1,9 +1,9 @@
 # AINotePro — Audio / Text 批处理性能与机制精简候选 SPEC（Issue #7）
 
-- **日期**：2026-12-09（第四版，架构把关 B01 / 用户裁决 D06 局部整改）
-- **状态**：**DRAFT / NOT AUTHORIZED**（范围设计阶段已获架构把关 `ARCHITECTURE PASS`；首版 `9c783edc51a7e86337bf0dfd30ef72d6719ce5dc`、第二版 `c2a7ccb1bba71352614b16a76be74126acbcc37d`、第三版 `b8fffa9a3f41fcfc36a65012b829a2acc0cb6975` 完成技术设计审计后，独立架构把关对 `b8fffa9a` 裁决 `ARCHITECTURE BLOCK`，唯一阻塞项为 B01——P07 文件安全机制过度设计；用户已正式批准 D06 方案 A，本版仅对 P07、D06、V05 及直接关联说明做局部精简整改，其余九项优化保持不变，提交原独立技术审计人增量复核及架构把关关闭 B01；**尚未获得用户实施授权，禁止据此启动代码开发、修改 PR #6、触碰真实 Anki 数据、触发 GitHub Actions 或发布**）。
+- **日期**：2026-12-09（第四版，开发及本地自测已完成，待代码审计）
+- **状态**：**PENDING IMPLEMENTATION AUDIT**（已完成 S01–S09 全部开发与 V01–V10 本地自动化自测及 P07/P08 实验，实际统一实施基线 `5df82169c3aac1f35d89c7f29fe6afe28910f1be`，原 Studio 功能基线 `8efad687c6177c01e82fd12524f878b79623a9ac`，正式批准 SPEC Commit `751fd8e5731ce4755f5beb629471a264cc51f0d0`，唯一开发分支 `feat/utterfolio-studio-audio-integration`；实施证据与 `NOT_VERIFIED` 边界见 [Issue #7 实现记录](../reports/2026-12-09-issue-7-implementation-record.md)；**等待独立代码技术审计、开发后架构把关与用户最终验收，严禁提前标记 `ACCEPTED` 或擅自合入 `main`/发布**）。
 - **设计来源与范围决定**：[Issue #7](https://github.com/ernestyu/AINotePro/issues/7)（用户已确认范围及安全模型决定 D01–D06，2026-12-09）；独立复核参考用户提供的 `ISSUE-7-AUDIT-REPORT.md`（未提交远程仓库，其中所有耗时、内存与收益比例均为静态推断/估算，保持 `NOT_VERIFIED`）。
-- **遵循治理规则**：`AGENTS.md`、`agents/design-audit.md`、`agents/architecture-review.md`、`docs/DEVELOPMENT-WORKFLOW.md`（`origin/main` 基线 `0a03fdbe38fc6ee841992e17480146b2fcfba2f3`）。
+- **遵循治理规则**：`AGENTS.md`、`agents/design-audit.md`、`agents/architecture-review.md`、`agents/development.md`、`docs/DEVELOPMENT-WORKFLOW.md`。
 
 ---
 

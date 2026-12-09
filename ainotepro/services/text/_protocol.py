@@ -46,10 +46,37 @@ def _as_text(chunk: Any, decoder) -> str:
     return str(chunk or "")
 
 
+def _iter_lines(chunks: Iterable[Any], decoder, remainder_out: list[str]) -> Iterable[str]:
+    """Yield complete newline-delimited lines using a fragment list to avoid O(L^2) scans."""
+    pending: list[str] = []
+    for raw in chunks:
+        piece = _as_text(raw, decoder)
+        if not piece:
+            continue
+        if "\n" not in piece:
+            pending.append(piece)
+            continue
+        lines = piece.split("\n")
+        first = "".join(pending) + lines[0] if pending else lines[0]
+        pending.clear()
+        yield first
+        for mid in lines[1:-1]:
+            yield mid
+        if lines[-1]:
+            pending.append(lines[-1])
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        pending.append(tail)
+    if pending:
+        remainder = "".join(pending)
+        if remainder:
+            remainder_out.append(remainder)
+
+
 def parse_sse(chunks: Iterable[Any], request_id: str = "", on_fragment=None, on_event=None) -> TextResponse:
     """Decode SSE without assuming Requests' line splitting preserves UTF-8."""
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
-    buffer = ""
+    remainder: list[str] = []
     data_lines: list[str] = []
     event_type = ""
     content: list[str] = []
@@ -118,31 +145,23 @@ def parse_sse(chunks: Iterable[Any], request_id: str = "", on_fragment=None, on_
                 finish = _finish(raw_reason)
 
     try:
-        for raw in chunks:
-            buffer += _as_text(raw, decoder)
-            while "\n" in buffer:
-                line, buffer = buffer.split("\n", 1)
-                line = line[:-1] if line.endswith("\r") else line
-                if not line:
-                    consume()
-                    if done:
-                        return TextResponse("".join(content), True, finish, usage, request_id, "".join(reasoning), finish_reason)
-                elif line.startswith(":"):
-                    continue
-                else:
-                    name, sep, value = line.partition(":")
-                    if sep and value.startswith(" "):
-                        value = value[1:]
-                    if name == "data":
-                        data_lines.append(value)
-                    elif name == "event":
-                        event_type = value
-            if done:
-                return TextResponse("".join(content), True, finish, usage, request_id, "".join(reasoning), finish_reason)
-        buffer += decoder.decode(b"", final=True)
-        if buffer:
-            raise ValueError("Incomplete SSE event")
-        if data_lines:
+        for line in _iter_lines(chunks, decoder, remainder):
+            line = line[:-1] if line.endswith("\r") else line
+            if not line:
+                consume()
+                if done:
+                    return TextResponse("".join(content), True, finish, usage, request_id, "".join(reasoning), finish_reason)
+            elif line.startswith(":"):
+                continue
+            else:
+                name, sep, value = line.partition(":")
+                if sep and value.startswith(" "):
+                    value = value[1:]
+                if name == "data":
+                    data_lines.append(value)
+                elif name == "event":
+                    event_type = value
+        if remainder or data_lines:
             raise ValueError("Incomplete SSE event")
     except UnicodeDecodeError:
         raise ValueError("Invalid streaming UTF-8") from None
@@ -151,50 +170,46 @@ def parse_sse(chunks: Iterable[Any], request_id: str = "", on_fragment=None, on_
 
 def parse_ndjson(chunks: Iterable[Any], request_id: str = "", on_fragment=None, on_event=None) -> TextResponse:
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
-    buffer = ""
+    remainder: list[str] = []
     content: list[str] = []
     reasoning: list[str] = []
     usage = None
     finish = "unknown"
     done = False
     try:
-        for raw in chunks:
-            buffer += _as_text(raw, decoder)
-            while "\n" in buffer:
-                line, buffer = buffer.split("\n", 1)
-                if not line.strip():
-                    continue
-                if on_event: on_event()
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    raise ValueError("Invalid NDJSON event") from None
-                if not isinstance(obj, dict):
-                    raise ValueError("Invalid NDJSON event")
-                if "error" in obj and obj["error"] is not None:
-                    _log_error(obj["error"], on_fragment)
-                    raise StreamServiceError(obj["error"])
-                message = obj.get("message")
-                if message is not None and not isinstance(message, dict): raise ValueError("Invalid NDJSON message")
-                message = message or {}
-                for key, value in message.items():
-                    if key in ("content", "thinking") and value is not None and not isinstance(value, str):
-                        raise ValueError("Invalid NDJSON text fragment")
-                    if key == "content" and isinstance(value, str):
-                        content.append(value)
-                        if on_fragment: on_fragment("answer", value)
-                    elif key == "thinking" and isinstance(value, str):
-                        reasoning.append(value)
-                        if on_fragment: on_fragment("reasoning", value)
-                if "done" in obj and not isinstance(obj["done"], bool): raise ValueError("Invalid NDJSON done flag")
-                if obj.get("done") is True:
-                    done = True
-                    finish = _finish(obj.get("done_reason"))
-                    usage = {key: obj[key] for key in ("prompt_eval_count", "eval_count", "total_duration", "eval_duration") if key in obj} or None
-                    reason = obj.get("done_reason")
-                    return TextResponse("".join(content), True, finish, usage, request_id, "".join(reasoning), reason if isinstance(reason, str) else None)
-        buffer += decoder.decode(b"", final=True)
-        if buffer.strip():
+        for line in _iter_lines(chunks, decoder, remainder):
+            if not line.strip():
+                continue
+            if on_event: on_event()
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                raise ValueError("Invalid NDJSON event") from None
+            if not isinstance(obj, dict):
+                raise ValueError("Invalid NDJSON event")
+            if "error" in obj and obj["error"] is not None:
+                _log_error(obj["error"], on_fragment)
+                raise StreamServiceError(obj["error"])
+            message = obj.get("message")
+            if message is not None and not isinstance(message, dict): raise ValueError("Invalid NDJSON message")
+            message = message or {}
+            for key, value in message.items():
+                if key in ("content", "thinking") and value is not None and not isinstance(value, str):
+                    raise ValueError("Invalid NDJSON text fragment")
+                if key == "content" and isinstance(value, str):
+                    content.append(value)
+                    if on_fragment: on_fragment("answer", value)
+                elif key == "thinking" and isinstance(value, str):
+                    reasoning.append(value)
+                    if on_fragment: on_fragment("reasoning", value)
+            if "done" in obj and not isinstance(obj["done"], bool): raise ValueError("Invalid NDJSON done flag")
+            if obj.get("done") is True:
+                done = True
+                finish = _finish(obj.get("done_reason"))
+                usage = {key: obj[key] for key in ("prompt_eval_count", "eval_count", "total_duration", "eval_duration") if key in obj} or None
+                reason = obj.get("done_reason")
+                return TextResponse("".join(content), True, finish, usage, request_id, "".join(reasoning), reason if isinstance(reason, str) else None)
+        if remainder and remainder[0].strip():
             raise ValueError("Incomplete NDJSON event")
     except UnicodeDecodeError:
         raise ValueError("Invalid streaming UTF-8") from None

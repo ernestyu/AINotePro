@@ -432,18 +432,6 @@ def generate_batches(
             if not pending:
                 break
             call_ids = [item.snapshot.note_id for item in pending]
-            # Prompt compilation can be expensive. It must finish BEFORE the
-            # cancellation/dispatch gate and before counting a request.
-            try:
-                if batch_size == 1:
-                    item = pending[0]
-                    prompt = compile_prompt(parsed, item.snapshot.input_values)
-                else:
-                    prompt = compile_batch_prompt(parsed, pending)
-            except Exception:
-                stop_reason = "worker-failed"
-                safe_error = "Advanced batch prompt compilation failed."
-                break
 
             def register_request():
                 nonlocal first_call, offset, requests_sent, retries, attempts_in_batch, pending_retry_log
@@ -468,7 +456,21 @@ def generate_batches(
             active_config = dict(config)
             active_config["_request_gate"] = cancel_event
             active_config["_request_register"] = register_request
-            if active_config.get("json_schema_enabled"):
+            schema_enabled = bool(active_config.get("json_schema_enabled"))
+            # Prompt compilation can be expensive. It must finish BEFORE the
+            # cancellation/dispatch gate and before counting a request.
+            if batch_size == 1 or not schema_enabled:
+                try:
+                    if batch_size == 1:
+                        item = pending[0]
+                        prompt = compile_prompt(parsed, item.snapshot.input_values)
+                    else:
+                        prompt = compile_batch_prompt(parsed, pending)
+                except Exception:
+                    stop_reason = "worker-failed"
+                    safe_error = "Advanced batch prompt compilation failed."
+                    break
+            if schema_enabled:
                 try:
                     active_config["json_schema"] = schema_for_fields(
                         destinations, call_ids if batch_size > 1 else None)

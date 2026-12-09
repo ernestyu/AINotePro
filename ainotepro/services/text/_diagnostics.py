@@ -119,7 +119,16 @@ def known_credentials(url: str, config: dict) -> tuple[str, ...]:
 
 
 def debug_enabled(config: dict) -> bool:
-    """Read the authoritative flag at HTTP-start time, never an env override."""
+    """Return the batch-frozen flag when present, else read authoritative disk config.
+
+    Never trust legacy in-memory `config["debug_logging"]` snapshots; only the
+    explicit internal `_debug_logging` boolean set at batch/operation start
+    freezes diagnostics for that operation.
+    """
+    if isinstance(config, dict):
+        frozen = config.get("_debug_logging")
+        if type(frozen) is bool:
+            return frozen
     try:
         # Import lazily: ConfigManager itself imports Text-adjacent modules.
         from ...config.manager import ConfigManager

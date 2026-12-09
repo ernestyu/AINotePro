@@ -1,7 +1,6 @@
 """Loopback-only Gradio queued API adapter for local Kokoro MLX (UtterFolio Lite)."""
 from __future__ import annotations
 
-import hashlib
 import time
 
 from ._gradio_transport import (
@@ -191,14 +190,7 @@ class KokoroGradioProvider:
             raise KokoroValidationError("Gradio /synthesize must return three outputs")
         if not isinstance(result[2], str):
             raise KokoroValidationError("Gradio status output is not text")
-        if not isinstance(result[0], (str, dict)) or not isinstance(result[1], (str, dict)):
-            raise KokoroValidationError("Gradio audio/file output types are invalid")
+        if not isinstance(result[0], (str, dict)):
+            raise KokoroValidationError("Gradio audio output type is invalid")
         first = resolve_file_target(endpoint, result[0], error_class=KokoroValidationError)
-        second = resolve_file_target(endpoint, result[1], error_class=KokoroValidationError)
-        data = download_mp3(endpoint, first, deadline)
-        # Preserve Kokoro's dual-output consistency contract under the same total deadline.
-        if first != second:
-            alternate = download_mp3(endpoint, second, deadline)
-            if hashlib.sha256(alternate).digest() != hashlib.sha256(data).digest():
-                raise KokoroValidationError("Gradio audio and download outputs differ")
-        return data
+        return download_mp3(endpoint, first, deadline)

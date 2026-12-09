@@ -152,19 +152,36 @@ class TextProviderMinimalTests(unittest.TestCase):
                 get.assert_not_called()
 
     def test_check_model_survives_terminal_failure_on_success_and_error(self):
+        from ainotepro.core.advanced_batch import BatchRequestGate
         from ainotepro.services.text._diagnostics import diagnostic_call
         source = (Path(__file__).resolve().parents[1] / "ainotepro/ui/text_tab.py").read_text(encoding="utf-8-sig")
         tab = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
         method = next(n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name == "_test_model")
         module = ast.Module(body=[ast.ClassDef(name="Tab", bases=[], keywords=[], body=[method], decorator_list=[])], type_ignores=[])
-        info = []; warnings = []; calls = []
+        info = []; warnings = []; calls = []; workers = set()
+        class Signal:
+            def __init__(self): self.slots = []
+            def connect(self, slot): self.slots.append(slot)
+            def emit(self, *args):
+                for slot in list(self.slots): slot(*args)
+        class SyncTask:
+            def __init__(self, target):
+                self.target = target; self.finished_ok = Signal(); self.failed = Signal(); self.finished = Signal()
+            def start(self):
+                try:
+                    self.finished_ok.emit(self.target())
+                except Exception as exc:
+                    self.failed.emit(str(exc))
+                finally:
+                    self.finished.emit()
         class Provider:
             def generate(self, prompt, cfg):
                 calls.append((prompt, cfg))
                 if len(calls) == 2: raise ValueError("failure")
                 return "model result"
         scope = {"diagnostic_call": diagnostic_call, "print": lambda *_a, **_kw: (_ for _ in ()).throw(OSError()),
-                 "create_provider": lambda *_: Provider(), "showInfo": info.append, "showWarning": warnings.append}
+                 "create_provider": lambda *_: Provider(), "showInfo": info.append, "showWarning": warnings.append,
+                 "AsyncTask": SyncTask, "BatchRequestGate": BatchRequestGate, "_PROVIDER_ACTION_WORKERS": workers}
         exec(compile(ast.fix_missing_locations(module), "<model check>", "exec"), scope)
         owner = scope["Tab"](); owner._model_selection_changed = lambda: True
         owner._current_provider_config = lambda: {"base_url": "https://example.test", "model": "model", "temperature": .7}
@@ -177,17 +194,35 @@ class TextProviderMinimalTests(unittest.TestCase):
         self.assertEqual(warnings, ["Test failed; see terminal diagnostics."])
 
     def test_old_cloud_base_url_keeps_refresh_enabled_and_uses_legacy_models_route(self):
+        from ainotepro.services.text._diagnostics import diagnostic_call
         source = (Path(__file__).resolve().parents[1] / "ainotepro/ui/text_tab.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(source)
         tab = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "TextTab")
         methods = [next(node for node in tab.body if isinstance(node, ast.FunctionDef) and node.name == name)
                    for name in ("_apply_provider_capabilities", "_refresh_models")]
-        warnings = []
+        warnings = []; workers = set()
+        class Signal:
+            def __init__(self): self.slots = []
+            def connect(self, slot): self.slots.append(slot)
+            def emit(self, *args):
+                for slot in list(self.slots): slot(*args)
+        class SyncTask:
+            def __init__(self, target):
+                self.target = target; self.finished_ok = Signal(); self.failed = Signal(); self.finished = Signal()
+            def start(self):
+                try:
+                    self.finished_ok.emit(self.target())
+                except Exception as exc:
+                    self.failed.emit(str(exc))
+                finally:
+                    self.finished.emit()
         namespace = {"Optional": Optional, "create_provider": create_provider,
                      "NO_MODELS_ENDPOINT_PROVIDERS": NO_MODELS_ENDPOINT_PROVIDERS,
                      "local_chat_endpoint": local_chat_endpoint,
                      "legacy_chat_endpoint": legacy_chat_endpoint,
                      "models_endpoint_from_chat": models_endpoint_from_chat,
+                     "diagnostic_call": diagnostic_call,
+                     "AsyncTask": SyncTask, "_PROVIDER_ACTION_WORKERS": workers,
                      "showWarning": lambda message: warnings.append(message)}
         module = ast.Module(body=[ast.ClassDef(name="Tab", bases=[], keywords=[], body=methods,
                                                 decorator_list=[])], type_ignores=[])
@@ -378,8 +413,8 @@ class TextProviderMinimalTests(unittest.TestCase):
         # without instantiating Anki/Qt; test the persisted UI contract.
         source = (Path(__file__).resolve().parents[1] / "ainotepro/ui/text_tab.py").read_text(encoding="utf-8-sig")
         tab = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "TextTab")
-        names = {"_current_provider_config", "_save_current_provider_config",
-                 "_local_server_address", "_temperature_value"}
+        names = {"_form_provider_config", "_current_provider_config",
+                 "_save_current_provider_config", "_local_server_address", "_temperature_value"}
         methods = [n for n in tab.body if isinstance(n, ast.FunctionDef) and n.name in names]
         mod = ast.Module(body=[ast.ClassDef(name="Tab", bases=[], keywords=[],
                                             body=methods, decorator_list=[])], type_ignores=[])

@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import copy
 import html
+import math
 import random
 import re
+import time
 import weakref
 
 from aqt import mw
@@ -22,7 +24,6 @@ from ..config.manager import ConfigManager
 from ..config.audio_profiles import VOICE_SLOTS, new_profile_id, validate_audio
 from ..core.async_task import AsyncTask
 from ..core.audio_preview import play_preview, stop_previews
-from ..core.audio_provenance import owned_tag, record
 from ..core.batch_note_types import validate_batch_note_types
 from ..core.utils import add_audio_to_media_collection, get_field_content
 from ..gen_audio.models.edge_tts.tts_handler import get_languages, get_voices
@@ -141,6 +142,9 @@ class TTSTab(QWidget):
 
         self._edge_cache = {}
         self._edge_request = 0
+        self._next_edge_request_at = 0.0
+        self._edge_dispatch_gen = 0
+        self._edge_pending_dispatch = None
         self._running = False
         self._cancelled = False
         self._closing = False
@@ -188,12 +192,24 @@ class TTSTab(QWidget):
         except (ImportError, AttributeError):
             self._collection_hooks = []
 
+    def _settle_pending_edge_dispatch(self):
+        """Abort a pending cooldown timer and settle that note immediately without waiting."""
+        pending = getattr(self, "_edge_pending_dispatch", None)
+        self._edge_pending_dispatch = None
+        self._edge_dispatch_gen = getattr(self, "_edge_dispatch_gen", 0) + 1
+        if pending is not None and self._running:
+            p_token, p_item_index = pending
+            if p_token is self._batch_token:
+                self._count_note(p_token, p_item_index, "cancelled")
+                self._finish(p_token)
+
     def _on_collection_lifecycle_invalidated(self):
         self._collection_epoch += 1
         if self._batch_token is not None:
             self._batch_token["invalidated"] = True
         if self._running:
             self._stop_batch("Anki collection is closing; stopping further audio writes.")
+            self._settle_pending_edge_dispatch()
 
     def _batch_collection_valid(self, token):
         if token is None or token is not self._batch_token or token.get("invalidated"):
@@ -357,7 +373,7 @@ class TTSTab(QWidget):
         fields.addWidget(QLabel("Destination Field:"))
         self.dst_combo = QComboBox()
         fields.addWidget(self.dst_combo, 1)
-        self.replace_check = QCheckBox("Replace managed audio only")
+        self.replace_check = QCheckBox("Replace existing audio")
         fields.addWidget(self.replace_check)
         root.addLayout(fields)
 
@@ -1293,6 +1309,7 @@ class TTSTab(QWidget):
 
     def request_cancel(self):
         self._cancelled = True
+        self._settle_pending_edge_dispatch()
 
     def _validate_single_slot_for_preview(self, provider, conf, index):
         voice = conf["voices"][index]
@@ -1425,6 +1442,11 @@ class TTSTab(QWidget):
             risks.append("Source and destination are the same field.")
         if len(note_ids) > 1:
             risks.append(f"This will process {len(note_ids)} notes.")
+        if self.replace_check.isChecked():
+            risks.append(
+                "Replace is enabled: all existing audio references in the destination field "
+                "(including human recordings and other sources) will be replaced."
+            )
         if not risks:
             return True
         return QMessageBox.question(
@@ -1539,6 +1561,9 @@ class TTSTab(QWidget):
         self._results = {}
         self._cancelled = False
         self._running = True
+        self._next_edge_request_at = 0.0
+        self._edge_dispatch_gen += 1
+        self._edge_pending_dispatch = None
         self._undo_id = None
         self._halt_reason = None
         self._close_pending = False
@@ -1564,73 +1589,39 @@ class TTSTab(QWidget):
         self._count(category)
         return True
 
-    def _next(self, token=None):
-        token = token or self._batch_token
-        if self._closing or token is not self._batch_token:
-            return
-        if not self._batch_collection_valid(token):
-            self._stop_batch("Anki collection closed or changed; batch stopped without further writes.")
-            self._finish(token)
-            return
-        if self._cancelled or self._cursor >= len(self._items):
-            self._finish(token)
-            return
-
-        col = token["col"]
-        item_index = self._cursor
-        nid = self._items[item_index]
-        self._cursor += 1
-        spec = self._snapshot
-        try:
-            note = col.get_note(nid)
-            src, dst = spec["source"], spec["destination"]
-            if src not in note or dst not in note:
-                self._count_note(token, item_index, "skipped_invalid_fields")
-                self._advance(token)
-                return
-            raw = get_field_content(note, src, "")
-            text = _spoken_text(raw)
-            if not text:
-                self._count_note(token, item_index, "skipped_empty")
-                self._advance(token)
-                return
-            if spec["provider"] in _LOCAL_PROVIDERS and len(text) > MAX_TEXT:
-                self._count_note(token, item_index, "failed_validation")
-                self._advance(token)
-                return
-            original = get_field_content(note, dst, "")
-            old_tag = None
-            if SOUND_RE.search(original):
-                if not spec["replace"]:
-                    self._count_note(token, item_index, "skipped_existing_audio")
-                    self._advance(token)
-                    return
-                old_tag = owned_tag(nid, dst, original, col.media.dir())
-                if not old_tag:
-                    self._count_note(token, item_index, "skipped_existing_audio")
-                    self._advance(token)
-                    return
-            voice = _select_voice(spec["voices"])
-            if spec["provider"] in _LOCAL_PROVIDERS:
-                voice["base_url"] = spec["config"]["base_url"]
-            snapshot = (nid, raw, original, old_tag, text, voice)
-        except Exception as exc:
-            if not self._batch_collection_valid(token):
-                self._count_note(token, item_index, "cancelled")
-                self._stop_batch("Anki collection closed or changed; batch stopped.")
-                self._finish(token)
-                return
+    def _build_note_snapshot(self, col, nid, spec, token, item_index):
+        note = col.get_note(nid)
+        src, dst = spec["source"], spec["destination"]
+        if src not in note or dst not in note:
+            self._count_note(token, item_index, "skipped_invalid_fields")
+            return None
+        raw = get_field_content(note, src, "")
+        text = _spoken_text(raw)
+        if not text:
+            self._count_note(token, item_index, "skipped_empty")
+            return None
+        if spec["provider"] in _LOCAL_PROVIDERS and len(text) > MAX_TEXT:
             self._count_note(token, item_index, "failed_validation")
-            print(f"[AINotePro Audio] snapshot {nid}: {type(exc).__name__}")
-            self._advance(token)
-            return
+            return None
+        original = get_field_content(note, dst, "")
+        had_sound = bool(SOUND_RE.search(original))
+        if had_sound and not spec["replace"]:
+            self._count_note(token, item_index, "skipped_existing_audio")
+            return None
+        voice = _select_voice(spec["voices"])
+        if spec["provider"] in _LOCAL_PROVIDERS:
+            voice["base_url"] = spec["config"]["base_url"]
+        return (nid, raw, original, had_sound, text, voice)
 
+    def _start_synthesis_task(self, token, item_index, nid, spec, snapshot):
         def work():
             return create_provider("audio", spec["provider"], {}).generate(snapshot[4], snapshot[5])
 
         def done(data):
             if self._closing or token is not self._batch_token:
                 return
+            if spec["provider"] == "edge_tts":
+                self._next_edge_request_at = time.monotonic() + 0.5
             if not self._batch_collection_valid(token):
                 self._count_note(token, item_index, "cancelled")
                 self._stop_batch("Anki collection closed or changed; late audio was discarded.")
@@ -1645,6 +1636,8 @@ class TTSTab(QWidget):
         def failed(err):
             if self._closing or token is not self._batch_token:
                 return
+            if spec["provider"] == "edge_tts":
+                self._next_edge_request_at = time.monotonic() + 0.5
             if not self._batch_collection_valid(token):
                 self._count_note(token, item_index, "cancelled")
                 self._stop_batch("Anki collection closed or changed; batch stopped.")
@@ -1665,9 +1658,101 @@ class TTSTab(QWidget):
 
         _task(work, done, failed)
 
+    def _try_dispatch_edge(self, token, dispatch_gen, item_index, nid, spec, snapshot, *, initial=False):
+        if (
+            self._closing
+            or not self._running
+            or token is not self._batch_token
+            or dispatch_gen != self._edge_dispatch_gen
+        ):
+            return
+        if not initial and self._edge_pending_dispatch is None:
+            return
+        if not self._batch_collection_valid(token):
+            self._edge_pending_dispatch = None
+            self._count_note(token, item_index, "cancelled")
+            self._stop_batch("Anki collection closed or changed; batch stopped.")
+            self._finish(token)
+            return
+        if self._cancelled:
+            self._edge_pending_dispatch = None
+            self._count_note(token, item_index, "cancelled")
+            self._finish(token)
+            return
+
+        remaining = self._next_edge_request_at - time.monotonic()
+        if remaining > 0:
+            self._edge_pending_dispatch = (token, item_index)
+            delay_ms = max(1, int(math.ceil(remaining * 1000.0)))
+            QTimer.singleShot(
+                delay_ms,
+                lambda t=token, g=dispatch_gen, idx=item_index, n=nid, s=spec, snap=snapshot:
+                    self._try_dispatch_edge(t, g, idx, n, s, snap, initial=False),
+            )
+            return
+
+        self._edge_pending_dispatch = None
+        if not initial:
+            try:
+                snapshot = self._build_note_snapshot(token["col"], nid, spec, token, item_index)
+            except Exception as exc:
+                if not self._batch_collection_valid(token):
+                    self._count_note(token, item_index, "cancelled")
+                    self._stop_batch("Anki collection closed or changed; batch stopped.")
+                    self._finish(token)
+                    return
+                self._count_note(token, item_index, "failed_validation")
+                print(f"[AINotePro Audio] snapshot {nid}: {type(exc).__name__}")
+                self._advance(token)
+                return
+            if snapshot is None:
+                self._advance(token)
+                return
+        self._start_synthesis_task(token, item_index, nid, spec, snapshot)
+
+    def _next(self, token=None):
+        token = token or self._batch_token
+        if self._closing or token is not self._batch_token:
+            return
+        if not self._batch_collection_valid(token):
+            self._stop_batch("Anki collection closed or changed; batch stopped without further writes.")
+            self._finish(token)
+            return
+        if self._cancelled or self._cursor >= len(self._items):
+            self._finish(token)
+            return
+
+        col = token["col"]
+        item_index = self._cursor
+        nid = self._items[item_index]
+        self._cursor += 1
+        spec = self._snapshot
+        try:
+            snapshot = self._build_note_snapshot(col, nid, spec, token, item_index)
+        except Exception as exc:
+            if not self._batch_collection_valid(token):
+                self._count_note(token, item_index, "cancelled")
+                self._stop_batch("Anki collection closed or changed; batch stopped.")
+                self._finish(token)
+                return
+            self._count_note(token, item_index, "failed_validation")
+            print(f"[AINotePro Audio] snapshot {nid}: {type(exc).__name__}")
+            self._advance(token)
+            return
+        if snapshot is None:
+            self._advance(token)
+            return
+
+        if spec["provider"] == "edge_tts":
+            self._edge_dispatch_gen += 1
+            self._try_dispatch_edge(token, self._edge_dispatch_gen, item_index, nid, spec, snapshot, initial=True)
+            return
+        self._start_synthesis_task(token, item_index, nid, spec, snapshot)
+
     def _stop_batch(self, reason):
         """Stop dispatch without altering already committed notes."""
-        self._halt_reason = reason
+        if not self._halt_reason:
+            self._halt_reason = reason
         self._cancelled = True
         print(f"[AINotePro Audio] BATCH STOPPED: {reason}")
 
@@ -1676,7 +1761,7 @@ class TTSTab(QWidget):
         if self._closing or token is not self._batch_token:
             return
         col = token["col"]
-        nid, raw, original, old_tag, _text, _voice = snapshot
+        nid, raw, original, had_sound, _text, _voice = snapshot
         spec = self._snapshot
 
         counted = False
@@ -1704,11 +1789,7 @@ class TTSTab(QWidget):
             if src not in note or dst not in note or note[src] != raw or note[dst] != original:
                 record_once("conflict_skipped")
                 return
-            if old_tag:
-                if owned_tag(nid, dst, original, col.media.dir()) != old_tag:
-                    record_once("conflict_skipped")
-                    return
-            elif SOUND_RE.search(original):
+            if not spec["replace"] and SOUND_RE.search(original):
                 record_once("conflict_skipped")
                 return
 
@@ -1758,8 +1839,16 @@ class TTSTab(QWidget):
                     return
 
                 tag = f"[sound:{filename}]"
-                content = (original.replace(old_tag, tag, 1)
-                           if old_tag else (original + " " + tag).strip())
+                if had_sound:
+                    remainder = SOUND_RE.sub("", original)
+                    if remainder == "":
+                        content = tag
+                    elif remainder[-1].isspace():
+                        content = remainder + tag
+                    else:
+                        content = remainder + " " + tag
+                else:
+                    content = (original + " " + tag).strip()
                 note[dst] = content
                 update_error = None
                 attempted_note_update = True
@@ -1797,6 +1886,7 @@ class TTSTab(QWidget):
                     return
 
                 confirmed_persisted = True
+                record_once("success")
                 undo_error = None
                 if self._batch_collection_valid(token):
                     try:
@@ -1805,30 +1895,14 @@ class TTSTab(QWidget):
                         undo_error = exc
                         self._stop_batch(
                             f"Undo grouping failed after note {nid} was written: {exc}; "
-                            "no further notes will be submitted"
+                            "inspect the note manually and no further notes will be submitted"
                         )
                 else:
                     undo_error = RuntimeError("Collection invalidated before undo merge")
                     self._stop_batch(
                         f"Collection invalidated after note {nid} was written; "
-                        "no further notes will be submitted"
+                        "inspect the note manually and no further notes will be submitted"
                     )
-
-                if not self._batch_collection_valid(token):
-                    record_once("generated_unmanaged")
-                    self._stop_batch(
-                        f"Collection invalidated after note {nid} was written; "
-                        "provenance was not updated"
-                    )
-                    return
-
-                try:
-                    record(nid, dst, filename, data, spec["provider"])
-                except Exception as exc:
-                    record_once("generated_unmanaged")
-                    print(f"[AINotePro Audio] provenance unavailable note={nid}: {exc}")
-                else:
-                    record_once("success")
 
                 if update_error:
                     print(f"[AINotePro Audio] note={nid} persisted despite update exception: {update_error}")
@@ -1841,7 +1915,7 @@ class TTSTab(QWidget):
         except Exception as exc:
             if not counted:
                 if confirmed_persisted:
-                    record_once("generated_unmanaged")
+                    record_once("success")
                 elif attempted_note_update:
                     record_once("commit_unverified")
                 else:
@@ -1858,14 +1932,15 @@ class TTSTab(QWidget):
             self._stop_batch("Anki collection closed or changed; batch stopped.")
             self._finish(token)
             return
-        delay = 500 if self._snapshot["provider"] == "edge_tts" else 0
-        QTimer.singleShot(delay, lambda t=token: self._next(t))
+        QTimer.singleShot(0, lambda t=token: self._next(t))
 
     def _finish(self, token=None):
         if not self._running or self._closing:
             return
         if token is not None and token is not self._batch_token:
             return
+        self._edge_pending_dispatch = None
+        self._edge_dispatch_gen += 1
         if self._cancelled:
             if token is not None:
                 for idx in range(self._cursor, len(self._items)):

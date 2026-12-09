@@ -161,9 +161,17 @@ class LocalGradioTransportTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-    def test_kokoro_still_rejects_mismatched_dual_outputs(self):
+    def test_kokoro_ignores_second_output_and_downloads_only_first(self):
         mp3_a = _valid_mp3(extra_bytes=1)
-        mp3_b = _valid_mp3(extra_bytes=20)
+        hits = []
+        second_payloads = [
+            {"url": "/gradio_api/file=/tmp/b.mp3"},
+            None,
+            "",
+            "https://untrusted.example/other.mp3",
+            12345,
+        ]
+        current = {"idx": 0}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -177,10 +185,11 @@ class LocalGradioTransportTests(unittest.TestCase):
                 self.wfile.write(body)
 
             def do_GET(self):
+                hits.append(self.path)
                 if self.path.startswith("/gradio_api/call/synthesize/evt1"):
                     payload = [
                         {"url": "/gradio_api/file=/tmp/a.mp3"},
-                        {"url": "/gradio_api/file=/tmp/b.mp3"},
+                        second_payloads[current["idx"]],
                         "Done",
                     ]
                     self.send_response(200)
@@ -192,15 +201,17 @@ class LocalGradioTransportTests(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(mp3_a)
                 else:
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(len(mp3_b)))
-                    self.end_headers()
-                    self.wfile.write(mp3_b)
+                    raise AssertionError(f"Unexpected request to second output: {self.path}")
 
         server, base = _start_server(Handler)
         try:
-            with self.assertRaisesRegex(KokoroValidationError, "differ"):
-                KokoroGradioProvider().generate("Hello", {"base_url": base, "voice": "af_heart", "speed": 1.0})
+            for idx in range(len(second_payloads)):
+                current["idx"] = idx
+                hits.clear()
+                data = KokoroGradioProvider().generate("Hello", {"base_url": base, "voice": "af_heart", "speed": 1.0})
+                self.assertEqual(data, mp3_a)
+                file_hits = [p for p in hits if p.startswith("/gradio_api/file=")]
+                self.assertEqual(file_hits, ["/gradio_api/file=/tmp/a.mp3"])
         finally:
             server.shutdown()
             server.server_close()
@@ -332,7 +343,7 @@ class LocalGradioTransportTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-    def test_t02b_probe_and_kokoro_second_download_share_single_deadline_and_cleanup(self):
+    def test_t02b_probe_and_kokoro_download_share_single_deadline_and_cleanup(self):
         mp3 = _valid_mp3()
 
         class SlowSharedHandler(http.server.BaseHTTPRequestHandler):
@@ -363,19 +374,13 @@ class LocalGradioTransportTests(unittest.TestCase):
                 elif self.path.startswith("/gradio_api/call/synthesize/k_slow"):
                     payload = [
                         {"url": "/gradio_api/file=/tmp/first.mp3"},
-                        {"url": "/gradio_api/file=/tmp/second.mp3"},
+                        None,
                         "ok",
                     ]
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(f"event: complete\ndata: {json.dumps(payload)}\n\n".encode())
                 elif self.path.endswith("first.mp3"):
-                    time.sleep(0.12)
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(len(mp3)))
-                    self.end_headers()
-                    self.wfile.write(mp3)
-                elif self.path.endswith("second.mp3"):
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(mp3)))
                     self.end_headers()

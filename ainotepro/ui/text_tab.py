@@ -56,6 +56,7 @@ PROMPT_DIR = os.path.join(USER_FILES_DIR, "gen_text")
 PROMPT_FILE = os.path.join(PROMPT_DIR, "prompt.json")
 _GITHUB_SYNC_WORKERS = set()  # Keep QThreads alive until finished.
 _SCHEMA_CHECK_WORKERS = set()
+_PROVIDER_ACTION_WORKERS = set()
 _ADVANCED_THREADS = set()  # Worker/thread survive destruction of TextTab.
 USER_CONFIG_FILE = CONFIG_FILE
 DEFAULT_PROMPTS = {
@@ -467,6 +468,104 @@ class GenerationWorker(QObject):
         self.params = params
         self.gate = params["gate"]
 
+    def _load_local_image(self, spec):
+        """Read and Base64-encode one local media image on demand inside the worker."""
+        import base64
+        import errno
+        import mimetypes
+        import os
+        import stat
+
+        raw_root = spec.get("media_root") or ""
+        candidate_path = spec.get("candidate_path") or ""
+        if not raw_root or not candidate_path or "\x00" in raw_root or "\x00" in candidate_path:
+            return None, "Refusing to read an invalid image path"
+
+        media_root = os.path.realpath(raw_root)
+        real_path = os.path.realpath(candidate_path)
+        try:
+            in_media_root = os.path.commonpath([media_root, real_path]) == media_root and real_path != media_root
+        except ValueError:
+            in_media_root = False
+        if not in_media_root:
+            return None, "Refusing to read an image outside the Anki media folder"
+
+        # Reject symlinks/reparse points on the target or relative path inside media_root.
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        try:
+            abs_candidate = os.path.abspath(candidate_path)
+            if os.path.commonpath([media_root, abs_candidate]) == media_root:
+                cur = media_root
+                rel = os.path.relpath(abs_candidate, media_root)
+                for part in rel.split(os.sep):
+                    if not part or part == ".":
+                        continue
+                    cur = os.path.join(cur, part)
+                    st = os.lstat(cur)
+                    if stat.S_ISLNK(st.st_mode) or (
+                        reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag)
+                    ):
+                        return None, "Refusing to read an image through an unsafe symbolic link or reparse point"
+            st_leaf = os.lstat(candidate_path)
+            if stat.S_ISLNK(st_leaf.st_mode) or (
+                reparse_flag and (getattr(st_leaf, "st_file_attributes", 0) & reparse_flag)
+            ):
+                return None, "Refusing to read an image through an unsafe symbolic link or reparse point"
+        except FileNotFoundError:
+            return None, "Image file not found"
+        except PermissionError:
+            return None, "Permission denied while inspecting image path"
+        except OSError:
+            return None, "Failed to verify image path"
+
+        target_path = real_path
+        try:
+            if os.name == "posix":
+                flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                fd = os.open(target_path, flags)
+                stream = None
+                try:
+                    stream = os.fdopen(fd, "rb")
+                except Exception:
+                    os.close(fd)
+                    raise
+                with stream:
+                    fst = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(fst.st_mode):
+                        return None, "Refusing to read a non-regular image file"
+                    raw_bytes = stream.read()
+            else:
+                lst = os.lstat(target_path)
+                if stat.S_ISLNK(lst.st_mode) or (
+                    reparse_flag and (getattr(lst, "st_file_attributes", 0) & reparse_flag)
+                ):
+                    return None, "Refusing to read an image through an unsafe symbolic link or reparse point"
+                if not stat.S_ISREG(lst.st_mode):
+                    return None, "Refusing to read a non-regular image file"
+                with open(target_path, "rb") as stream:
+                    fst = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(fst.st_mode):
+                        return None, "Refusing to read a non-regular image file"
+                    raw_bytes = stream.read()
+        except FileNotFoundError:
+            return None, "Image file not found"
+        except PermissionError:
+            return None, "Permission denied while reading image file"
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return None, "Refusing to read an image through an unsafe symbolic link or reparse point"
+            return None, "Failed to read local image file"
+
+        try:
+            base64_image = base64.b64encode(raw_bytes).decode("utf-8")
+            raw_bytes = None
+            mime_type, _ = mimetypes.guess_type(target_path)
+            if not mime_type:
+                mime_type = "image/png"
+            return f"data:{mime_type};base64,{base64_image}", None
+        except Exception:
+            return None, "Failed to encode image as Base64"
+
     def run(self):
         """The main workhorse method that runs in the background."""
         try:
@@ -490,10 +589,19 @@ class GenerationWorker(QObject):
                 started = {"value": False}
                 cfg["_request_register"] = lambda: started.__setitem__("value", True)
                 fatal_request_error = False
+                image_data = None
                 try:
                     if ocr:
                         image_ref, prompt = payload
-                        response = provider.generate_image_response(image_ref, prompt, cfg)
+                        if isinstance(image_ref, dict) and image_ref.get("kind") == "local_media_image":
+                            image_data, load_error = self._load_local_image(image_ref)
+                            if load_error or not image_data:
+                                raise ValueError(load_error or "Failed to read local image file")
+                            if self.gate.is_set():
+                                break
+                            response = provider.generate_image_response(image_data, prompt, cfg)
+                        else:
+                            response = provider.generate_image_response(image_ref, prompt, cfg)
                         result = (_easy_schema_content(response.content) if cfg.get("json_schema_enabled")
                                   else clean_html_output(remove_think_tags(response.content)))
                     else:
@@ -510,7 +618,14 @@ class GenerationWorker(QObject):
                         break
                     fatal_request_error = getattr(exc, "category", "") in {"vision-unsupported", "schema-unsupported", "auth", "invalid-model-or-endpoint", "request-limit", "invalid-request"}
                     detail = getattr(exc, "safe_summary", None)
-                    result = f"[Error] {detail}" if isinstance(detail, str) else "[Error] Generation failed; see terminal diagnostics."
+                    if isinstance(detail, str):
+                        result = f"[Error] {detail}"
+                    elif ocr and getattr(exc, "category", None) is None and str(exc):
+                        result = f"[Error] {str(exc)}"
+                    else:
+                        result = "[Error] Generation failed; see terminal diagnostics."
+                finally:
+                    image_data = None
                 # A cancel after this request started may not discard it.
                 completed += 1
                 self.resultReady.emit((nid, dst, result))
@@ -541,6 +656,10 @@ class TextTab(QWidget):
         self._active_model = ""
         self._reasoning_by_model: Dict[str, str] = {}
         self._schema_check_serial = 0
+        self._provider_action_active = False
+        self._provider_action_serial = 0
+        self._provider_action_task = None
+        self._provider_action_gate = None
         self._loading_provider = False
         self._provider_switching = False
         self._shown_chat_endpoint = ""
@@ -558,7 +677,7 @@ class TextTab(QWidget):
         self._generation_success_count = 0
         self._generation_failure_count = 0
         self._generation_failures: list[str] = []
-        self._field_mode = str(self.cfg.get_all().get("text", {}).get("field_mode", "easy"))
+        self._field_mode = str(self.cfg.get_text_setting("field_mode", "easy"))
         if self._field_mode not in ("easy", "advanced"):
             self._field_mode = "easy"
         self._easy_field_selection: tuple[str, str] = ("", "")
@@ -655,7 +774,7 @@ class TextTab(QWidget):
             for key, (label, preset_group, *_rest) in PROVIDER_PRESETS.items():
                 if preset_group == group:
                     self.service_combo.addItem(label, key)
-        saved_provider = self.cfg.get_all().get("text", {}).get("provider", "openai")
+        saved_provider = self.cfg.get_text_setting("provider", "openai")
         saved_idx = self.service_combo.findData(str(saved_provider))
         if saved_idx < 0:
             saved_idx = self.service_combo.findData("openai")
@@ -859,7 +978,7 @@ class TextTab(QWidget):
         self.batch_size_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         for size in range(1, 11):
             self.batch_size_combo.addItem(str(size), size)
-        raw_size = self.cfg.get_all().get("text", {}).get("advanced_batch_size", 1)
+        raw_size = self.cfg.get_text_setting("advanced_batch_size", 1)
         self._saved_batch_size = raw_size if type(raw_size) is int and 1 <= raw_size <= 99 else 1
         self.batch_size_combo.setCurrentText(str(self._saved_batch_size))
         # Do not truncate pasted 100 to valid 10; QIntValidator rejects it.
@@ -1781,7 +1900,7 @@ class TextTab(QWidget):
         parsed = urlparse(value.strip())
         return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
-    def _current_provider_config(self, provider_key: Optional[str] = None) -> Dict[str, Any]:
+    def _form_provider_config(self, provider_key: Optional[str] = None) -> Dict[str, Any]:
         model = self.model_combo.currentText().strip()
         if model:
             self._reasoning_by_model[model] = self.reasoning_combo.currentData() or "default"
@@ -1799,7 +1918,6 @@ class TextTab(QWidget):
             "temperature": self._temperature_value(),
             "reasoning_by_model": dict(self._reasoning_by_model),
             "provider_key": key,
-            "debug_logging": bool(self.cfg.get_all().get("text", {}).get("debug_logging", False)),
         }
         if key in {"llama_cpp", "vllm"}:
             server = self._local_server_address(displayed_chat)
@@ -1808,7 +1926,11 @@ class TextTab(QWidget):
             config["base_url"] = self._local_server_address(displayed_chat)
         elif self._stored_chat_endpoint or displayed_chat != self._shown_chat_endpoint:
             config["chat_endpoint"] = displayed_chat
-        state, _state_key = self.cfg.schema_model_state(key, config, model)
+        return config
+
+    def _current_provider_config(self, provider_key: Optional[str] = None) -> Dict[str, Any]:
+        config = self._form_provider_config(provider_key=provider_key)
+        state, _state_key = self.cfg.schema_model_state(config["provider_key"], config, config["model"])
         self._schema_config_unavailable = False
         config["json_schema_enabled"] = bool(state.get("enabled") and state.get("verified"))
         return config
@@ -1825,7 +1947,8 @@ class TextTab(QWidget):
         if not pv:
             return True
         try:
-            config = self._current_provider_config(provider_key=pv)
+            form_fn = getattr(self, "_form_provider_config", None)
+            config = form_fn(provider_key=pv) if callable(form_fn) else self._current_provider_config(provider_key=pv)
             config.pop("provider_key", None)
             if self.cfg.set_provider_config("text", pv, config):
                 diagnostic_call(print, f"[AINotePro] Saved settings for Text/{pv}")
@@ -1840,11 +1963,15 @@ class TextTab(QWidget):
         new_model = self.model_combo.currentText().strip()
         if self._active_model != new_model:
             self._stop_schema_probe()
-            if getattr(self, "_schema_probe_active", False):
-                self._set_provider_controls_busy(False)
-            self._schema_check_serial += 1
+            was_schema_active = getattr(self, "_schema_probe_active", False)
+            self._schema_check_serial = getattr(self, "_schema_check_serial", 0) + 1
             self._schema_probe_active = False
+            if was_schema_active:
+                self._set_provider_controls_busy(False)
             self.json_schema_checkbox.setEnabled(True)
+            invalidate_pa = getattr(self, "_invalidate_provider_action", None)
+            if callable(invalidate_pa):
+                invalidate_pa()
         if self._active_model and self._active_model != new_model:
             self._reasoning_by_model[self._active_model] = self.reasoning_combo.currentData() or "default"
         self._active_model = new_model
@@ -1856,7 +1983,9 @@ class TextTab(QWidget):
         finally:
             self._loading_provider = False
         try:
-            state, _key = self.cfg.schema_model_state(self._service_map(), self._current_provider_config(), new_model)
+            form_fn = getattr(self, "_form_provider_config", None)
+            form_cfg = form_fn() if callable(form_fn) else self._current_provider_config()
+            state, _key = self.cfg.schema_model_state(self._service_map(), form_cfg, new_model)
         except Exception:
             self._schema_config_unavailable = True
             self.json_schema_checkbox.blockSignals(True)
@@ -1877,8 +2006,16 @@ class TextTab(QWidget):
     def _json_schema_toggled(self, enabled: bool) -> None:
         if self._loading_provider:
             return
+        if getattr(self, "_provider_action_active", False):
+            self.json_schema_checkbox.blockSignals(True)
+            self.json_schema_checkbox.setChecked(not enabled)
+            self.json_schema_checkbox.blockSignals(False)
+            showWarning("Wait for the current provider request to finish.")
+            return
         try:
-            cfg = self._current_provider_config(); provider_key = self._service_map(); model = cfg.get("model", "")
+            form_fn = getattr(self, "_form_provider_config", None)
+            cfg = form_fn() if callable(form_fn) else self._current_provider_config()
+            provider_key = self._service_map(); model = cfg.get("model", "")
         except Exception:
             self._schema_config_unavailable = True
             self.json_schema_checkbox.blockSignals(True)
@@ -1915,6 +2052,9 @@ class TextTab(QWidget):
         probe_gate = self._schema_probe_gate
         self._schema_probe_active = True
         self._set_provider_controls_busy(True)
+        read_debug = getattr(getattr(self, "cfg", None), "read_debug_logging", None)
+        if callable(read_debug):
+            cfg = {**cfg, "_debug_logging": bool(read_debug())}
         token = "schema_test_" + uuid.uuid4().hex
         schema = {"type": "object", "properties": {"value": {"type": "string", "enum": [token]}}, "required": ["value"], "additionalProperties": False}
         def check():
@@ -1957,13 +2097,16 @@ class TextTab(QWidget):
                                 "network-error": "The network request failed.", "probe-start-failed": "The capability check could not start."}
                     showWarning(messages.get(value, "The model request failed.") + " JSON Schema remains Off.")
                     return
-                latest = self._current_provider_config()
+                form_fn = getattr(self, "_form_provider_config", None)
+                latest = form_fn() if callable(form_fn) else self._current_provider_config()
                 if self._service_map() != provider_key or latest.get("model") != model: return
                 self.cfg.confirm_schema_model_state(provider_key, latest, model, identity, generation)
                 self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(True); self.json_schema_checkbox.blockSignals(False)
             except Exception:
                 try:
-                    state, _ = self.cfg.schema_model_state(provider_key, self._current_provider_config(), model)
+                    form_fn = getattr(self, "_form_provider_config", None)
+                    err_cfg = form_fn() if callable(form_fn) else self._current_provider_config()
+                    state, _ = self.cfg.schema_model_state(provider_key, err_cfg, model)
                     self.json_schema_checkbox.blockSignals(True)
                     self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
                     self.json_schema_checkbox.blockSignals(False)
@@ -1993,11 +2136,15 @@ class TextTab(QWidget):
         previous = self._active_provider
         if previous is not None and previous != pv:
             self._stop_schema_probe()
-            if getattr(self, "_schema_probe_active", False):
-                self._set_provider_controls_busy(False)
-            self._schema_check_serial += 1
+            was_schema_active = getattr(self, "_schema_probe_active", False)
+            self._schema_check_serial = getattr(self, "_schema_check_serial", 0) + 1
             self._schema_probe_active = False
+            if was_schema_active:
+                self._set_provider_controls_busy(False)
             self.json_schema_checkbox.setEnabled(True)
+            invalidate_pa = getattr(self, "_invalidate_provider_action", None)
+            if callable(invalidate_pa):
+                invalidate_pa()
         if not pv:
             showWarning("The selected provider no longer exists.")
             return
@@ -2033,7 +2180,9 @@ class TextTab(QWidget):
             mode = self._reasoning_by_model.get(self._active_model, "default")
             index = self.reasoning_combo.findData(mode)
             self.reasoning_combo.setCurrentIndex(index if index >= 0 else self.reasoning_combo.findData("default"))
-            state, _key = self.cfg.schema_model_state(pv, self._current_provider_config(pv), self._active_model)
+            form_fn = getattr(self, "_form_provider_config", None)
+            schema_cfg = form_fn(pv) if callable(form_fn) else self._current_provider_config(pv)
+            state, _key = self.cfg.schema_model_state(pv, schema_cfg, self._active_model)
             self.json_schema_checkbox.blockSignals(True)
             self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
             self.json_schema_checkbox.blockSignals(False)
@@ -2088,11 +2237,15 @@ class TextTab(QWidget):
     def _endpoint_edited(self) -> None:
         if not self._loading_provider:
             self._stop_schema_probe()
-            if getattr(self, "_schema_probe_active", False):
-                self._set_provider_controls_busy(False)
-            self._schema_check_serial += 1
+            was_schema_active = getattr(self, "_schema_probe_active", False)
+            self._schema_check_serial = getattr(self, "_schema_check_serial", 0) + 1
             self._schema_probe_active = False
+            if was_schema_active:
+                self._set_provider_controls_busy(False)
             self.json_schema_checkbox.setEnabled(True)
+            invalidate_pa = getattr(self, "_invalidate_provider_action", None)
+            if callable(invalidate_pa):
+                invalidate_pa()
             saved = self._save_current_provider_config()
             pv = self._service_map()
             try:
@@ -2144,60 +2297,198 @@ class TextTab(QWidget):
         # Advanced hides OCR without discarding the Easy checkbox selection.
         self.image_checkbox.setEnabled(getattr(self, "_field_mode", "easy") == "easy")
 
+    def _invalidate_provider_action(self) -> None:
+        self._provider_action_serial = getattr(self, "_provider_action_serial", 0) + 1
+        gate = getattr(self, "_provider_action_gate", None)
+        if gate is not None:
+            gate.set()
+        self._provider_action_gate = None
+        self._provider_action_task = None
+        if getattr(self, "_provider_action_active", False):
+            self._provider_action_active = False
+            self._set_provider_controls_busy(False)
+
     def _refresh_models(self) -> None:
+        if getattr(self, "_advanced_closing", False):
+            showWarning("This window is no longer connected to an active collection.")
+            return
+        if (getattr(self, "_generation_active", False)
+                or getattr(self, "_advanced_active", False)
+                or getattr(self, "_schema_probe_active", False)
+                or getattr(self, "_provider_action_active", False)):
+            showWarning("Wait for the current request to finish before refreshing models.")
+            return
         # Commit a manually entered model before replacing the combo's items.
         if not self._model_selection_changed():
             return
         st = "text"; pv = self._service_map()
-        cfg = self._current_provider_config()
+        form_fn = getattr(self, "_form_provider_config", None)
+        cfg = dict(form_fn() if callable(form_fn) else self._current_provider_config())
         if not pv:
             showWarning("Select a provider before refreshing models."); return
-        print(f"[AINotePro] Refresh models clicked. service={pv}")
+        diagnostic_call(print, f"[AINotePro] Refresh models clicked. service={pv}")
         if pv in NO_MODELS_ENDPOINT_PROVIDERS:
             showWarning("This provider does not expose a compatible model list; enter the model manually.")
             return
         if not (cfg.get("chat_endpoint") or cfg.get("base_url")):
             showWarning("Configure a Chat Endpoint or server address before refreshing models.")
             return
-        provider = create_provider(st, pv, cfg)
-        try:
-            models = provider.list_models(cfg) or []
-            print(f"[AINotePro] Refresh fetched {len(models)} models.")
+
+        self._provider_action_serial = getattr(self, "_provider_action_serial", 0) + 1
+        serial = self._provider_action_serial
+        self._provider_action_gate = None
+        self._provider_action_active = True
+        set_busy = getattr(self, "_set_provider_controls_busy", None)
+        if callable(set_busy):
+            set_busy(True)
+
+        def work():
+            return create_provider(st, pv, dict(cfg)).list_models(dict(cfg)) or []
+
+        task = AsyncTask(work)
+        self._provider_action_task = task
+        _PROVIDER_ACTION_WORKERS.add(task)
+        task.finished.connect(lambda t=task: _PROVIDER_ACTION_WORKERS.discard(t))
+
+        def okay(models):
+            if serial != getattr(self, "_provider_action_serial", 0) or getattr(self, "_advanced_closing", False):
+                return
+            self._provider_action_active = False
+            self._provider_action_gate = None
+            self._provider_action_task = None
+            models = models or []
+            diagnostic_call(print, f"[AINotePro] Refresh fetched {len(models)} models.")
             if models:
                 cur = self.model_combo.currentText()
-                self.model_combo.clear(); self.model_combo.addItems(models)
-                if cur:
-                    i = self.model_combo.findText(cur)
-                    if i >= 0: self.model_combo.setCurrentIndex(i)
-                    else: self.model_combo.setEditText(cur)
+                prev_loading = getattr(self, "_loading_provider", False)
+                self._loading_provider = True
+                try:
+                    self.model_combo.clear()
+                    self.model_combo.addItems(models)
+                    if cur:
+                        i = self.model_combo.findText(cur)
+                        if i >= 0:
+                            self.model_combo.setCurrentIndex(i)
+                        else:
+                            self.model_combo.setEditText(cur)
+                finally:
+                    self._loading_provider = prev_loading
             if not models:
                 showWarning("The Models Endpoint returned no models. Your manual Model was kept.")
             self._save_current_provider_config()
-        except ValueError:
-            print("[AINotePro] Refresh models URL is ambiguous; use manual model ID.")
-            showWarning("Cannot safely derive Models from this Chat Endpoint; enter the model manually.")
+            if callable(set_busy):
+                set_busy(False)
+
+        def failed(err_text):
+            if serial != getattr(self, "_provider_action_serial", 0) or getattr(self, "_advanced_closing", False):
+                return
+            self._provider_action_active = False
+            self._provider_action_gate = None
+            self._provider_action_task = None
+            if callable(set_busy):
+                set_busy(False)
+            msg = str(err_text or "")
+            if "Cannot safely derive Models" in msg or "enter the model manually" in msg:
+                diagnostic_call(print, "[AINotePro] Refresh models URL is ambiguous; use manual model ID.")
+                showWarning("Cannot safely derive Models from this Chat Endpoint; enter the model manually.")
+            else:
+                diagnostic_call(print, "[AINotePro] Refresh models failed; see terminal diagnostics.")
+                showWarning("Failed to fetch models; see terminal diagnostics.")
+
+        task.finished_ok.connect(okay)
+        task.failed.connect(failed)
+        try:
+            task.start()
         except Exception:
-            print("[AINotePro] Refresh models failed; see terminal diagnostics.")
+            _PROVIDER_ACTION_WORKERS.discard(task)
+            self._provider_action_serial += 1
+            self._provider_action_active = False
+            self._provider_action_gate = None
+            self._provider_action_task = None
+            if callable(set_busy):
+                set_busy(False)
             showWarning("Failed to fetch models; see terminal diagnostics.")
 
     def _test_model(self) -> None:
+        if getattr(self, "_advanced_closing", False):
+            showWarning("This window is no longer connected to an active collection.")
+            return
+        if (getattr(self, "_generation_active", False)
+                or getattr(self, "_advanced_active", False)
+                or getattr(self, "_schema_probe_active", False)
+                or getattr(self, "_provider_action_active", False)):
+            showWarning("Wait for the current request to finish before checking the model.")
+            return
         # Test the exact request settings, including the reasoning override.
         if not self._model_selection_changed():
             return
-        cfg = self._current_provider_config()
+        form_fn = getattr(self, "_form_provider_config", None)
+        cfg = dict(form_fn() if callable(form_fn) else self._current_provider_config())
         if not self._service_map():
             showWarning("Select a provider before checking."); return
-        _base_url, model, _temp = cfg.get("chat_endpoint") or cfg["base_url"], cfg["model"], cfg["temperature"]
+        model = cfg["model"]
         st = "text"; pv = self._service_map()
+        read_debug = getattr(getattr(self, "cfg", None), "read_debug_logging", None)
+        if callable(read_debug):
+            cfg["_debug_logging"] = bool(read_debug())
+        gate = BatchRequestGate()
+        cfg["_request_gate"] = gate
+
+        self._provider_action_serial = getattr(self, "_provider_action_serial", 0) + 1
+        serial = self._provider_action_serial
+        self._provider_action_gate = gate
+        self._provider_action_active = True
+        set_busy = getattr(self, "_set_provider_controls_busy", None)
+        if callable(set_busy):
+            set_busy(True)
+
         diagnostic_call(print, f"[AINotePro] Check clicked. service={pv}, model={model}")
-        provider = create_provider(st, pv, cfg)
-        try:
-            content = provider.generate("hello", cfg)
-            diagnostic_call(print, "[AINotePro] Check OK. Got response length:", len(content or ""))
+
+        def work():
+            return create_provider(st, pv, dict(cfg)).generate("hello", dict(cfg))
+
+        task = AsyncTask(work)
+        self._provider_action_task = task
+        _PROVIDER_ACTION_WORKERS.add(task)
+        task.finished.connect(lambda t=task: _PROVIDER_ACTION_WORKERS.discard(t))
+
+        def okay(content):
+            if serial != getattr(self, "_provider_action_serial", 0) or getattr(self, "_advanced_closing", False):
+                return
+            self._provider_action_active = False
+            self._provider_action_gate = None
+            self._provider_action_task = None
+            text = content or ""
+            diagnostic_call(print, "[AINotePro] Check OK. Got response length:", len(text))
             self._save_current_provider_config()
-            showInfo(f"Test result:\n{content[:200]}")
-        except Exception:
+            if callable(set_busy):
+                set_busy(False)
+            showInfo(f"Test result:\n{text[:200]}")
+
+        def failed(_message):
+            if serial != getattr(self, "_provider_action_serial", 0) or getattr(self, "_advanced_closing", False):
+                return
+            self._provider_action_active = False
+            self._provider_action_gate = None
+            self._provider_action_task = None
+            if callable(set_busy):
+                set_busy(False)
             diagnostic_call(print, "[AINotePro] Check failed; see terminal diagnostics.")
+            showWarning("Test failed; see terminal diagnostics.")
+
+        task.finished_ok.connect(okay)
+        task.failed.connect(failed)
+        try:
+            task.start()
+        except Exception:
+            _PROVIDER_ACTION_WORKERS.discard(task)
+            self._provider_action_serial += 1
+            gate.set()
+            self._provider_action_gate = None
+            self._provider_action_task = None
+            self._provider_action_active = False
+            if callable(set_busy):
+                set_busy(False)
             showWarning("Test failed; see terminal diagnostics.")
 
     # Public slot called by parent dialog
@@ -2224,8 +2515,14 @@ class TextTab(QWidget):
         if getattr(self, "_schema_probe_active", False):
             showWarning("Wait for the JSON Schema capability check to finish.")
             return
+        if getattr(self, "_provider_action_active", False):
+            showWarning("Wait for the current provider request to finish.")
+            return
         if self._advanced_active:
             showWarning("Advanced generation is already running.")
+            return
+        if getattr(self, "_provider_action_active", False):
+            showWarning("Wait for the current provider request to finish.")
             return
         if self._field_mode == "advanced":
             self._start_advanced_generation()
@@ -2263,6 +2560,9 @@ class TextTab(QWidget):
         if request_cfg.get("json_schema_enabled"):
             request_cfg["json_schema"] = {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"], "additionalProperties": False}
             prompt_tpl += "\nReturn only a JSON object with exactly one string field named content."
+        read_debug = getattr(getattr(self, "cfg", None), "read_debug_logging", None)
+        if callable(read_debug):
+            request_cfg["_debug_logging"] = bool(read_debug())
         pv = self._service_map()
         if not pv or not self._valid_endpoint(request_cfg.get("chat_endpoint") or request_cfg.get("base_url", ""), required=True) or not model:
             showWarning("Provider Chat Endpoint and Model are required."); return
@@ -2273,19 +2573,27 @@ class TextTab(QWidget):
         # Prepare OCR inputs on the main thread, then use the same background
         # sequential worker and request gate as normal Easy generation.
         if self.image_checkbox and self.image_checkbox.isChecked():
+            import os
             items = []
-            for nid in note_ids:
-                note = mw.col.get_note(nid)
-                if src not in note:
-                    preparation_failures.append(f"Note {nid}: source field is missing")
-                    continue
-                src_text = (note[src] or "").strip()
-                image_ref, image_error = self._extract_image_reference(src_text)
-                if image_ref:
-                    prompt = prompt_tpl.replace("{Source Field}", self._html_to_prompt_text(src_text)).replace("{Source}", self._html_to_prompt_text(src_text))
-                    items.append((nid, (image_ref, prompt)))
-                else:
-                    preparation_failures.append(f"Note {nid}: {image_error or 'No image found in source field'}")
+            media_obj = getattr(mw.col, "media", None)
+            media_dir_fn = getattr(media_obj, "dir", None)
+            self._frozen_ocr_media_root = os.path.realpath(media_dir_fn()) if callable(media_dir_fn) else None
+            try:
+                for nid in note_ids:
+                    note = mw.col.get_note(nid)
+                    if src not in note:
+                        preparation_failures.append(f"Note {nid}: source field is missing")
+                        continue
+                    src_text = (note[src] or "").strip()
+                    image_ref, image_error = self._extract_image_reference(src_text)
+                    if image_ref:
+                        prompt_text = self._html_to_prompt_text(src_text)
+                        prompt = prompt_tpl.replace("{Source Field}", prompt_text).replace("{Source}", prompt_text)
+                        items.append((nid, (image_ref, prompt)))
+                    else:
+                        preparation_failures.append(f"Note {nid}: {image_error or 'No image found in source field'}")
+            finally:
+                self._frozen_ocr_media_root = None
             generation_mode = "ocr"
         else:
             items: list[tuple[int, str]] = []
@@ -2396,6 +2704,9 @@ class TextTab(QWidget):
         if self._advanced_active:
             showWarning("Advanced generation is already running.")
             return
+        if getattr(self, "_provider_action_active", False):
+            showWarning("Wait for the current provider request to finish.")
+            return
         note_ids = list(dict.fromkeys(self._selected_note_ids()))
         if not note_ids:
             showWarning("No notes selected.")
@@ -2474,6 +2785,9 @@ class TextTab(QWidget):
             return
         request_cfg["preserve_output"] = True
         request_cfg["json_schema_enabled"] = bool(request_cfg.get("json_schema_enabled", False))
+        read_debug = getattr(getattr(self, "cfg", None), "read_debug_logging", None)
+        if callable(read_debug):
+            request_cfg["_debug_logging"] = bool(read_debug())
         self._advanced_provider_key = self._service_map()
         self._advanced_provider_config = dict(request_cfg)
         self._advanced_cancel = BatchRequestGate()
@@ -2537,6 +2851,9 @@ class TextTab(QWidget):
         self._advanced_cancel.set()
         self._advanced_write_safety.set()
         self._stop_schema_probe()
+        invalidate_pa = getattr(self, "_invalidate_provider_action", None)
+        if callable(invalidate_pa):
+            invalidate_pa()
         gate = getattr(self, "_generation_gate", None)
         if gate is not None:
             gate.set()
@@ -2612,9 +2929,6 @@ class TextTab(QWidget):
                    self.github_settings_button)
         for widget in widgets:
             widget.setEnabled(not busy)
-        generate = getattr(self.window(), "generate_button", None)
-        if generate is not None:
-            generate.setEnabled(not busy)
         self._set_provider_controls_busy(busy)
         if not busy:
             self._update_invalid_field_resolver()
@@ -2624,6 +2938,19 @@ class TextTab(QWidget):
                 button.setEnabled(not self._github_busy)
 
     def _set_provider_controls_busy(self, busy: bool) -> None:
+        if not busy:
+            if getattr(self, "_advanced_closing", False):
+                return
+            if any(
+                getattr(self, attr, False)
+                for attr in (
+                    "_generation_active",
+                    "_advanced_active",
+                    "_schema_probe_active",
+                    "_provider_action_active",
+                )
+            ):
+                return
         widgets = (self.service_combo, self.base_url_edit, self.api_key_edit,
                    self.model_combo, self.temperature_edit, self.reasoning_combo,
                    self.refresh_button, self.test_button)
@@ -2746,21 +3073,24 @@ class TextTab(QWidget):
         text = re.sub(r"\s+", " ", text).strip()
         return text
 
-    def _extract_image_reference(self, html_content: str) -> tuple[Optional[str], Optional[str]]:
-        """Return a URL/data URI suitable for a vision model, or an error message."""
-        import base64
-        import mimetypes
-
-        m = re.search(r"<img\b[^>]*\bsrc\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\\s>]+))", html_content or "", re.IGNORECASE)
+    def _extract_image_reference(self, html_content: str) -> tuple[Any, Optional[str]]:
+        """Statically validate and return an image descriptor or inline data URI."""
+        m = re.search(r"<img\b[^>]*\bsrc\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))", html_content or "", re.IGNORECASE)
         if not m:
             return None, "No <img src=...> tag found in source field"
 
-        raw_src = unescape((m.group(1) or m.group(2) or m.group(3) or "").strip())
+        raw_match = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+        raw_src = unescape((raw_match or "").strip())
         if not raw_src:
             return None, "Image tag has an empty src attribute"
+        if any(ord(ch) < 32 for ch in raw_src):
+            return None, "Refusing to read an invalid image path"
 
         if raw_src.startswith("data:image/"):
             return raw_src, None
+
+        if raw_src.startswith("\\\\") or raw_src.startswith("//"):
+            return None, "Refusing to read an unsafe image path"
 
         parsed = urlparse(raw_src)
         if parsed.scheme in ("http", "https"):
@@ -2768,37 +3098,41 @@ class TextTab(QWidget):
                 "Remote image URLs are not supported for privacy and security. "
                 "Please download the image and add it to Anki media first."
             )
+        if parsed.scheme and parsed.scheme != "file" and not (
+            os.name == "nt" and len(parsed.scheme) == 1 and parsed.scheme.isalpha()
+        ):
+            return None, "Unsupported image URL scheme"
 
+        media_dir = getattr(self, "_frozen_ocr_media_root", None) or os.path.realpath(mw.col.media.dir())
         if parsed.scheme == "file":
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                return None, "Refusing to read an image outside the Anki media folder"
             path = unquote(parsed.path)
+            if os.name == "nt" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
+                path = path[1:]
         else:
             src = unquote(raw_src.split("?", 1)[0].split("#", 1)[0])
             src = src.lstrip("/")
-            path = os.path.join(mw.col.media.dir(), src)
+            if os.name == "nt" and len(src) >= 2 and src[1] == ":":
+                return None, "Refusing to read an image outside the Anki media folder"
+            path = os.path.join(media_dir, src)
 
-        media_dir = os.path.realpath(mw.col.media.dir())
+        if "\x00" in path:
+            return None, "Refusing to read an invalid image path"
         real_path = os.path.realpath(path)
         try:
-            is_media_file = os.path.commonpath([media_dir, real_path]) == media_dir
+            is_media_file = os.path.commonpath([media_dir, real_path]) == media_dir and real_path != media_dir
         except ValueError:
             is_media_file = False
         if not is_media_file:
             return None, "Refusing to read an image outside the Anki media folder"
 
-        if not os.path.exists(real_path):
-            return None, f"Image file not found: {raw_src}"
-
-        try:
-            with open(real_path, "rb") as image_file:
-                base64_image = base64.b64encode(image_file.read()).decode('utf-8')
-            
-            mime_type, _ = mimetypes.guess_type(real_path)
-            if not mime_type:
-                mime_type = "image/png" # Default if type can't be guessed
-            
-            return f"data:{mime_type};base64,{base64_image}", None
-        except Exception as e:
-            return None, f"Failed to encode image as Base64: {e}"
+        return {
+            "kind": "local_media_image",
+            "media_root": media_dir,
+            "raw_src": raw_src,
+            "candidate_path": path,
+        }, None
 
     def save_settings(self) -> bool:
         """Persist Text settings on dialog close, including model and reasoning."""

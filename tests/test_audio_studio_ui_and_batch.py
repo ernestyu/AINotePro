@@ -373,7 +373,6 @@ _STUBBED = _install_aqt_stubs_if_needed()
 
 from ainotepro.config import manager  # noqa: E402
 from ainotepro.config.audio_profiles import default_profile  # noqa: E402
-from ainotepro.core import audio_provenance as prov  # noqa: E402
 from ainotepro.core.manager import AIManager, GenerationRequest  # noqa: E402
 from ainotepro.ui import tts_tab  # noqa: E402
 
@@ -519,8 +518,6 @@ class StudioAudioUIAndBatchTests(unittest.TestCase):
             patch.object(manager, "USER_FILES_DIR", self.root),
             patch.object(manager, "CONFIG_FILE", os.path.join(self.root, "user_config.json")),
             patch.object(manager, "LEGACY_USER_DATA_DIR", os.path.join(self.root, "missing")),
-            patch.object(prov, "USER_FILES_DIR", self.root),
-            patch.object(prov, "PATH", os.path.join(self.root, "audio_provenance_v1.json")),
             patch.object(tts_tab, "_task", side_effect=fake_task),
             patch.object(tts_tab, "showInfo", side_effect=self.infos.append),
             patch.object(tts_tab, "showWarning", side_effect=self.warnings.append),
@@ -816,16 +813,25 @@ class StudioAudioUIAndBatchTests(unittest.TestCase):
         self.assertEqual(tab5._results.get("cancelled"), 1)
         self.assertIn("Undo grouping failed", tab5._halt_reason)
 
-        # 6. T07f: Provenance failure after confirmed update -> generated_unmanaged!
-        col6 = _FakeCollection(self.media_dir, {1: {"Front": "One", "Audio": ""}})
+        # 6. P01/F12: Confirmed persistence followed by collection invalidation before undo merge
+        # still counts success=1 and stops the batch with manual inspection guidance.
+        col6 = _FakeCollection(self.media_dir, {1: {"Front": "One", "Audio": ""}, 2: {"Front": "Two", "Audio": ""}})
         tts_tab.mw.col = col6
         tab6, _ = self._new_tab()
-        tab6.note_ids = [1]
+        tab6.note_ids = [1, 2]
         self.pending_tasks[-1].resolve_ok(_make_studio_voices())
-        with patch.object(tts_tab, "record", side_effect=OSError("prov disk err")):
-            tab6.on_generate_tts()
-            self.pending_tasks[-1].resolve_ok(b"MP3-PROV-FAIL")
-        self.assertEqual(tab6._results, {"generated_unmanaged": 1})
+        orig_get_note = col6.get_note
+
+        def invalidate_after_confirm_reread(nid):
+            note = orig_get_note(nid)
+            if col6.update_calls > 0:
+                col6.db = None
+            return note
+        col6.get_note = invalidate_after_confirm_reread
+        tab6.on_generate_tts()
+        self.pending_tasks[-1].resolve_ok(b"MP3-POST-COMMIT-INVALID")
+        self.assertEqual(tab6._results, {"success": 1, "cancelled": 1})
+        self.assertIn("inspect the note manually", tab6._halt_reason)
 
         # 7. Legacy AIManager.generate_audio_for_field remains blocked.
         with self.assertRaisesRegex(RuntimeError, "disabled"):
@@ -869,16 +875,20 @@ class StudioAudioUIAndBatchTests(unittest.TestCase):
             t2.resolve_ok(b"KOKORO-MP3")
         self.assertEqual(tab._results, {"success": 1, "cancelled": 1})
 
-        # Managed Replace replaces note 1 while skipping unmanaged note 2
-        self.col.notes[2]["Audio"] = "[sound:manual.mp3]"
+        # D01/D02 Replace replaces all existing audio regardless of source, leaving old media on disk
+        manual_file = Path(self.media_dir, "manual.mp3")
+        manual_file.write_bytes(b"MANUAL-AUDIO")
+        self.col.notes[2]["Audio"] = "Keep text [sound:manual.mp3]"
         tab.replace_check.setChecked(True)
         with patch.object(tts_tab, "create_provider") as cp:
             cp.return_value.generate.return_value = b"KOKORO-REPLACE"
             tab.on_generate_tts()
-            t_rep = self.pending_tasks[-1]
-            t_rep.resolve_ok(b"KOKORO-REPLACE")
-        self.assertEqual(tab._results, {"success": 1, "skipped_existing_audio": 1})
-        self.assertIn("manual.mp3", self.col.notes[2]["Audio"])
+            self.pending_tasks[-1].resolve_ok(b"KOKORO-REPLACE")
+            self.pending_tasks[-1].resolve_ok(b"KOKORO-REPLACE")
+        self.assertEqual(tab._results, {"success": 2})
+        self.assertNotIn("manual.mp3", self.col.notes[2]["Audio"])
+        self.assertTrue(self.col.notes[2]["Audio"].startswith("Keep text [sound:"))
+        self.assertTrue(manual_file.exists())
 
         # Edge-TTS regression
         tab.generate_combo.setCurrentIndex(tab.generate_combo.findData("edge_tts"))
@@ -1165,8 +1175,6 @@ class RealQtAndAnkiCollectionTests(unittest.TestCase):
                     patch.object(manager, "USER_FILES_DIR", tmp),
                     patch.object(manager, "CONFIG_FILE", os.path.join(tmp, "user_config.json")),
                     patch.object(manager, "LEGACY_USER_DATA_DIR", os.path.join(tmp, "missing")),
-                    patch.object(prov, "USER_FILES_DIR", tmp),
-                    patch.object(prov, "PATH", os.path.join(tmp, "audio_provenance_v1.json")),
                     patch.object(tts_tab, "showInfo"),
                     patch.object(tts_tab, "showWarning"),
                     patch.object(tts_tab.QMessageBox, "question", return_value=tts_tab.QMessageBox.StandardButton.Yes),
@@ -1218,8 +1226,6 @@ class RealQtAndAnkiCollectionTests(unittest.TestCase):
                     reloaded2 = col.get_note(note2.id)
                     self.assertRegex(reloaded1["Back"], r"\[sound:.*\.mp3\]")
                     self.assertRegex(reloaded2["Back"], r"\[sound:.*\.mp3\]")
-                    tag = reloaded1["Back"]
-                    self.assertEqual(prov.owned_tag(note1.id, "Back", tag, col.media.dir()), tag)
 
                     # Single-step Undo reverts both notes cleanly!
                     col.undo()
@@ -1367,8 +1373,6 @@ class RealQtAndAnkiCollectionTests(unittest.TestCase):
                         patch.object(manager, "USER_FILES_DIR", tmp),
                         patch.object(manager, "CONFIG_FILE", os.path.join(tmp, "user_config.json")),
                         patch.object(manager, "LEGACY_USER_DATA_DIR", os.path.join(tmp, "missing")),
-                        patch.object(prov, "USER_FILES_DIR", tmp),
-                        patch.object(prov, "PATH", os.path.join(tmp, "audio_provenance_v1.json")),
                         patch.object(tts_tab, "showInfo"),
                         patch.object(tts_tab, "showWarning", side_effect=warnings.append),
                         patch.object(tts_tab.QMessageBox, "question", return_value=tts_tab.QMessageBox.StandardButton.Yes),
