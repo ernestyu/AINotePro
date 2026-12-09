@@ -1,7 +1,7 @@
 # AINotePro — Audio / Text 批处理性能与机制精简候选 SPEC（Issue #7）
 
-- **日期**：2026-12-09（第二版，第一轮独立技术设计审计 F01–F06 及 V10 整改）
-- **状态**：**DRAFT / NOT AUTHORIZED**（范围设计阶段已获架构把关 `ARCHITECTURE PASS`；首版 `9c783edc51a7e86337bf0dfd30ef72d6719ce5dc` 经第一轮独立技术设计审计裁决 `FAIL`（F01–F06 及 V10 局部合同整改），本版完成全部修订，提交独立技术设计审计复核；**尚未获技术设计 PASS、架构把关最终复核与用户实施授权，禁止据此启动代码开发、修改 PR #6、触碰真实 Anki 数据、触发 GitHub Actions 或发布**）。
+- **日期**：2026-12-09（第三版，第二轮独立技术设计审计 F05-R1 / F06-R1 局部整改）
+- **状态**：**DRAFT / NOT AUTHORIZED**（范围设计阶段已获架构把关 `ARCHITECTURE PASS`；首版 `9c783edc51a7e86337bf0dfd30ef72d6719ce5dc` 经第一轮独立技术设计审计裁决 `FAIL`（F01–F06 及 V10）；第二版 `c2a7ccb1bba71352614b16a76be74126acbcc37d` 经第二轮独立技术设计审计关闭 F01–F04 及 V10，仅保留 F05-R1 与 F06-R1 两项局部整改；本版完成该两项修订，提交独立技术设计审计局部复核；**尚未获技术设计 PASS、架构把关最终复核与用户实施授权，禁止据此启动代码开发、修改 PR #6、触碰真实 Anki 数据、触发 GitHub Actions 或发布**）。
 - **设计来源与范围决定**：[Issue #7](https://github.com/ernestyu/AINotePro/issues/7)（用户已确认范围决定 D01–D05，2026-12-09）；独立复核参考用户提供的 `ISSUE-7-AUDIT-REPORT.md`（未提交远程仓库，其中所有耗时、内存与收益比例均为静态推断/估算，保持 `NOT_VERIFIED`）。
 - **遵循治理规则**：`AGENTS.md`、`agents/design-audit.md`、`agents/architecture-review.md`、`docs/DEVELOPMENT-WORKFLOW.md`（`origin/main` 基线 `0a03fdbe38fc6ee841992e17480146b2fcfba2f3`）。
 
@@ -188,7 +188,7 @@
      - **步骤 2（中间目录逐段防替换打开）**：对 `rel_parts[:-1]` 中每一目录段，以 `os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec, dir_fd=cur_fd)` 逐级进入，立即关闭前一级 `cur_fd` 并检验新 `fd` 为 `stat.S_ISDIR`。
      - **步骤 3（最终文件非阻塞防跟随打开）**：对 `rel_parts[-1]` 使用 **`os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec, dir_fd=cur_fd)`** 打开（**严禁省略 `O_NONBLOCK` 执行阻塞式 `open`，防止 FIFO / 命名管道在 `open` 阶段永久挂死**），随后立即 `leaf_st = os.fstat(leaf_fd)`，验证 **`stat.S_ISREG(leaf_st.st_mode)`**；任何 FIFO、目录、字符/块设备、socket 或符号链接（`ELOOP`）均立即关闭 `fd` 并拒绝读取。
      - **步骤 4（同句柄读取）**：直接从已验证的 `leaf_fd` 读取全部字节（常规文件在 POSIX 上带 `O_NONBLOCK` 可正常读完），读毕在 `finally` 关闭全部句柄。
-  4. **Windows 最小安全打开合同（F05，零第三方依赖、保留正常本地图片可用性）**：
+  4. **Windows 最小安全打开合同（F05 / F05-R1，零第三方依赖、单一句柄所有权）**：
      - 适用 `os.name == "nt"`，仅使用 Python 标准库 `os`、`stat`、`ctypes`（调用 `kernel32.dll`），**不引入通用跨平台安全框架或任何第三方依赖**，且**绝不默认拒绝正常 Windows 本地媒体文件**。
      - **步骤 1（打开前路径与中间重解析点预检）**：从冻结 `media_root` 拼接规范化 `rel_parts`，逐段 `os.lstat` 检查根目录及每个中间目录段均存在、为目录且不含 `stat.FILE_ATTRIBUTE_REPARSE_POINT`（拒绝符号链接、目录联接 junction、挂载点）；若检测到异常重解析点则立即拒绝。
      - **步骤 2（最终文件不跟随重解析点打开）**：通过标准库 `ctypes` 调用 Win32 `CreateFileW` 打开目标路径（使用 `GENERIC_READ`、`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`、`OPEN_EXISTING`、`FILE_FLAG_OPEN_REPARSE_POINT`；同时传入 `\\?\` 规范扩展路径或经前置过滤排除保留设备名）。使用 `FILE_FLAG_OPEN_REPARSE_POINT` 确保打开符号链接/重解析点本身而不跟随跳转，且前置已拦截设备/管道命名空间。
@@ -197,9 +197,9 @@
        2. `GetFileInformationByHandle(handle)` 确认既不是目录（`FILE_ATTRIBUTE_DIRECTORY == 0`）也不是重解析点（`FILE_ATTRIBUTE_REPARSE_POINT == 0`）；
        3. `GetFinalPathNameByHandleW(handle, ..., FILE_NAME_NORMALIZED)` 取得**已打开句柄本身的内核规范最终路径**，与主线程冻结的 `frozen_root_final` 做大小写无关 `os.path.commonpath` 严格前缀包含校验（即便打开瞬间中间目录被替换为指向媒体目录外的 junction，内核返回的最终句柄路径必然落于 `frozen_root_final` 之外，在读取首字节前即被拦截拒绝）；
        4. 复核冻结根目录仍匹配主线程记录的 `(volume_serial, file_index_high, file_index_low)`（防止媒体根目录被整体移走/偷换）。
-     - **步骤 4（同句柄读取与释放）**：验证全部通过后直接通过该已打开句柄（`ReadFile` 或 `msvcrt.open_osfhandle`）读取字节，任何失败、异常或读完均在 `finally` 中 `CloseHandle` 释放句柄。
+     - **步骤 4（单一 `ReadFile` 读取与唯一 `CloseHandle` 所有权）**：**固定且仅使用 Win32 `ReadFile` 循环读取字节**，不使用 `msvcrt.open_osfhandle`（避免 CRT 文件描述符接管 `HANDLE` 后与 `CloseHandle` 产生重复关闭），不增加第二套读取实现。由**同一个局部函数**完整负责 `CreateFileW`、四重句柄验证、`ReadFile` 读取以及 `finally` 中对有效 `HANDLE` 的单次 `CloseHandle`，确保任何成功、验证拒绝或异常路径下每个有效句柄**恰好释放一次**。
      - **诚实声明 Windows 平台边界（不夸大、不隐瞒）**：
-       - **严禁**将 `realpath` + `lstat` + `fstat` 的组合宣称为已经原子解决全部路径替换竞态；上述方案依赖的是**打开后的内核句柄级验证**（`FILE_FLAG_OPEN_REPARSE_POINT` + `GetFileType` + `GetFileInformationByHandle` + `GetFinalPathNameByHandleW`），可可靠拦截正常场景之外的最终文件 symlink/重解析点、非磁盘设备/管道、目录逃逸与指向媒体目录外的中间 junction 替换，同时保持正常 Windows 本地图片 100% 可用。
+       - **严禁**将 `realpath` + `lstat` + `fstat` 的组合宣称为已经原子解决全部路径替换竞态；上述方案依赖**打开后的内核句柄级验证**（`FILE_FLAG_OPEN_REPARSE_POINT` + `GetFileType` + `GetFileInformationByHandle` + `GetFinalPathNameByHandleW`），合同要求正常 Windows 本地媒体文件（根目录与子目录常规图片）可被正确读取，同时拒绝最终文件 symlink/重解析点、非磁盘设备/管道、目录逃逸与指向媒体目录外的中间 junction 替换；真实 Windows 宿主机运行结果在实测前继续标记为 `NOT_VERIFIED`。
        - **残余平台取舍透明说明**：因 Win32 `CreateFileW` 并非 POSIX `dir_fd` 逐段原子打开，理论上仍存在“具备本机同用户写权限的并发进程在打开瞬间将中间目录替换为指向*同一媒体目录内另一合法常规文件*的 junction”的极窄窗口。若未来需要消除该残余窗口，需使用未公开/底层 NT Native API（`NtCreateFile` 相对句柄）或拒绝 Windows OCR——本候选 SPEC **不引入**底层 NT Native 框架，亦不擅自拒绝正常 Windows 图片；如用户认为该残余取舍不可接受，须在架构把关或实施授权前明确裁决。
   5. **D04 错误分类与安全摘要**：
      - 文件不存在、路径非法/越界/根目录或中间目录替换/符号链接或重解析点/FIFO 或非磁盘设备、读取或编码失败，均构造受控安全摘要（例如 `Image file not found`、`Refusing to read an image outside the Anki media folder or through an unsafe file/link`、`Failed to read or encode image`），**不泄露本机绝对路径**，也不降级为笼统的网络失败；
@@ -249,37 +249,39 @@
 
 ---
 
-### 3.9 P12 — Refresh Models 与 Check 异步化及四路径状态结算（F06）
+### 3.9 P12 — Refresh Models 与 Check 异步化及四路径状态结算（F06 / F06-R1）
 
 - **受影响文件**：`ainotepro/ui/text_tab.py`（`__init__`、`_refresh_models`、`_test_model`、`_populate_provider_cfg`、`_endpoint_edited`、`_model_selection_changed`、`on_generate_text`、`_json_schema_toggled`、`_abandon_advanced_task`、`_set_provider_controls_busy`）。
 - **精确行为合同**：
   1. **最小状态复用（不建全局任务管理器、不强绑 Collection 批次状态）**：
-     - Refresh Models 与 Check 均属于不读写 Anki Collection 的纯网络交互操作；不引入全局 Text/Audio 任务调度系统，不将其伪装成 Collection 生成批次。
+     - Refresh Models 与 Check 均属于不读写 Anki Collection 的纯网络交互操作；不引入全局 Text/Audio 任务调度系统、新锁或全局状态系统，不将其伪装成 Collection 生成批次。
      - 在 `TextTab` 仅增加局部实例状态：`self._provider_action_active: bool = False`、`self._provider_action_serial: int = 0`、`self._provider_action_gate: Optional[BatchRequestGate] = None` 及模块级防 GC 集合（如 `_PROVIDER_ACTION_WORKERS` 或复用 `_SCHEMA_CHECK_WORKERS`），直接复用 `ainotepro/core/async_task.py::AsyncTask`。
-  2. **统一控件所有权规则**：
-     - `TextTab` 中可能占用 provider 控件的局部异步操作共有四类：`_provider_action_active`（Refresh/Check）、`_schema_probe_active`（Schema probe）、`_generation_active`（Easy/OCR）、`_advanced_active`（Advanced）。
-     - 仅通过小型局部辅助判断控件归还：`can_release = (not self._advanced_closing and not self._provider_action_active and not getattr(self, "_schema_probe_active", False) and not self._generation_active and not self._advanced_active)`；**只有 `can_release` 为真时才调用 `self._set_provider_controls_busy(False)`**。任何旧操作或无关回调绝不得恢复新操作仍在占用的控件。
+  2. **控件所有权判断的统一入口（F06-R1）**：
+     - `TextTab` 中可能占用 provider 控件的四类局部异步操作标志为：`_provider_action_active`（Refresh/Check）、`_schema_probe_active`（Schema probe）、`_generation_active`（Easy/OCR）、`_advanced_active`（Advanced）。
+     - **将四类 active 状态与关闭状态判断集中到现有 `_set_provider_controls_busy(self, busy: bool)` 入口**：当 `busy is False` 时，若 `self._advanced_closing` 为真，或上述四类 `*_active` 任一仍为真，**直接返回不解除控件禁用**。
+     - 每个操作（包括新增的 Refresh/Check 以及既有的 Schema probe、Easy/OCR 生成、Advanced 生成、Provider/Endpoint/Model 切换）**只负责先结算自己的 `*_active = False`**，再调用 `_set_provider_controls_busy(False)`；避免在多个回调中重复编写 `can_release` 判断，且确保任何调用方都绝不会解除其他仍活跃操作占用的控件。
+     - 注意既有 Schema probe 在 `_populate_provider_cfg` / `_endpoint_edited` / `_model_selection_changed` 中主动失效时的结算顺序：须先置 `self._schema_probe_active = False`，再调用 `self._set_provider_controls_busy(False)`，以便统一入口正确判断释放条件。
   3. **启动、冻结与互斥**：
      - 点击 Refresh 或 Check 时，若上述四类局部操作任一活跃，直接拒绝重入；同理，`on_generate_text()` 与 `_json_schema_toggled()` 启动前若 `self._provider_action_active` 为真，提示等待当前 Refresh/Check 完成后返回。
      - 启动前在主线程完成模型提交与基础校验（同现行逻辑），冻结本次请求配置副本 `cfg`（含按 D03 读取的最新 `_debug_logging`）与请求身份 `(serial, provider_key, model_text)`；Check 额外创建本次 `BatchRequestGate` 绑定 `self._provider_action_gate` 并传入 `cfg["_request_gate"]`。
      - 递增 `self._provider_action_serial` 取得本次 `serial`，置 `self._provider_action_active = True`，调用 `self._set_provider_controls_busy(True)`，将 `task` 加入模块级 worker 集合并连接 `task.finished` 清理引用（确保无论成功、失败或失效均释放线程引用），再调用 `task.start()`。
-  4. **四条收尾路径的状态结算责任（F06）**：
+  4. **四条收尾路径的状态结算责任（F06 / F06-R1）**：
      - **路径 A — 正常成功回调（`finished_ok`）**：
        - 首先核验 `serial == self._provider_action_serial and not self._advanced_closing`。若不满足，**立即静默丢弃**（零 UI 修改、零弹窗、零配置保存、**绝不触碰 `_provider_action_active` 或 `_set_provider_controls_busy`**）。
-       - 若有效：先复位 `self._provider_action_active = False`、清空 `self._provider_action_gate = None`、按控件所有权规则恢复控件（仅 `can_release` 为真时调用 `_set_provider_controls_busy(False)`），再执行既有成功逻辑：
+       - 若有效：先复位 `self._provider_action_active = False`、清空 `self._provider_action_gate = None`，再调用 `self._set_provider_controls_busy(False)`（由统一入口按四类 active 与关闭状态决定是否恢复控件），然后执行既有成功逻辑：
          - Refresh：在 `self._loading_provider = True` 保护下更新 `model_combo` 并恢复用户手动模型 ID（不重触发 `_model_selection_changed`）；列表为空保留手动模型 ID 并提示；仅在必要时按原语义保存。
          - Check：按原语义展示 `Test result:\n{content[:200]}`，保留原保存与日志行为。
      - **路径 B — 正常失败回调（`failed`）**：
        - 同样先核验 `serial == self._provider_action_serial and not self._advanced_closing`；失效则纯丢弃（不改状态、不改控件、不弹窗）。
-       - 若有效：复位 `self._provider_action_active = False`、清空 `self._provider_action_gate = None`、按控件所有权规则恢复控件，再输出既有安全终端诊断与安全 `showWarning`（不把原始未脱敏异常直接弹给 UI）。
+       - 若有效：先复位 `self._provider_action_active = False`、清空 `self._provider_action_gate = None`，调用 `self._set_provider_controls_busy(False)`，再输出既有安全终端诊断与安全 `showWarning`（不把原始未脱敏异常直接弹给 UI）。
      - **路径 C — Worker 启动失败（`task.start()` 抛异常）**：
-       - 在启动调用的 `except` 中立即从模块级 worker 集合移除 `task`、递增 `self._provider_action_serial`（防后续任何残余信号误匹配）、触发并清空 `self._provider_action_gate`、复位 `self._provider_action_active = False`，按控件所有权规则恢复控件并弹安全失败提示；确保绝不遗留永久 `busy` 或泄漏 `AsyncTask` 引用。
+       - 在启动调用的 `except` 中立即从模块级 worker 集合移除 `task`、递增 `self._provider_action_serial`（防后续任何残余信号误匹配）、触发并清空 `self._provider_action_gate`、复位 `self._provider_action_active = False`，调用 `self._set_provider_controls_busy(False)` 并弹安全失败提示；确保绝不遗留永久 `busy` 或泄漏 `AsyncTask` 引用。
      - **路径 D — 主动失效（Provider / Endpoint / Model 变更或窗口关闭 `_abandon_advanced_task`）**：
        - 在 `_populate_provider_cfg`（切换 Provider）、`_endpoint_edited`、`_model_selection_changed`（模型实质变化）及 `_abandon_advanced_task`（窗口关闭）处，统一调用局部失效辅助 `_invalidate_provider_action()`：
          1. 递增 `self._provider_action_serial`；
          2. 若存在 `self._provider_action_gate`，调用 `.set()` 并置 `None`（阻止 Check 取消后发起 fallback；**诚实不宣称强制中止已在途的同步 HTTP 连接**）；
          3. 若 `self._provider_action_active` 为真，立即置 `self._provider_action_active = False`；
-         4. 若窗口未关闭（`not self._advanced_closing`），按控件所有权规则检查 `can_release` 并在确实空闲时调用 `_set_provider_controls_busy(False)`，**避免仍打开的窗口因旧回调被丢弃而永久停留在 `busy` 状态**；若窗口正在关闭或已有新操作占用控件，则不恢复控件。
+         4. 调用 `self._set_provider_controls_busy(False)`：统一入口在窗口仍打开且无其他活跃操作占用时立即恢复控件（**避免仍打开的窗口永久停留在 `busy` 状态**），而在窗口关闭或其他操作仍活跃时保持禁用不误释放。
        - 之后迟到的旧回调进入路径 A/B 时因 `serial` 失配直接丢弃，既不破坏新操作占用的控件，也不产生任何 UI/配置副作用。
 
 ---
@@ -294,22 +296,22 @@
 | **V02** | P02 (F02) | Kokoro 响应长度不为 3（含仅 2 元素、缺失第二输出位置）明确按协议错误拒绝；三返回中 `result[0]` 合法且 `result[1]` 为 `None`、空值、不同 URL、任意非文件对象或不可访问 URL 时均仅发起 **1 次** MP3 下载且成功返回；`result[0]` 非法/跨源/损坏/超 20 MiB/超时明确失败、不 fallback 到 `result[1]`、不写 Anki；Breeze B02 回归通过 | 独立 Python + 本地模拟 HTTP 服务 |
 | **V03** | P03 (F03) | 100% skip（仅使用实际适用于 Edge 的跳过条件：`skipped_existing_audio`、`skipped_empty`、`skipped_invalid_fields`，不混用仅属本地 Provider 的 `MAX_TEXT`）批次零远端请求、无 500ms/项延迟且经 `QTimer` 异步推进（非递归）；混合批次（请求 → N×skip → 请求）及模拟定时器提前唤醒场景实测两次真实 Edge 请求间 `monotonic` 间隔 `>= 500ms`（早唤醒正确补足剩余冷却）；冷却等待期间触发 Cancel 或 Collection 失效时立即结算并结束批次，迟到定时器零派发、零重复计数；在途请求取消后及最后一项结束无额外 500ms 等待；允许派发前必要新鲜性检查但不重新引入 P04 全批预缓存 | 独立 Qt 替身测试（可注入时钟/计时器） |
 | **V04** | P06 + P13 (D03) | 批次内多次请求（含 retry 与 stream-unsupported fallback）仅在批次开始调用 **1 次** `ConfigManager.read_debug_logging()`；运行中修改磁盘 Debug 开关不影响当前冻结批次、在下一批生效；Check 与 Schema probe 启动时读最新值；直接调用 Provider（无 `_debug_logging`）仍读取最新磁盘值且不受旧 `config["debug_logging"]` 干扰；计数测试证明模型切换、Provider 填充、Refresh/Check/Generate 及 `TextTab.__init__` 无重复 `schema_model_state()` 读盘与无关 `get_all()` 深拷贝；无变化保存仍零写盘、跨窗口 CAS 与原子写保护不变 | 独立 Python/Qt 测试 |
-| **V05** | P07 (D04/F04/F05) | 100 张合成图片准备阶段主线程零本地图片打开/Base64、`QProgressDialog` 立即出现；worker 逐项读取并在单次请求后释放（记录峰值 RSS 对比，不预设固定加速倍数）；验证 `_html_to_prompt_text` 单次调用；验证无引号带字母 `s` 文件名（如 `<img src=sample.png>`）、空白分隔与单/双引号 `<img>` 解析；验证缺图、远程 URL、内嵌 `data:image/`、第一张图优先；**POSIX 隔离安全场景**：FIFO 命名管道（`O_NONBLOCK` 立即拒绝、绝不无限阻塞）、冻结媒体根目录被替换/偷换（`(st_dev, st_ino)` 校验拒绝）、中间目录被替换为符号链接或目录逃逸、叶节点符号链接、成功/失败/取消全路径 fd 零泄漏；**Windows 安全打开合同测试**：正常本地媒体文件（根目录与子目录）成功读取、非法路径（UNC/设备命名空间/保留设备名/ADS/`..`/越界）、重解析点/符号链接/非磁盘句柄被拒绝（非 Windows 宿主机以确定性替身验证句柄验证分支，真实 Windows 运行标记 `NOT_VERIFIED`）；所有读图失败报安全具体摘要（不含绝对路径、不写笔记、不中断后续合法项）；Cancel/Collection 失效后不打开下一文件 | 独立 Python/Qt + 合成媒体测试 |
+| **V05** | P07 (D04/F04/F05/F05-R1) | 100 张合成图片准备阶段主线程零本地图片打开/Base64、`QProgressDialog` 立即出现；worker 逐项读取并在单次请求后释放（记录峰值 RSS 对比，不预设固定加速倍数）；验证 `_html_to_prompt_text` 单次调用；验证无引号带字母 `s` 文件名（如 `<img src=sample.png>`）、空白分隔与单/双引号 `<img>` 解析；验证缺图、远程 URL、内嵌 `data:image/`、第一张图优先；**POSIX 隔离安全场景**：FIFO 命名管道（`O_NONBLOCK` 立即拒绝、绝不无限阻塞）、冻结媒体根目录被替换/偷换（`(st_dev, st_ino)` 校验拒绝）、中间目录被替换为符号链接或目录逃逸、叶节点符号链接、成功/失败/取消全路径 fd 零泄漏；**Windows 安全打开合同测试**：正常本地媒体文件（根目录与子目录）按 `CreateFileW` + 句柄四重校验 + `ReadFile` 路径成功读取且有效句柄恰好 `CloseHandle` 一次（无重复关闭/无泄漏）、非法路径（UNC/设备命名空间/保留设备名/ADS/`..`/越界）、重解析点/符号链接/非磁盘句柄被拒绝（非 Windows 宿主机以确定性替身验证句柄校验与单次关闭分支，真实 Windows 运行标记 `NOT_VERIFIED`）；所有读图失败报安全具体摘要（不含绝对路径、不写笔记、不中断后续合法项）；Cancel/Collection 失效后不打开下一文件 | 独立 Python/Qt + 合成媒体测试 |
 | **V06** | P08 | `_protocol.py` 片段列表解析与旧实现在全量 SSE/NDJSON 回归（含跨 chunk UTF-8、CRLF、多行 data、注释、错误事件、`[DONE]`/`done:true`、截断、脱敏回调）下结果 100% 等价；隔离本地模拟服务对比 `chunk_size` ∈ `{1, 64, 256, 1024, 4096}` 在 chunked 慢流、非 chunked 慢流、高频小事件与 500 KB 长行下的 CPU、首事件延迟、相邻事件延迟与总耗时，依实测结果记录选型或回退决策 | 独立 Python + 本地模拟 HTTP 实验 |
 | **V07** | P09 | Advanced `batch_size > 1` + Schema On 首次与重试请求中 `compile_batch_prompt` 调用次数为 **0**、`compile_schema_batch_prompt` 调用次数为 **1**/请求；单条模式、Schema Off 模式及最终请求体、动态 Schema、错误分类与计数完全不变 | 独立 Python 单元测试 |
 | **V08** | P10 | 模拟持续返回 `stream_unsupported` 且非流式成功的服务：10 次同形态逻辑请求共发 **11 次**物理 HTTP（首次流式 1 + 非流式 1，后续 9 次直发非流式且不沿用旧 `_fallback_from`）；模拟非流式失败、普通 400、401、超时、断流、Schema 不支持均不写入记忆；不同 endpoint/model/协议/vision/Schema 及新批次不误继承；支持流式服务仍 1 次/逻辑请求；取消 gate 仍拦住未发请求 | 独立 Python 单元测试 |
-| **V09** | P12 (F06) | 模拟慢速 HTTP 服务时点击 Refresh 与 Check，Qt 事件循环保持响应、窗口可安全关闭；覆盖全部 **4 条状态结算路径**：正常成功、正常失败、`task.start()` 启动失败（立即清状态恢复控件、无永久 busy、无 worker 泄漏）、主动失效（Provider/Endpoint/Model 变更与窗口关闭）；断言仍打开的窗口在主动失效后不永久卡在 busy、且旧迟到回调绝不恢复新操作（Generate/Schema probe/新 Refresh/Check）仍在占用的控件，零 UI/配置/弹窗副作用；Check 主动失效后 gate 阻止 fallback；Refresh 保留手动模型 ID 且不误触发重复保存 | 独立 Qt + 本地模拟慢 HTTP 服务 |
+| **V09** | P12 (F06/F06-R1) | 模拟慢速 HTTP 服务时点击 Refresh 与 Check，Qt 事件循环保持响应、窗口可安全关闭；覆盖全部 **4 条状态结算路径**：正常成功、正常失败、`task.start()` 启动失败（立即清状态恢复控件、无永久 busy、无 worker 泄漏）、主动失效（Provider/Endpoint/Model 变更与窗口关闭）；断言统一入口 `_set_provider_controls_busy(False)` 在任一操作活跃或窗口关闭时不误解禁控件——包括**既有 Schema probe 或 Easy/Advanced 生成收尾时，不得解除另一个仍活跃操作（Refresh/Check/Schema probe/生成）占用的控件**；断言仍打开的窗口在主动失效且无其他活跃操作时不永久卡在 busy、旧迟到回调纯丢弃且零 UI/配置/弹窗副作用；Check 主动失效后 gate 阻止 fallback；Refresh 保留手动模型 ID 且不误触发重复保存 | 独立 Qt + 本地模拟慢 HTTP 服务 |
 | **V10** | 回归与边界 | 保留项回归：P04（`validate_batch_note_types` 全选混合类型零请求）、P05（F12 写后重读确认与故障注入）、P11（不引入 `requests.Session` 批内连接池、保持顶层 `requests.post` 调用形态、不为连接池额外 drain 流；允许按已批准的 P06/P08/P10 等更新必要测试断言）、Easy/Advanced/Audio 既有 Cancel/Undo/Collection/Library 回归；确认无新增 SQLite、缓存框架、线程池、全局调度器、第三方安全库、Lite/Studio 服务端改动或 GitHub Actions 改动 | 全量本地独立测试 + 必要受控真实 Anki 验收 |
 
 **明确 `NOT_VERIFIED` 边界**：
 - 本候选 SPEC 阶段未执行任何真实 Mac mini profiling、真实 Anki 桌面压测、真实 Edge 批量压测或非 macOS 平台（Windows/Linux）运行测试；Issue #7 及复核报告中的理论耗时、内存（如 1000 张 1 MB 图片 ~1.33 GB、1000 张 skip ~500 秒）均属静态估算，不构成实测性能承诺。
-- Windows 宿主上的真实 `CreateFileW`/`GetFinalPathNameByHandleW` 运行验证在 macOS 本地开发环境中无法直接执行，实施验收中须如实标记为 `NOT_VERIFIED`（仅以确定性单元测试覆盖逻辑分支），直至在真实 Windows 环境验证。
+- Windows 宿主上的真实 `CreateFileW`/`GetFinalPathNameByHandleW`/`ReadFile` 运行验证在 macOS 本地开发环境中无法直接执行，实施验收中须如实标记为 `NOT_VERIFIED`（仅以确定性单元测试覆盖逻辑分支），直至在真实 Windows 环境验证。
 
 ---
 
 ## 5. 审阅与授权门禁
 
 1. 当前文件处于 **`DRAFT / NOT AUTHORIZED`**；
-2. 需提交**第二轮独立技术设计审计**复核 F01–F06 及 V10 整改结果；
+2. 需提交**独立技术设计审计局部复核**验证 F05-R1 与 F06-R1 整改结果（已关闭的 F01–F04 及 V10 不重复修改）；
 3. 技术设计审计 PASS 后，交**独立架构把关人**执行四项强制检查（删除测试、职责归属、审计意见独立判断、完整成本检查）；
 4. 仅在完成上述门禁并获得**用户明确实施授权**、且对齐届时最终接受的代码基线后，方可进入代码开发。
