@@ -665,10 +665,11 @@ class TextTab(QWidget):
         self._active_model = ""
         self._reasoning_by_model: Dict[str, str] = {}
         self._schema_check_serial = 0
+        self._schema_probe_active = False
         self._provider_action_active = False
         self._provider_action_serial = 0
-        self._provider_action_task = None
         self._provider_action_gate = None
+        self._frozen_ocr_media_root: Optional[str] = None
         self._loading_provider = False
         self._provider_switching = False
         self._shown_chat_endpoint = ""
@@ -1956,8 +1957,7 @@ class TextTab(QWidget):
         if not pv:
             return True
         try:
-            form_fn = getattr(self, "_form_provider_config", None)
-            config = form_fn(provider_key=pv) if callable(form_fn) else self._current_provider_config(provider_key=pv)
+            config = self._form_provider_config(provider_key=pv)
             config.pop("provider_key", None)
             if self.cfg.set_provider_config("text", pv, config):
                 diagnostic_call(print, f"[AINotePro] Saved settings for Text/{pv}")
@@ -1972,14 +1972,12 @@ class TextTab(QWidget):
         new_model = self.model_combo.currentText().strip()
         if self._active_model != new_model:
             self._stop_schema_probe()
-            was_schema_active = getattr(self, "_schema_probe_active", False)
-            self._schema_check_serial = getattr(self, "_schema_check_serial", 0) + 1
+            was_schema_active = self._schema_probe_active
+            self._schema_check_serial += 1
             self._schema_probe_active = False
             if was_schema_active:
                 self._set_provider_controls_busy(False)
-            invalidate_pa = getattr(self, "_invalidate_provider_action", None)
-            if callable(invalidate_pa):
-                invalidate_pa()
+            self._invalidate_provider_action()
         if self._active_model and self._active_model != new_model:
             self._reasoning_by_model[self._active_model] = self.reasoning_combo.currentData() or "default"
         self._active_model = new_model
@@ -1990,14 +1988,10 @@ class TextTab(QWidget):
             self.reasoning_combo.setCurrentIndex(index if index >= 0 else self.reasoning_combo.findData("default"))
         finally:
             self._loading_provider = False
-        form_fn = getattr(self, "_form_provider_config", None)
-        form_cfg = form_fn() if callable(form_fn) else None
-        save_fn = getattr(self, "_save_current_provider_config", None)
-        if callable(save_fn) and not save_fn():
+        form_cfg = self._form_provider_config()
+        if not self._save_current_provider_config():
             return False
         try:
-            if form_cfg is None:
-                form_cfg = self._current_provider_config()
             state, _key = self.cfg.schema_model_state(self._service_map(), form_cfg, new_model)
         except Exception:
             self._schema_config_unavailable = True
@@ -2023,15 +2017,14 @@ class TextTab(QWidget):
     def _json_schema_toggled(self, enabled: bool) -> None:
         if self._loading_provider:
             return
-        if getattr(self, "_provider_action_active", False):
+        if self._provider_action_active:
             self.json_schema_checkbox.blockSignals(True)
             self.json_schema_checkbox.setChecked(not enabled)
             self.json_schema_checkbox.blockSignals(False)
             showWarning("Wait for the current provider request to finish.")
             return
         try:
-            form_fn = getattr(self, "_form_provider_config", None)
-            cfg = form_fn() if callable(form_fn) else self._current_provider_config()
+            cfg = self._form_provider_config()
             provider_key = self._service_map(); model = cfg.get("model", "")
         except Exception:
             self._schema_config_unavailable = True
@@ -2069,9 +2062,7 @@ class TextTab(QWidget):
         probe_gate = self._schema_probe_gate
         self._schema_probe_active = True
         self._set_provider_controls_busy(True)
-        read_debug = getattr(getattr(self, "cfg", None), "read_debug_logging", None)
-        if callable(read_debug):
-            cfg = {**cfg, "_debug_logging": bool(read_debug())}
+        cfg = {**cfg, "_debug_logging": bool(self.cfg.read_debug_logging())}
         token = "schema_test_" + uuid.uuid4().hex
         schema = {"type": "object", "properties": {"value": {"type": "string", "enum": [token]}}, "required": ["value"], "additionalProperties": False}
         def check():
@@ -2114,15 +2105,13 @@ class TextTab(QWidget):
                                 "network-error": "The network request failed.", "probe-start-failed": "The capability check could not start."}
                     showWarning(messages.get(value, "The model request failed.") + " JSON Schema remains Off.")
                     return
-                form_fn = getattr(self, "_form_provider_config", None)
-                latest = form_fn() if callable(form_fn) else self._current_provider_config()
+                latest = self._form_provider_config()
                 if self._service_map() != provider_key or latest.get("model") != model: return
                 self.cfg.confirm_schema_model_state(provider_key, latest, model, identity, generation)
                 self.json_schema_checkbox.blockSignals(True); self.json_schema_checkbox.setChecked(True); self.json_schema_checkbox.blockSignals(False)
             except Exception:
                 try:
-                    form_fn = getattr(self, "_form_provider_config", None)
-                    err_cfg = form_fn() if callable(form_fn) else self._current_provider_config()
+                    err_cfg = self._form_provider_config()
                     state, _ = self.cfg.schema_model_state(provider_key, err_cfg, model)
                     self.json_schema_checkbox.blockSignals(True)
                     self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
@@ -2153,14 +2142,12 @@ class TextTab(QWidget):
         previous = self._active_provider
         if previous is not None and previous != pv:
             self._stop_schema_probe()
-            was_schema_active = getattr(self, "_schema_probe_active", False)
-            self._schema_check_serial = getattr(self, "_schema_check_serial", 0) + 1
+            was_schema_active = self._schema_probe_active
+            self._schema_check_serial += 1
             self._schema_probe_active = False
             if was_schema_active:
                 self._set_provider_controls_busy(False)
-            invalidate_pa = getattr(self, "_invalidate_provider_action", None)
-            if callable(invalidate_pa):
-                invalidate_pa()
+            self._invalidate_provider_action()
         if not pv:
             showWarning("The selected provider no longer exists.")
             return
@@ -2196,8 +2183,7 @@ class TextTab(QWidget):
             mode = self._reasoning_by_model.get(self._active_model, "default")
             index = self.reasoning_combo.findData(mode)
             self.reasoning_combo.setCurrentIndex(index if index >= 0 else self.reasoning_combo.findData("default"))
-            form_fn = getattr(self, "_form_provider_config", None)
-            schema_cfg = form_fn(pv) if callable(form_fn) else self._current_provider_config(pv)
+            schema_cfg = self._form_provider_config(pv)
             state, _key = self.cfg.schema_model_state(pv, schema_cfg, self._active_model)
             self.json_schema_checkbox.blockSignals(True)
             self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
@@ -2253,14 +2239,12 @@ class TextTab(QWidget):
     def _endpoint_edited(self) -> None:
         if not self._loading_provider:
             self._stop_schema_probe()
-            was_schema_active = getattr(self, "_schema_probe_active", False)
-            self._schema_check_serial = getattr(self, "_schema_check_serial", 0) + 1
+            was_schema_active = self._schema_probe_active
+            self._schema_check_serial += 1
             self._schema_probe_active = False
             if was_schema_active:
                 self._set_provider_controls_busy(False)
-            invalidate_pa = getattr(self, "_invalidate_provider_action", None)
-            if callable(invalidate_pa):
-                invalidate_pa()
+            self._invalidate_provider_action()
             saved = self._save_current_provider_config()
             pv = self._service_map()
             try:
@@ -2301,14 +2285,12 @@ class TextTab(QWidget):
             else:
                 chat = legacy_chat_endpoint(provider_cfg.get("base_url", ""))
             models_ready = bool(models_endpoint_from_chat(chat))
-        controls_busy = getattr(self, "_advanced_closing", False) or any(
-            getattr(self, attr, False)
-            for attr in (
-                "_generation_active",
-                "_advanced_active",
-                "_schema_probe_active",
-                "_provider_action_active",
-            )
+        controls_busy = (
+            self._advanced_closing
+            or self._generation_active
+            or self._advanced_active
+            or self._schema_probe_active
+            or self._provider_action_active
         )
         if not controls_busy:
             self.reasoning_combo.setEnabled(True)
@@ -2323,32 +2305,30 @@ class TextTab(QWidget):
         self.image_checkbox.setEnabled(getattr(self, "_field_mode", "easy") == "easy")
 
     def _invalidate_provider_action(self) -> None:
-        self._provider_action_serial = getattr(self, "_provider_action_serial", 0) + 1
-        gate = getattr(self, "_provider_action_gate", None)
+        self._provider_action_serial += 1
+        gate = self._provider_action_gate
         if gate is not None:
             gate.set()
         self._provider_action_gate = None
-        self._provider_action_task = None
-        if getattr(self, "_provider_action_active", False):
+        if self._provider_action_active:
             self._provider_action_active = False
             self._set_provider_controls_busy(False)
 
     def _refresh_models(self) -> None:
-        if getattr(self, "_advanced_closing", False):
+        if self._advanced_closing:
             showWarning("This window is no longer connected to an active collection.")
             return
-        if (getattr(self, "_generation_active", False)
-                or getattr(self, "_advanced_active", False)
-                or getattr(self, "_schema_probe_active", False)
-                or getattr(self, "_provider_action_active", False)):
+        if (self._generation_active
+                or self._advanced_active
+                or self._schema_probe_active
+                or self._provider_action_active):
             showWarning("Wait for the current request to finish before refreshing models.")
             return
         # Commit a manually entered model before replacing the combo's items.
         if not self._model_selection_changed():
             return
         st = "text"; pv = self._service_map()
-        form_fn = getattr(self, "_form_provider_config", None)
-        cfg = dict(form_fn() if callable(form_fn) else self._current_provider_config())
+        cfg = dict(self._form_provider_config())
         if not pv:
             showWarning("Select a provider before refreshing models."); return
         diagnostic_call(print, f"[AINotePro] Refresh models clicked. service={pv}")
@@ -2359,35 +2339,30 @@ class TextTab(QWidget):
             showWarning("Configure a Chat Endpoint or server address before refreshing models.")
             return
 
-        self._provider_action_serial = getattr(self, "_provider_action_serial", 0) + 1
+        self._provider_action_serial += 1
         serial = self._provider_action_serial
         self._provider_action_gate = None
         self._provider_action_active = True
-        set_busy = getattr(self, "_set_provider_controls_busy", None)
-        if callable(set_busy):
-            set_busy(True)
+        self._set_provider_controls_busy(True)
 
         def work():
             return create_provider(st, pv, dict(cfg)).list_models(dict(cfg)) or []
 
         task = AsyncTask(work)
-        self._provider_action_task = task
         _PROVIDER_ACTION_WORKERS.add(task)
         task.finished.connect(lambda t=task: _PROVIDER_ACTION_WORKERS.discard(t))
 
         def okay(models):
-            if serial != getattr(self, "_provider_action_serial", 0) or getattr(self, "_advanced_closing", False):
+            if serial != self._provider_action_serial or self._advanced_closing:
                 return
             self._provider_action_active = False
             self._provider_action_gate = None
-            self._provider_action_task = None
-            if callable(set_busy):
-                set_busy(False)
+            self._set_provider_controls_busy(False)
             models = models or []
             diagnostic_call(print, f"[AINotePro] Refresh fetched {len(models)} models.")
             if models:
                 cur = self.model_combo.currentText()
-                prev_loading = getattr(self, "_loading_provider", False)
+                prev_loading = self._loading_provider
                 self._loading_provider = True
                 try:
                     self.model_combo.clear()
@@ -2405,13 +2380,11 @@ class TextTab(QWidget):
             self._save_current_provider_config()
 
         def failed(err_text):
-            if serial != getattr(self, "_provider_action_serial", 0) or getattr(self, "_advanced_closing", False):
+            if serial != self._provider_action_serial or self._advanced_closing:
                 return
             self._provider_action_active = False
             self._provider_action_gate = None
-            self._provider_action_task = None
-            if callable(set_busy):
-                set_busy(False)
+            self._set_provider_controls_busy(False)
             msg = str(err_text or "")
             if "Cannot safely derive Models" in msg or "enter the model manually" in msg:
                 diagnostic_call(print, "[AINotePro] Refresh models URL is ambiguous; use manual model ID.")
@@ -2429,43 +2402,36 @@ class TextTab(QWidget):
             self._provider_action_serial += 1
             self._provider_action_active = False
             self._provider_action_gate = None
-            self._provider_action_task = None
-            if callable(set_busy):
-                set_busy(False)
+            self._set_provider_controls_busy(False)
             showWarning("Failed to fetch models; see terminal diagnostics.")
 
     def _test_model(self) -> None:
-        if getattr(self, "_advanced_closing", False):
+        if self._advanced_closing:
             showWarning("This window is no longer connected to an active collection.")
             return
-        if (getattr(self, "_generation_active", False)
-                or getattr(self, "_advanced_active", False)
-                or getattr(self, "_schema_probe_active", False)
-                or getattr(self, "_provider_action_active", False)):
+        if (self._generation_active
+                or self._advanced_active
+                or self._schema_probe_active
+                or self._provider_action_active):
             showWarning("Wait for the current request to finish before checking the model.")
             return
         # Test the exact request settings, including the reasoning override.
         if not self._model_selection_changed():
             return
-        form_fn = getattr(self, "_form_provider_config", None)
-        cfg = dict(form_fn() if callable(form_fn) else self._current_provider_config())
+        cfg = dict(self._form_provider_config())
         if not self._service_map():
             showWarning("Select a provider before checking."); return
         model = cfg["model"]
         st = "text"; pv = self._service_map()
-        read_debug = getattr(getattr(self, "cfg", None), "read_debug_logging", None)
-        if callable(read_debug):
-            cfg["_debug_logging"] = bool(read_debug())
+        cfg["_debug_logging"] = bool(self.cfg.read_debug_logging())
         gate = BatchRequestGate()
         cfg["_request_gate"] = gate
 
-        self._provider_action_serial = getattr(self, "_provider_action_serial", 0) + 1
+        self._provider_action_serial += 1
         serial = self._provider_action_serial
         self._provider_action_gate = gate
         self._provider_action_active = True
-        set_busy = getattr(self, "_set_provider_controls_busy", None)
-        if callable(set_busy):
-            set_busy(True)
+        self._set_provider_controls_busy(True)
 
         diagnostic_call(print, f"[AINotePro] Check clicked. service={pv}, model={model}")
 
@@ -2473,31 +2439,26 @@ class TextTab(QWidget):
             return create_provider(st, pv, dict(cfg)).generate("hello", dict(cfg))
 
         task = AsyncTask(work)
-        self._provider_action_task = task
         _PROVIDER_ACTION_WORKERS.add(task)
         task.finished.connect(lambda t=task: _PROVIDER_ACTION_WORKERS.discard(t))
 
         def okay(content):
-            if serial != getattr(self, "_provider_action_serial", 0) or getattr(self, "_advanced_closing", False):
+            if serial != self._provider_action_serial or self._advanced_closing:
                 return
             self._provider_action_active = False
             self._provider_action_gate = None
-            self._provider_action_task = None
-            if callable(set_busy):
-                set_busy(False)
+            self._set_provider_controls_busy(False)
             text = content or ""
             diagnostic_call(print, "[AINotePro] Check OK. Got response length:", len(text))
             self._save_current_provider_config()
             showInfo(f"Test result:\n{text[:200]}")
 
         def failed(_message):
-            if serial != getattr(self, "_provider_action_serial", 0) or getattr(self, "_advanced_closing", False):
+            if serial != self._provider_action_serial or self._advanced_closing:
                 return
             self._provider_action_active = False
             self._provider_action_gate = None
-            self._provider_action_task = None
-            if callable(set_busy):
-                set_busy(False)
+            self._set_provider_controls_busy(False)
             diagnostic_call(print, "[AINotePro] Check failed; see terminal diagnostics.")
             showWarning("Test failed; see terminal diagnostics.")
 
@@ -2510,10 +2471,8 @@ class TextTab(QWidget):
             self._provider_action_serial += 1
             gate.set()
             self._provider_action_gate = None
-            self._provider_action_task = None
             self._provider_action_active = False
-            if callable(set_busy):
-                set_busy(False)
+            self._set_provider_controls_busy(False)
             showWarning("Test failed; see terminal diagnostics.")
 
     # Public slot called by parent dialog
@@ -2537,10 +2496,10 @@ class TextTab(QWidget):
         if self._generation_active:
             showWarning("Text generation is already running; wait for its current request to finish.")
             return
-        if getattr(self, "_schema_probe_active", False):
+        if self._schema_probe_active:
             showWarning("Wait for the JSON Schema capability check to finish.")
             return
-        if getattr(self, "_provider_action_active", False):
+        if self._provider_action_active:
             showWarning("Wait for the current provider request to finish.")
             return
         if self._advanced_active:
@@ -2567,30 +2526,17 @@ class TextTab(QWidget):
         if not self._confirm_write_risk(note_ids, src, dst):
             return
 
-        # Save the chosen model even if Generate is the first action after selection,
-        # reusing the same-call authoritative Schema state without cross-op caching.
-        if callable(getattr(self, "_form_provider_config", None)):
-            request_cfg = {}
-            if not self._model_selection_changed(_out_config=request_cfg):
-                return
-        else:
-            if not self._model_selection_changed():
-                return
-            try:
-                request_cfg = self._current_provider_config()
-            except Exception:
-                self._schema_config_unavailable = True
-                showWarning("Could not read the saved JSON Schema setting.")
-                return
+        # Save the chosen model and form settings first, then read authoritative Schema state once.
+        request_cfg: Dict[str, Any] = {}
+        if not self._model_selection_changed(_out_config=request_cfg):
+            return
         self.json_schema_checkbox.blockSignals(True)
         self.json_schema_checkbox.setChecked(bool(request_cfg.get("json_schema_enabled")))
         self.json_schema_checkbox.blockSignals(False)
         if request_cfg.get("json_schema_enabled"):
             request_cfg["json_schema"] = {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"], "additionalProperties": False}
             prompt_tpl += "\nReturn only a JSON object with exactly one string field named content."
-        read_debug = getattr(getattr(self, "cfg", None), "read_debug_logging", None)
-        if callable(read_debug):
-            request_cfg["_debug_logging"] = bool(read_debug())
+        request_cfg["_debug_logging"] = bool(self.cfg.read_debug_logging())
         pv = self._service_map()
         if not pv or not self._valid_endpoint(request_cfg.get("chat_endpoint") or request_cfg.get("base_url", ""), required=True) or not model:
             showWarning("Provider Chat Endpoint and Model are required."); return
@@ -2732,7 +2678,7 @@ class TextTab(QWidget):
         if self._advanced_active:
             showWarning("Advanced generation is already running.")
             return
-        if getattr(self, "_provider_action_active", False):
+        if self._provider_action_active:
             showWarning("Wait for the current provider request to finish.")
             return
         note_ids = list(dict.fromkeys(self._selected_note_ids()))
@@ -2813,9 +2759,7 @@ class TextTab(QWidget):
             return
         request_cfg["preserve_output"] = True
         request_cfg["json_schema_enabled"] = bool(request_cfg.get("json_schema_enabled", False))
-        read_debug = getattr(getattr(self, "cfg", None), "read_debug_logging", None)
-        if callable(read_debug):
-            request_cfg["_debug_logging"] = bool(read_debug())
+        request_cfg["_debug_logging"] = bool(self.cfg.read_debug_logging())
         self._advanced_provider_key = self._service_map()
         self._advanced_provider_config = dict(request_cfg)
         self._advanced_cancel = BatchRequestGate()
@@ -2879,9 +2823,7 @@ class TextTab(QWidget):
         self._advanced_cancel.set()
         self._advanced_write_safety.set()
         self._stop_schema_probe()
-        invalidate_pa = getattr(self, "_invalidate_provider_action", None)
-        if callable(invalidate_pa):
-            invalidate_pa()
+        self._invalidate_provider_action()
         gate = getattr(self, "_generation_gate", None)
         if gate is not None:
             gate.set()
@@ -2966,19 +2908,14 @@ class TextTab(QWidget):
                 button.setEnabled(not self._github_busy)
 
     def _set_provider_controls_busy(self, busy: bool) -> None:
-        if not busy:
-            if getattr(self, "_advanced_closing", False):
-                return
-            if any(
-                getattr(self, attr, False)
-                for attr in (
-                    "_generation_active",
-                    "_advanced_active",
-                    "_schema_probe_active",
-                    "_provider_action_active",
-                )
-            ):
-                return
+        if not busy and (
+            self._advanced_closing
+            or self._generation_active
+            or self._advanced_active
+            or self._schema_probe_active
+            or self._provider_action_active
+        ):
+            return
         widgets = (self.service_combo, self.base_url_edit, self.api_key_edit,
                    self.model_combo, self.temperature_edit, self.reasoning_combo,
                    self.refresh_button, self.test_button)
@@ -3131,7 +3068,7 @@ class TextTab(QWidget):
         ):
             return None, "Unsupported image URL scheme"
 
-        media_dir = getattr(self, "_frozen_ocr_media_root", None) or os.path.realpath(mw.col.media.dir())
+        media_dir = self._frozen_ocr_media_root or os.path.realpath(mw.col.media.dir())
         if parsed.scheme == "file":
             if parsed.netloc and parsed.netloc.lower() != "localhost":
                 return None, "Refusing to read an image outside the Anki media folder"

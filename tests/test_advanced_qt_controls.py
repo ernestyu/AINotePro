@@ -260,12 +260,19 @@ class ActualQtControlsTests(unittest.TestCase):
         scope["GenerationWorker"] = scope["GenerationWorker"]
         owner = scope["TextOwner"](); owner._advanced_closing = False; owner._schema_config_unavailable = False
         owner._collection_hooks_available = True; owner._generation_active = False; owner._schema_probe_active = False
-        owner._advanced_active = False; owner._field_mode = "easy"; owner._generation_run_id = 0
+        owner._advanced_active = False; owner._provider_action_active = False; owner._field_mode = "easy"; owner._generation_run_id = 0
+        owner._frozen_ocr_media_root = None
+        owner.cfg = SimpleNamespace(read_debug_logging=lambda: False)
         owner.json_schema_checkbox = QCheckBox()
         owner.browser = None; owner.editor = None; owner.note_ids = list(range(1, 21))
         owner._selected_note_ids = lambda: owner.note_ids
         owner._temperature_value = lambda: 0.7; owner._confirm_write_risk = lambda *_: True
-        owner._model_selection_changed = lambda: True; owner._current_provider_config = lambda: {"model": "model", "chat_endpoint": "https://example.test/chat"}
+        def _commit_model_cfg(_out_config=None):
+            if _out_config is not None:
+                _out_config.update({"model": "model", "chat_endpoint": "https://example.test/chat"})
+            return True
+        owner._model_selection_changed = _commit_model_cfg
+        owner._current_provider_config = lambda: {"model": "model", "chat_endpoint": "https://example.test/chat"}
         owner._service_map = lambda: "openai"; owner._valid_endpoint = lambda *_args, **_kwargs: True
         busy_states = []
         owner._set_provider_controls_busy = busy_states.append
@@ -337,6 +344,7 @@ class ActualQtControlsTests(unittest.TestCase):
         owner = scope["EndpointOwner"]()
         owner._loading_provider = False; owner._schema_probe_active = False; owner._schema_check_serial = 0
         owner._stop_schema_probe = lambda: None
+        owner._invalidate_provider_action = lambda: None
         owner._service_map = lambda: "openai"
         owner._apply_provider_capabilities = lambda: None
         owner._save_current_provider_config = lambda: True
@@ -356,7 +364,7 @@ class ActualQtControlsTests(unittest.TestCase):
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<endpoint>", "exec"), scope)
         owner = scope["EndpointOwner"](); owner._loading_provider = False; owner._advanced_closing = False
         owner._schema_probe_active = False; owner._schema_check_serial = 0
-        owner._stop_schema_probe = lambda: None; owner._service_map = lambda: "openai"
+        owner._stop_schema_probe = lambda: None; owner._invalidate_provider_action = lambda: None; owner._service_map = lambda: "openai"
         owner._save_current_provider_config = lambda: False; owner._apply_provider_capabilities = lambda: None
         owner.model_combo = QComboBox(); owner.model_combo.addItem("model")
         owner.base_url_edit = QLineEdit("unsaved"); owner.json_schema_checkbox = QCheckBox(); owner.json_schema_checkbox.setChecked(True)
@@ -390,10 +398,13 @@ class ActualQtControlsTests(unittest.TestCase):
         warnings = []; scope = {"showWarning": warnings.append}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<model>", "exec"), scope)
         owner = scope["ModelOwner"](); owner._loading_provider = False; owner._active_model = "model"
+        owner._schema_probe_active = False; owner._schema_check_serial = 0
+        owner._stop_schema_probe = lambda: None; owner._invalidate_provider_action = lambda: None
         owner._reasoning_by_model = {}; owner.model_combo = QComboBox(); owner.model_combo.addItem("model")
         owner.reasoning_combo = QComboBox(); owner.reasoning_combo.addItem("Default", "default")
         owner.json_schema_checkbox = QCheckBox(); owner.json_schema_checkbox.setChecked(True)
-        owner._service_map = lambda: "openai"; owner._current_provider_config = lambda: {}
+        owner._service_map = lambda: "openai"; owner._form_provider_config = lambda: {}
+        owner._save_current_provider_config = lambda: True
         class Config:
             def schema_model_state(self, *_): raise OSError("read failed")
         owner.cfg = Config()
@@ -402,7 +413,6 @@ class ActualQtControlsTests(unittest.TestCase):
         self.assertFalse(owner.json_schema_checkbox.isChecked())
         self.assertTrue(warnings)
         owner.cfg.schema_model_state = lambda *_: ({"enabled": True, "verified": True}, "key")
-        owner._save_current_provider_config = lambda: True
         self.assertTrue(owner._model_selection_changed())
         self.assertFalse(owner._schema_config_unavailable)
         self.assertTrue(owner.json_schema_checkbox.isChecked())
@@ -414,10 +424,10 @@ class ActualQtControlsTests(unittest.TestCase):
         cls = ast.ClassDef(name="SchemaOwner", bases=[], keywords=[], body=[method], decorator_list=[])
         warnings = []; scope = {"showWarning": warnings.append}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<schema>", "exec"), scope)
-        owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._schema_check_serial = 0
+        owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._provider_action_active = False; owner._schema_check_serial = 0
         owner.json_schema_checkbox = QCheckBox(); owner.json_schema_checkbox.setChecked(True)
         owner._service_map = lambda: "openai"
-        owner._current_provider_config = lambda: {"model": "model"}
+        owner._form_provider_config = lambda: {"model": "model"}
         class Config:
             def _schema_endpoint_identity(self, *_): return "identity"
             def schema_generation(self): raise OSError("read failed")
@@ -464,13 +474,14 @@ class ActualQtControlsTests(unittest.TestCase):
                 class Config:
                     def _schema_endpoint_identity(self, *_): return "identity"
                     def schema_generation(self): return 1
+                    def read_debug_logging(self): return False
                     def confirm_schema_model_state(self, *_): saved.append(True)
                 scope = {"showWarning": warnings.append, "BatchRequestGate": BatchRequestGate, "AsyncTask": Task,
                          "ProviderRequestError": ProviderRequestError, "create_provider": lambda *_: Provider(),
                          "_SCHEMA_CHECK_WORKERS": workers, "json": json, "uuid": uuid}
                 exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<schema>", "exec"), scope)
-                owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._schema_check_serial = 0
-                owner.cfg = Config(); owner._service_map = lambda: "openai"; owner._current_provider_config = lambda: {"model": "model"}
+                owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._provider_action_active = False; owner._schema_check_serial = 0
+                owner.cfg = Config(); owner._service_map = lambda: "openai"; owner._form_provider_config = lambda: {"model": "model"}
                 owner._set_provider_controls_busy = lambda busy: owner.json_schema_checkbox.setEnabled(not busy)
                 owner.json_schema_checkbox = QCheckBox(); owner._json_schema_toggled(True)
                 self.assertTrue(observed["token"].startswith("schema_test_"))
@@ -508,6 +519,7 @@ class ActualQtControlsTests(unittest.TestCase):
             def __init__(self): self.saved = []
             def _schema_endpoint_identity(self, *_): return "identity"
             def schema_generation(self): return 1
+            def read_debug_logging(self): return mode != "off"
             def confirm_schema_model_state(self, *_):
                 if mode == "save_failure": raise OSError("save failed")
                 self.saved.append(True)
@@ -536,9 +548,9 @@ class ActualQtControlsTests(unittest.TestCase):
                         "ProviderRequestError": ProviderRequestError, "create_provider": create_provider, "_SCHEMA_CHECK_WORKERS": set(),
                         "json": json, "uuid": SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fixed_nonce"))}
                     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<schema>", "exec"), owner_scope)
-                    owner = owner_scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._schema_check_serial = 0
+                    owner = owner_scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._provider_action_active = False; owner._schema_check_serial = 0
                     owner.cfg = cfg; owner._service_map = lambda: provider
-                    owner._current_provider_config = lambda: {"provider_key": provider, "base_url": "http://example.test", "model": "model", "api_key": "secret"}
+                    owner._form_provider_config = lambda: {"provider_key": provider, "base_url": "http://example.test", "model": "model", "api_key": "secret"}
                     owner.json_schema_checkbox = QCheckBox()
                     owner._set_provider_controls_busy = lambda busy: owner.json_schema_checkbox.setEnabled(not busy)
                     def post(_url, **kwargs):
@@ -612,8 +624,8 @@ class ActualQtControlsTests(unittest.TestCase):
                      "ProviderRequestError": ProviderRequestError, "create_provider": create_provider, "_SCHEMA_CHECK_WORKERS": set(),
                      "json": json, "uuid": SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fixed_nonce"))}
             exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<schema>", "exec"), scope)
-            owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._schema_check_serial = 0
-            owner.cfg = cfg; owner._service_map = lambda: "openai"; owner._current_provider_config = lambda: dict(settings)
+            owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._provider_action_active = False; owner._schema_check_serial = 0
+            owner.cfg = cfg; owner._service_map = lambda: "openai"; owner._form_provider_config = lambda: dict(settings)
             owner.json_schema_checkbox = QCheckBox()
             owner._set_provider_controls_busy = lambda busy: owner.json_schema_checkbox.setEnabled(not busy)
             def post(_url, **kwargs):
@@ -655,12 +667,13 @@ class ActualQtControlsTests(unittest.TestCase):
         class Config:
             def _schema_endpoint_identity(self, *_): return "identity"
             def schema_generation(self): return 1
+            def read_debug_logging(self): return False
             def confirm_schema_model_state(self, *_): saved.append(True)
         scope = {"showWarning": warnings.append, "BatchRequestGate": BatchRequestGate, "AsyncTask": Task,
                  "ProviderRequestError": ProviderRequestError, "_SCHEMA_CHECK_WORKERS": workers, "json": json, "uuid": uuid}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<schema>", "exec"), scope)
-        owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._schema_check_serial = 0
-        owner.cfg = Config(); owner._service_map = lambda: "openai"; owner._current_provider_config = lambda: {"model": "model"}
+        owner = scope["SchemaOwner"](); owner._loading_provider = False; owner._advanced_closing = False; owner._provider_action_active = False; owner._schema_check_serial = 0
+        owner.cfg = Config(); owner._service_map = lambda: "openai"; owner._form_provider_config = lambda: {"model": "model"}
         owner.json_schema_checkbox = QCheckBox()
         owner._set_provider_controls_busy = lambda busy: owner.json_schema_checkbox.setEnabled(not busy)
         owner._json_schema_toggled(True); old = owner._schema_check_task; old_gate = owner._schema_probe_gate
@@ -689,6 +702,7 @@ class ActualQtControlsTests(unittest.TestCase):
         scope = {}; exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), "<probe>", "exec"), scope)
         owner = scope["ProbeOwner"](); owner._loading_provider = False; owner._schema_probe_active = True; owner._schema_check_serial = 0
         owner._schema_probe_gate = BatchRequestGate(); owner._set_provider_controls_busy = lambda _busy: None
+        owner._invalidate_provider_action = lambda: None
         owner._service_map = lambda: "openai"; owner._apply_provider_capabilities = lambda: None
         owner._save_current_provider_config = lambda: True
         owner.cfg = type("Config", (), {"get_provider_config": lambda *_, **_kw: {"chat_endpoint": "https://b.test"}, "schema_model_state": lambda *_: ({}, "key")})()
@@ -731,6 +745,8 @@ class ActualQtControlsTests(unittest.TestCase):
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])),
                      "<OCR methods>", "exec"), scope)
         owner = scope["OCRModeOwner"]()
+        owner._advanced_closing = False; owner._generation_active = False
+        owner._advanced_active = False; owner._schema_probe_active = False; owner._provider_action_active = False
         owner._field_mode = "easy"
         owner._active_provider = "openai"
         owner._service_map = lambda: owner._active_provider
@@ -1043,7 +1059,9 @@ class ActualQtControlsTests(unittest.TestCase):
                         [bool(destination.item(i).flags() & Qt.ItemFlag.ItemIsEnabled) for i in range(destination.count())])
             owner._provider_switching = False
             owner._schema_check_serial = 0
+            owner._schema_probe_active = False
             owner._stop_schema_probe = lambda: None
+            owner._invalidate_provider_action = lambda: None
             owner.json_schema_checkbox = QCheckBox()
             owner._service_map = lambda: "vllm"
             owner._active_provider = "openai"
@@ -1070,7 +1088,7 @@ class ActualQtControlsTests(unittest.TestCase):
             owner._active_model = ""
             owner._loading_provider = False
             owner._local_server_address = lambda value: value.rsplit("/v1/", 1)[0]
-            owner._current_provider_config = lambda _provider: {}
+            owner._form_provider_config = lambda _provider=None: {}
             owner._legacy_chat_endpoint = lambda value: value
             owner._apply_provider_capabilities = lambda _provider: None
             owner._restore_provider_selection = lambda _provider: None

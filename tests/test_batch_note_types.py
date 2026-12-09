@@ -74,7 +74,7 @@ class BatchNoteTypeTests(unittest.TestCase):
         body = source[start:end]
         check = body.index("validate_batch_note_types(")
         self.assertLess(check, body.index("self._confirm_write_risk("))
-        self.assertLess(check, body.index("self._model_selection_changed()"))
+        self.assertLess(check, body.index("self._model_selection_changed("))
         self.assertLess(check, body.index("if self.image_checkbox"))
         self.assertLess(check, body.index("self.thread.start()"))
 

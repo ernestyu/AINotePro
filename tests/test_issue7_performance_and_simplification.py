@@ -1553,6 +1553,7 @@ class V09AsyncRefreshAndCheckTests(unittest.TestCase):
                         patch.object(text_tab, "showWarning", side_effect=warnings.append),
                     ):
                         tab = text_tab.TextTab(note_ids=[])
+                        self.assertFalse(hasattr(tab, "_provider_action_task"))
 
                         def spin_done(cond, timeout_s=3.0):
                             deadline = time.monotonic() + timeout_s
@@ -1566,8 +1567,11 @@ class V09AsyncRefreshAndCheckTests(unittest.TestCase):
                         tab._refresh_models()
                         self.assertLess(time.perf_counter() - t0, 0.08)
                         self.assertTrue(tab._provider_action_active)
+                        self.assertGreaterEqual(len(text_tab._PROVIDER_ACTION_WORKERS), 1)
+                        self.assertFalse(hasattr(tab, "_provider_action_task"))
                         self.assertFalse(tab.refresh_button.isEnabled())
-                        spin_done(lambda: not tab._provider_action_active)
+                        spin_done(lambda: not tab._provider_action_active and not text_tab._PROVIDER_ACTION_WORKERS)
+                        self.assertEqual(len(text_tab._PROVIDER_ACTION_WORKERS), 0)
                         self.assertEqual(tab.model_combo.currentText(), "manual-custom-id")
                         self.assertGreaterEqual(tab.model_combo.findText("srv-model-a"), 0)
                         self.assertTrue(tab.refresh_button.isEnabled())
@@ -1713,6 +1717,8 @@ class V09AsyncRefreshAndCheckTests(unittest.TestCase):
                         while text_tab._PROVIDER_ACTION_WORKERS and time.monotonic() < deadline:
                             app.processEvents()
                             time.sleep(0.01)
+                        self.assertEqual(len(text_tab._PROVIDER_ACTION_WORKERS), 0)
+                        self.assertFalse(hasattr(tab, "_provider_action_task"))
                         tab.close()
                         tab.deleteLater()
                         app.processEvents()

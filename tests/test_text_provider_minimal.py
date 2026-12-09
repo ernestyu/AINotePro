@@ -183,8 +183,14 @@ class TextProviderMinimalTests(unittest.TestCase):
                  "create_provider": lambda *_: Provider(), "showInfo": info.append, "showWarning": warnings.append,
                  "AsyncTask": SyncTask, "BatchRequestGate": BatchRequestGate, "_PROVIDER_ACTION_WORKERS": workers}
         exec(compile(ast.fix_missing_locations(module), "<model check>", "exec"), scope)
-        owner = scope["Tab"](); owner._model_selection_changed = lambda: True
-        owner._current_provider_config = lambda: {"base_url": "https://example.test", "model": "model", "temperature": .7}
+        owner = scope["Tab"]()
+        owner._advanced_closing = False; owner._generation_active = False
+        owner._advanced_active = False; owner._schema_probe_active = False
+        owner._provider_action_active = False; owner._provider_action_serial = 0; owner._provider_action_gate = None
+        owner._set_provider_controls_busy = lambda _busy: None
+        owner.cfg = type("Cfg", (), {"read_debug_logging": lambda _self: False})()
+        owner._model_selection_changed = lambda: True
+        owner._form_provider_config = lambda: {"base_url": "https://example.test", "model": "model", "temperature": .7}
         owner._service_map = lambda: "openai"; saved = []
         owner._save_current_provider_config = lambda: saved.append(True)
         owner._test_model(); owner._test_model()
@@ -247,10 +253,15 @@ class TextProviderMinimalTests(unittest.TestCase):
             def __init__(self):
                 self.cfg = Config(); self.reasoning_combo = Field(); self.refresh_button = Field(); self.image_checkbox = Field()
                 self.model_combo = Model(); self.saved = 0
+                self._advanced_closing = False; self._generation_active = False
+                self._advanced_active = False; self._schema_probe_active = False
+                self._provider_action_active = False; self._provider_action_serial = 0
+                self._provider_action_gate = None; self._loading_provider = False
             def _service_map(self): return "deepseek"
             def _model_selection_changed(self): return True
-            def _current_provider_config(self): return {"provider_key": "deepseek", "base_url": "https://proxy.example/api"}
+            def _form_provider_config(self): return {"provider_key": "deepseek", "base_url": "https://proxy.example/api"}
             def _save_current_provider_config(self): self.saved += 1; return True
+            def _set_provider_controls_busy(self, _busy): pass
 
         instance = Tab()
         for provider_key in PROVIDER_PRESETS:
@@ -301,6 +312,9 @@ class TextProviderMinimalTests(unittest.TestCase):
                 for name in ("service_combo", "base_url_edit", "api_key_edit", "model_combo", "temperature_edit",
                              "reasoning_combo", "refresh_button", "test_button"):
                     setattr(self, name, Widget())
+                self._advanced_closing = False; self._generation_active = False
+                self._advanced_active = False; self._schema_probe_active = False
+                self._provider_action_active = False
                 self.parent = Window(); self.capabilities = 0
             def window(self): return self.parent
             def _apply_provider_capabilities(self): self.capabilities += 1

@@ -137,3 +137,37 @@
   - `PYTHONPATH=/Applications/Anki.app/Contents/Resources/app_packages QT_QPA_PLATFORM=offscreen python3.13 -m unittest tests/test_issue7_performance_and_simplification.py tests/test_advanced_qt_controls.py tests/test_text_provider_minimal.py tests/test_issue4_regressions.py tests/test_batch_note_types.py tests/test_main_dialog_close.py -b -v`：运行 **158** 个测试，**155 通过、0 失败、0 错误、3 跳过**（仅跳过 headless `tts_tab` 替身专用的 V01/V03 注入测试）。
   - `python3 -m compileall -q __init__.py ainotepro tests`：退出码 `0`。
 - 真实 Windows/Linux、真实远端服务及本地桌面 Anki 实机最终验收仍保持 **`NOT_VERIFIED`**。
+
+## 8. 开发后架构把关局部整改记录（B01-IMP）
+
+基于 `df6fdd3da99de56af19cea4bce093e1104c81c1c`，完成架构把关提出的唯一阻塞项 **B01-IMP** 整改（状态继续保持 `PENDING IMPLEMENTATION AUDIT`）：
+
+### B01-IMP-A — 删除生产代码中的测试替身兼容分支（`ainotepro/ui/text_tab.py`）
+
+1. 在 `TextTab.__init__()` 显式初始化 `self._schema_probe_active = False` 与 `self._frozen_ocr_media_root: Optional[str] = None`，消除相关后续读取的缺省保护必要。
+2. 删除本轮新增且仅服务不完整 AST 测试对象的内部方法/属性存在性判断与回退路径：
+   - `_save_current_provider_config()`：直接调用 `self._form_provider_config(provider_key=pv)`。
+   - `_model_selection_changed()`：删除 `form_fn`/`save_fn`/`if form_cfg is None` 及属性 `getattr(..., 0/False)` 兼容，直接按 **F05-R1/F05-R2 顺序**执行 `form_cfg = self._form_provider_config()` → `if not self._save_current_provider_config(): return False` → 一次 `self.cfg.schema_model_state(...)`，未恢复 `_last_saved_endpoint_text`。
+   - `_json_schema_toggled()`（含 `okay()` 与异常处理）：直接调用 `self._form_provider_config()`、访问 `self._provider_action_active` 及 `self.cfg.read_debug_logging()`。
+   - `_populate_provider_cfg()`、`_endpoint_edited()`：直接访问 `self._schema_probe_active`、`self._schema_check_serial`，直接调用 `self._invalidate_provider_action()` 与 `self._form_provider_config(pv)`。
+   - `_apply_provider_capabilities()`、`_set_provider_controls_busy()`：将五项已初始化布尔状态检查直接写作直接属性布尔表达式，删除 `getattr` 循环。
+   - `_refresh_models()`、`_test_model()`：直接访问 `self._advanced_closing`/`_generation_active`/`_advanced_active`/`_schema_probe_active`/`_provider_action_active`/`_provider_action_serial`/`_loading_provider`，直接调用 `self._form_provider_config()`、`self._set_provider_controls_busy(...)`、`self.cfg.read_debug_logging()`。
+   - `on_generate_text()`：删除 `if callable(getattr(self, "_form_provider_config", None)): ... else: ...` 双分支与 `read_debug` 回退，统一走 `request_cfg = {}; self._model_selection_changed(_out_config=request_cfg)` 与 `self.cfg.read_debug_logging()`。
+   - `_start_advanced_generation()`、`_abandon_advanced_task()`、`_extract_image_reference()`：分别直接访问 `self._provider_action_active` / `self.cfg.read_debug_logging()`、`self._invalidate_provider_action()` 与 `self._frozen_ocr_media_root`。
+3. 保留的既有/真实防御性判断及生产依据：`os`/`stat` 跨平台属性检查（POSIX vs Windows）、`Exception` 安全摘要字段读取（`category`/`safe_summary`）、`Qt`/`gui_hooks` 与懒创建对话框控件检查（如 `json_schema_checkbox`、窗口按钮、`_generation_gate`、`_schema_probe_gate`、`_advanced_progress`）、外部 `mw.col.media.dir` 接口边界以及既有 `self._schema_config_unavailable`。
+
+### B01-IMP-B — 删除冗余状态 `_provider_action_task`
+
+- 全仓删除 `self._provider_action_task` 的初始化、赋值与清空（`TextTab.__init__`、`_invalidate_provider_action`、`_refresh_models`、`_test_model`）；worker 引用生命周期继续完全由 `_PROVIDER_ACTION_WORKERS` 与 `AsyncTask.finished` 管理，请求隔离与门禁继续由 `_provider_action_serial`、`_provider_action_gate` 与 `_provider_action_active` 承担。
+
+### 测试侧同步与 B01-IMP 回归验证结果
+
+- 补齐 AST 提取测试对象的标准 `TextTab` 内部属性/方法契约，未减弱任何断言或增加 skip/xfail：
+  - `tests/test_batch_note_types.py`：兼容 `self._model_selection_changed(_out_config=...)` 调用形式。
+  - `tests/test_text_provider_minimal.py`（3 处）与 `tests/test_advanced_qt_controls.py`（12 处）：在 AST 提取桩上补全 `_form_provider_config`、`_invalidate_provider_action`、`cfg.read_debug_logging` 及五项控件忙/关闭标志，真实对齐生产接口。
+  - `tests/test_issue7_performance_and_simplification.py`：`V09AsyncRefreshAndCheckTests` 增加断言验证无 `_provider_action_task` 属性，且在途期间 `_PROVIDER_ACTION_WORKERS` 持有 worker 并在结束后清理为空。
+- **T04 定向及必要回归套件**（`PYTHONPATH=/Applications/Anki.app/Contents/Resources/app_packages QT_QPA_PLATFORM=offscreen python3.13 -m unittest tests/test_issue7_performance_and_simplification.py tests/test_advanced_qt_controls.py tests/test_text_provider_minimal.py tests/test_issue4_regressions.py tests/test_batch_note_types.py tests/test_main_dialog_close.py -b -v`）：运行 **158** 个测试，**155 通过、0 失败、0 错误、3 跳过**（仅跳过 headless `tts_tab` 替身专用 V01/V03 注入测试）。
+- **全量发现复核**（`PYTHONPATH=/Applications/Anki.app/Contents/Resources/app_packages QT_QPA_PLATFORM=offscreen python3.13 -m unittest discover -b -s tests -p "test_*.py" -v`）：运行 **389** 个测试，**387 通过、0 失败、0 错误、2 跳过**（同进程多模块顺序下的 `RealQtAndAnkiCollectionTests` 跳过）。
+- **无头 `python3` 补跑**（`python3 -m unittest tests/test_issue7_performance_and_simplification.py tests/test_batch_note_types.py tests/test_advanced_ui_state.py tests/test_main_dialog_close.py -b -v`）：运行 **44** 个测试，**34 通过、0 失败、0 错误、10 跳过**（3 项 V01/V03 headless stub 测试均在此通过）。
+- **字节码编译校验**（`python3 -m compileall -q __init__.py ainotepro tests`）：退出码 `0`。
+- 真实 Windows/Linux、真实外部远端服务及本地桌面 Anki 实机最终验收仍保持 **`NOT_VERIFIED`**。
