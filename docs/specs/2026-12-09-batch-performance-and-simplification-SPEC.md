@@ -1,8 +1,8 @@
 # AINotePro — Audio / Text 批处理性能与机制精简候选 SPEC（Issue #7）
 
-- **日期**：2026-12-09（第三版，第二轮独立技术设计审计 F05-R1 / F06-R1 局部整改）
-- **状态**：**DRAFT / NOT AUTHORIZED**（范围设计阶段已获架构把关 `ARCHITECTURE PASS`；首版 `9c783edc51a7e86337bf0dfd30ef72d6719ce5dc` 经第一轮独立技术设计审计裁决 `FAIL`（F01–F06 及 V10）；第二版 `c2a7ccb1bba71352614b16a76be74126acbcc37d` 经第二轮独立技术设计审计关闭 F01–F04 及 V10，仅保留 F05-R1 与 F06-R1 两项局部整改；本版完成该两项修订，提交独立技术设计审计局部复核；**尚未获技术设计 PASS、架构把关最终复核与用户实施授权，禁止据此启动代码开发、修改 PR #6、触碰真实 Anki 数据、触发 GitHub Actions 或发布**）。
-- **设计来源与范围决定**：[Issue #7](https://github.com/ernestyu/AINotePro/issues/7)（用户已确认范围决定 D01–D05，2026-12-09）；独立复核参考用户提供的 `ISSUE-7-AUDIT-REPORT.md`（未提交远程仓库，其中所有耗时、内存与收益比例均为静态推断/估算，保持 `NOT_VERIFIED`）。
+- **日期**：2026-12-09（第四版，架构把关 B01 / 用户裁决 D06 局部整改）
+- **状态**：**DRAFT / NOT AUTHORIZED**（范围设计阶段已获架构把关 `ARCHITECTURE PASS`；首版 `9c783edc51a7e86337bf0dfd30ef72d6719ce5dc`、第二版 `c2a7ccb1bba71352614b16a76be74126acbcc37d`、第三版 `b8fffa9a3f41fcfc36a65012b829a2acc0cb6975` 完成技术设计审计后，独立架构把关对 `b8fffa9a` 裁决 `ARCHITECTURE BLOCK`，唯一阻塞项为 B01——P07 文件安全机制过度设计；用户已正式批准 D06 方案 A，本版仅对 P07、D06、V05 及直接关联说明做局部精简整改，其余九项优化保持不变，提交原独立技术审计人增量复核及架构把关关闭 B01；**尚未获得用户实施授权，禁止据此启动代码开发、修改 PR #6、触碰真实 Anki 数据、触发 GitHub Actions 或发布**）。
+- **设计来源与范围决定**：[Issue #7](https://github.com/ernestyu/AINotePro/issues/7)（用户已确认范围及安全模型决定 D01–D06，2026-12-09）；独立复核参考用户提供的 `ISSUE-7-AUDIT-REPORT.md`（未提交远程仓库，其中所有耗时、内存与收益比例均为静态推断/估算，保持 `NOT_VERIFIED`）。
 - **遵循治理规则**：`AGENTS.md`、`agents/design-audit.md`、`agents/architecture-review.md`、`docs/DEVELOPMENT-WORKFLOW.md`（`origin/main` 基线 `0a03fdbe38fc6ee841992e17480146b2fcfba2f3`）。
 
 ---
@@ -17,11 +17,11 @@
 
 **基线差异边界（静态核实 `0a03fdbe..8efad687`）**：
 - **Text 受影响路径**（`openai_text.py`、`ollama_text.py`、`_protocol.py`、`_diagnostics.py`、`advanced_batch.py` 及 `text_tab.py` 的全部 P06/P07/P08/P09/P10/P12/P13 路径）：在 `origin/main` 与 PR #6 间实质一致（`text_tab.py` 仅差 Library v2 导入导出提示文案）。
-- **Audio 受影响路径**（P01/P02/P03 涉及 `tts_tab.py`、`kokoro_gradio.py`、`audio_provenance.py`）：PR #6 引入了 Breeze/Studio、共用 `_gradio_transport.py`、Collection 身份（F10）与提交阶段分类（F12）。本 SPEC 按 Issue #7 固定引用基线 `8efad687` 定义完整的 Audio 边界（保留 F10/F12 及 Breeze B02 对齐）；若实施前 PR #6 先行修订或未合入 `main`，必须先按最终接受基线增量对齐受影响的 Audio 条款与行号，再启动实施。
+- **Audio 受影响路径**（P01/P02/P03 涉及 `tts_tab.py`、`kokoro_gradio.py`、`audio_provenance.py`）：PR #6 引入了 Breeze/Studio、共用 `_gradio_transport.py`、Collection 身份（F10）与提交阶段分类（F12）。本 SPEC 按 Issue #7 固定引用基线 `8efad687` 定义完整的 Audio 边界（保留 F10/F12 及 Breeze B02 对齐）；固定 `main` 与 PR #6 基线之间尚未完整核查的必要回归证据仍须在实施前按最终接受基线完成对齐，不因 B01 局部整改而取消；若实施前 PR #6 先行修订或未合入 `main`，必须先按最终接受基线增量对齐受影响的 Audio 条款与行号，再启动实施。
 
 ---
 
-## 1. 获准范围、排除项与非目标（D01–D05）
+## 1. 获准范围、排除项与非目标（D01–D06）
 
 ### 1.1 用户已确认的产品范围决定
 
@@ -32,6 +32,7 @@
 | **D03** | Text Debug Logging 开关从下一批次生效；每批/独立操作开始时读取一次最新权威值 | 产品范围已确认，实施待授权 |
 | **D04** | OCR 处理当前卡片时按需读取当前图片文件内容；文件删除、路径非法或读取失败则该项失败并显示安全具体原因 | 产品范围已确认，实施待授权 |
 | **D05** | 纳入 **P01、P02、P03、P06、P07、P08、P09、P10、P12、P13** 共 10 项；**P04、P05 不做**，**P11 暂缓** | 产品范围已确认，实施待授权 |
+| **D06** | 批准方案 A：保留必要的 OCR 路径及媒体安全检查，接受针对同用户并发进程主动路径替换攻击的残余 TOCTOU 风险，删除加强型 POSIX/Windows 路径竞争防御协议；其余九项保持不变，暂不授权开发 | 安全模型已确认，实施待授权 |
 
 ### 1.2 明确排除项（不做 / 暂缓）
 
@@ -43,7 +44,7 @@
 
 ### 1.3 架构红线（禁止事项）
 
-禁止在本轮引入以下任何一项：SQLite 或替代 Audio 来源索引/缓存、通用配置或网络缓存框架、全局 Text/Audio 异步调度器、线程池或并行 LLM/TTS 并发请求、跨媒体与 Collection 事务、通用跨平台文件安全框架或第三方依赖、修改 UtterFolio Studio/Lite 服务端、主动创建/修改/触发 GitHub Actions、操作真实 Anki 用户数据、借本 SPEC 修改 PR #6 或提前发布。
+禁止在本轮引入以下任何一项：SQLite 或替代 Audio 来源索引/缓存、通用配置或网络缓存框架、全局 Text/Audio 异步调度器、线程池或并行 LLM/TTS 并发请求、跨媒体与 Collection 事务、通用跨平台文件安全框架、第三方依赖、媒体监控、文件身份缓存、POSIX `dir_fd` 逐级打开或根目录 inode 冻结协议、Windows `ctypes`/Win32 原生文件访问流程、修改 UtterFolio Studio/Lite 服务端、主动创建/修改/触发 GitHub Actions、操作真实 Anki 用户数据、借本 SPEC 修改 PR #6 或提前发布。
 
 ---
 
@@ -57,7 +58,7 @@
 | **P02** | `docs/specs/audio-v2-kokoro-profiles-implementation-spec.md`；`docs/specs/2026-12-08-utterfolio-studio-audio-integration-SPEC.md`（§7.1、§7.2、T02/T02b/T02e） | Kokoro 校验并解析 `/synthesize` 第二个 Download 输出，URL 不同时第二次下载并比对 SHA256 | Kokoro 对齐 Breeze B02：保留三返回协议形状检查（第二输出位置必须存在），但完全忽略第二输出的内容，仅解析、下载并验证第一个 Audio 输出 |
 | **P03** | `ainotepro/ui/tts_tab.py` 现行 `_advance` 实现 | Edge-TTS 在所有推进路径（含本地 skip/校验失败、取消收尾、最后一项完成）均固定等待 500ms | 仅在两次真实 Edge 远端请求之间保留 ≥500ms 既有冷却；未发请求的本地分支、取消后收尾与最后一项结束零额外冷却等待；冷却等待期间取消及时结算并结束批次 |
 | **P06** | `docs/specs/2026-12-02-text-streaming-cancel-json-schema-diagnostics-SPEC.md`；`docs/ARCHITECTURE.md`（Text 请求、协议与诊断） | 每次实际 HTTP 尝试均重读磁盘 `user_config.json` 以支持批次运行中热切换 Debug Logging | 每批次及独立 Check/Schema probe 开始时读取一次权威磁盘布尔值并冻结至本批结束（D03）；未提供显式冻结键的直接 Provider 调用继续读取最新磁盘值 |
-| **P07** | `docs/specs/2026-12-02-text-streaming-cancel-json-schema-diagnostics-SPEC.md`（§4.2）现行实现 | OCR 在 Qt 主线程启动前一次性读取并 Base64 编码全部选中笔记的本地图片 | 主线程仅做静态 `<img src>` 解析与冻结媒体目录身份；worker 逐项按需安全打开、编码并在单次请求后释放（D04）；修正无引号 `src` 正则 `[^\\s>]` → `[^\s>]` |
+| **P07** | `docs/specs/2026-12-02-text-streaming-cancel-json-schema-diagnostics-SPEC.md`（§4.2）现行实现（以及本 SPEC 前版加强型路径竞争防御草案） | OCR 在 Qt 主线程启动前一次性读取并 Base64 编码全部选中笔记的本地图片（前版草案曾引入 POSIX `dir_fd`/inode 冻结与 Windows Win32 `ctypes` 专项防 TOCTOU 协议） | 按 D04/D06（方案 A）：主线程仅做静态 `<img src>` 解析与冻结媒体根目录路径；worker 逐项按需以标准 Python 文件机制读取、验证路径边界并释放资源；接受同用户并发进程主动路径替换攻击的残余 TOCTOU 风险；修正无引号 `src` 正则 `[^\\s>]` → `[^\s>]` |
 | **P08** | `openai_text.py` / `ollama_text.py` 现行 `iter_content(chunk_size=1)` 与 `_protocol.py` `buffer += ...` 扫描 | 固定逐字节迭代并重复从头扫描 `buffer` | `_protocol.py` 改为片段列表在完整行拼接；`chunk_size` 由隔离实验决定，无合理收益或影响实时性时允许保留 `chunk_size=1` |
 | **P12** | `text_tab.py` 现行 `_refresh_models` / `_test_model` 同步调用 | 点击 Refresh / Check 在 Qt 主线程同步阻塞执行网络请求 | 复用现有 `AsyncTask` 在后台执行，冻结配置与操作身份，完整覆盖四条收尾结算路径与控件所有权互斥 |
 
@@ -162,49 +163,42 @@
 
 ---
 
-### 3.5 P07 — OCR 后台按需读图、平台最小安全打开与正则修正（D04 / F04 / F05）
+### 3.5 P07 — OCR 后台按需读图、最小路径安全边界与正则修正（D04 / D06 / B01）
 
-- **受影响文件**：`ainotepro/ui/text_tab.py`（`GenerationWorker`、`on_generate_text`、`_html_to_prompt_text`、`_extract_image_reference` 拆分为主线程静态解析/根目录身份冻结 + 后台按平台最小安全打开辅助）。
+- **受影响文件**：`ainotepro/ui/text_tab.py`（`GenerationWorker`、`on_generate_text`、`_html_to_prompt_text`、`_extract_image_reference` 拆分为主线程轻量静态解析 + 后台标准库按需读图辅助）。
+- **已按 B01 与用户裁决 D06（方案 A）彻底删除的前版要求**：本节不再包含 POSIX 媒体根目录设备/inode 身份冻结协议、POSIX 基于 `dir_fd` 的逐级目录打开协议、Windows `ctypes`/Win32 原生文件访问流程（`CreateFileW`/`GetFileType`/`GetFileInformationByHandle`/`GetFinalPathNameByHandleW`/`ReadFile`/`CloseHandle`、卷与目录索引跟踪、句柄四重校验）以及针对同用户并发进程主动路径替换攻击的专项防御；不得以简化封装、替代安全库、辅助服务或其他名称重新引入上述机制，也不新增第三方依赖、通用文件访问框架、媒体监控或文件身份缓存。
 - **精确行为合同**：
-  1. **主线程准备阶段（不读本地图片文件、不 Base64、不批量 `stat`/哈希）**：
-     - **冻结媒体根目录身份**：主线程将 `mw.col.media.dir()` 规范化为实际根目录路径并验证其为真实目录，捕获平台对应的冻结根目录身份（`mw.col` 绝不传给 worker 访问）：
-       - POSIX：规范化 `media_root = os.path.realpath(mw.col.media.dir())`，以 `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`（附加 `O_CLOEXEC` 若可用）短暂打开根目录并 `os.fstat(fd)`，确认 `stat.S_ISDIR(st.st_mode)` 后冻结 `(media_root, st.st_dev, st.st_ino)`，并在 `finally` 立即关闭该临时 `fd`（不跨线程长期持有 `fd`）；
-       - Windows：以标准库 `ctypes` 调用 Win32 `CreateFileW`（带 `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`）打开规范化 `media_root` 目录句柄，校验其为真实目录且非重解析点（若 `mw.col.media.dir()` 含符号链接父路径，先以 `os.path.realpath` 规范后再打开验证），通过 `GetFinalPathNameByHandleW(..., FILE_NAME_NORMALIZED)` 取得内核规范化根路径 `frozen_root_final` 及 `GetFileInformationByHandle` 的卷/目录文件索引 `(volume_serial, file_index_high, file_index_low)`，在 `finally` 立即 `CloseHandle`。
-       - 若主线程无法验证有效媒体根目录，则拒绝进入本地文件读取并提示错误。
+  1. **主线程准备阶段（复用现有 OCR 输入准备流程，不预载本地图片）**：
+     - 冻结原 Collection 的媒体根目录路径（如 `media_root = os.path.realpath(mw.col.media.dir())`）；`mw.col` 绝不传给 worker 访问。
      - 合并 `text_tab.py:2285` 对同一 `src_text` 重复调用的 `_html_to_prompt_text(src_text)` 为一次。
-     - 静态解析首个 `<img ... src=...>` 标签：
-       - **修正既有正则 bug（`text_tab.py:2754`）**：将 raw string 中无引号 `src` 的字符类由 `[^\\s>]`（实际排除了 `\` 与字母 `s`）修正为 `[^\s>]`（排除空白符与 `>`），保留双引号、单引号和大小写不敏感匹配。
+     - 提取第一张图片的 `<img ... src=...>` 引用及必要 Prompt：
+       - **修正既有正则 bug（`text_tab.py:2754`）**：将 raw string 中无引号 `src` 的字符类由 `[^\\s>]`（实际排除了 `\` 与字母 `s`）修正为 `[^\s>]`（排除空白符与 `>`），保留双引号、单引号与大小写不敏感匹配。
        - 缺失 `<img>` 或 `src` 为空：计入 `preparation_failures`，不入 worker；
        - 远程 `http://` / `https://` URL：保持原隐私安全拒绝，计入 `preparation_failures`，不入 worker；
        - 内嵌 `data:image/...`：直接作为已就绪载荷透传（既有语义不变）；
-       - 其余本地图片引用（相对媒体文件名或 `file://` URL）：解析并规范化为相对路径分段 `rel_parts`（拒绝空段、`"."`/`".."`、控制符、驱动器前缀、UNC 路径 `\\server\share`、Windows 设备命名空间 `\\.\`/`\\?\`、Alternate Data Streams `:`、Windows 保留设备名 `CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9` 及词法逃出冻结根目录的路径，归入 `preparation_failures`），仅将轻量媒体目标描述与构造好的 `prompt` 放入 `items`。
-     - 若全部笔记在主线程静态校验阶段已失败（`not items`），保持原警告退出行为，不创建进度对话框与 worker。
-  2. **后台 Worker 阶段（按需读取、单张内存释放、句柄零泄漏）**：
-     - `GenerationWorker.run()` 在循环处理当前项时，**先检查 `self.gate.is_set()`**，确认未取消后才按需打开当前图片文件、读取字节并编码为 `data:<mime>;base64,<b64>`，传给 `provider.generate_image_response(image_ref, prompt, cfg)`，当前项结束（含异常）后立即丢弃局部变量引用，使普通本地图片的 Base64 峰值内存随**单张图片**而非 N 张总量增长。
-     - **句柄释放不变量**：所有打开的目录/文件描述符或 Win32 句柄均在局部 `try/finally` 中严格关闭，确保在成功、失败（含异常/类型拒绝/路径拒绝）及取消路径下**零句柄泄漏**。
-  3. **POSIX 最小安全打开合同（F04）**：
-     - 适用 macOS / Linux（`os.O_NOFOLLOW`、`os.O_NONBLOCK` 及 `dir_fd` 可用）：
-     - **步骤 1（根目录身份验证）**：以 `os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK`（附加 `O_CLOEXEC` 若可用）打开冻结的 `media_root` 得到 `cur_fd`；立即 `root_st = os.fstat(cur_fd)`，验证 `stat.S_ISDIR(root_st.st_mode)` 且 **`(root_st.st_dev, root_st.st_ino) == (expected_dev, expected_ino)`**。若根目录被替换为符号链接、重建为其他目录或父路径被偷换导致设备/inode 不一致，立即关闭并拒绝读取。
-     - **步骤 2（中间目录逐段防替换打开）**：对 `rel_parts[:-1]` 中每一目录段，以 `os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec, dir_fd=cur_fd)` 逐级进入，立即关闭前一级 `cur_fd` 并检验新 `fd` 为 `stat.S_ISDIR`。
-     - **步骤 3（最终文件非阻塞防跟随打开）**：对 `rel_parts[-1]` 使用 **`os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec, dir_fd=cur_fd)`** 打开（**严禁省略 `O_NONBLOCK` 执行阻塞式 `open`，防止 FIFO / 命名管道在 `open` 阶段永久挂死**），随后立即 `leaf_st = os.fstat(leaf_fd)`，验证 **`stat.S_ISREG(leaf_st.st_mode)`**；任何 FIFO、目录、字符/块设备、socket 或符号链接（`ELOOP`）均立即关闭 `fd` 并拒绝读取。
-     - **步骤 4（同句柄读取）**：直接从已验证的 `leaf_fd` 读取全部字节（常规文件在 POSIX 上带 `O_NONBLOCK` 可正常读完），读毕在 `finally` 关闭全部句柄。
-  4. **Windows 最小安全打开合同（F05 / F05-R1，零第三方依赖、单一句柄所有权）**：
-     - 适用 `os.name == "nt"`，仅使用 Python 标准库 `os`、`stat`、`ctypes`（调用 `kernel32.dll`），**不引入通用跨平台安全框架或任何第三方依赖**，且**绝不默认拒绝正常 Windows 本地媒体文件**。
-     - **步骤 1（打开前路径与中间重解析点预检）**：从冻结 `media_root` 拼接规范化 `rel_parts`，逐段 `os.lstat` 检查根目录及每个中间目录段均存在、为目录且不含 `stat.FILE_ATTRIBUTE_REPARSE_POINT`（拒绝符号链接、目录联接 junction、挂载点）；若检测到异常重解析点则立即拒绝。
-     - **步骤 2（最终文件不跟随重解析点打开）**：通过标准库 `ctypes` 调用 Win32 `CreateFileW` 打开目标路径（使用 `GENERIC_READ`、`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`、`OPEN_EXISTING`、`FILE_FLAG_OPEN_REPARSE_POINT`；同时传入 `\\?\` 规范扩展路径或经前置过滤排除保留设备名）。使用 `FILE_FLAG_OPEN_REPARSE_POINT` 确保打开符号链接/重解析点本身而不跟随跳转，且前置已拦截设备/管道命名空间。
-     - **步骤 3（已打开内核句柄四重验证，读任何字节之前）**：
-       1. `GetFileType(handle) == FILE_TYPE_DISK`（立即拒绝命名管道/控制台/字符设备）；
-       2. `GetFileInformationByHandle(handle)` 确认既不是目录（`FILE_ATTRIBUTE_DIRECTORY == 0`）也不是重解析点（`FILE_ATTRIBUTE_REPARSE_POINT == 0`）；
-       3. `GetFinalPathNameByHandleW(handle, ..., FILE_NAME_NORMALIZED)` 取得**已打开句柄本身的内核规范最终路径**，与主线程冻结的 `frozen_root_final` 做大小写无关 `os.path.commonpath` 严格前缀包含校验（即便打开瞬间中间目录被替换为指向媒体目录外的 junction，内核返回的最终句柄路径必然落于 `frozen_root_final` 之外，在读取首字节前即被拦截拒绝）；
-       4. 复核冻结根目录仍匹配主线程记录的 `(volume_serial, file_index_high, file_index_low)`（防止媒体根目录被整体移走/偷换）。
-     - **步骤 4（单一 `ReadFile` 读取与唯一 `CloseHandle` 所有权）**：**固定且仅使用 Win32 `ReadFile` 循环读取字节**，不使用 `msvcrt.open_osfhandle`（避免 CRT 文件描述符接管 `HANDLE` 后与 `CloseHandle` 产生重复关闭），不增加第二套读取实现。由**同一个局部函数**完整负责 `CreateFileW`、四重句柄验证、`ReadFile` 读取以及 `finally` 中对有效 `HANDLE` 的单次 `CloseHandle`，确保任何成功、验证拒绝或异常路径下每个有效句柄**恰好释放一次**。
-     - **诚实声明 Windows 平台边界（不夸大、不隐瞒）**：
-       - **严禁**将 `realpath` + `lstat` + `fstat` 的组合宣称为已经原子解决全部路径替换竞态；上述方案依赖**打开后的内核句柄级验证**（`FILE_FLAG_OPEN_REPARSE_POINT` + `GetFileType` + `GetFileInformationByHandle` + `GetFinalPathNameByHandleW`），合同要求正常 Windows 本地媒体文件（根目录与子目录常规图片）可被正确读取，同时拒绝最终文件 symlink/重解析点、非磁盘设备/管道、目录逃逸与指向媒体目录外的中间 junction 替换；真实 Windows 宿主机运行结果在实测前继续标记为 `NOT_VERIFIED`。
-       - **残余平台取舍透明说明**：因 Win32 `CreateFileW` 并非 POSIX `dir_fd` 逐段原子打开，理论上仍存在“具备本机同用户写权限的并发进程在打开瞬间将中间目录替换为指向*同一媒体目录内另一合法常规文件*的 junction”的极窄窗口。若未来需要消除该残余窗口，需使用未公开/底层 NT Native API（`NtCreateFile` 相对句柄）或拒绝 Windows OCR——本候选 SPEC **不引入**底层 NT Native 框架，亦不擅自拒绝正常 Windows 图片；如用户认为该残余取舍不可接受，须在架构把关或实施授权前明确裁决。
-  5. **D04 错误分类与安全摘要**：
-     - 文件不存在、路径非法/越界/根目录或中间目录替换/符号链接或重解析点/FIFO 或非磁盘设备、读取或编码失败，均构造受控安全摘要（例如 `Image file not found`、`Refusing to read an image outside the Anki media folder or through an unsafe file/link`、`Failed to read or encode image`），**不泄露本机绝对路径**，也不降级为笼统的网络失败；
-     - 该项标记为单条失败（非 `fatal_request_error`，不中断同批其余合法笔记），通过既有 `resultReady` → `_apply_generated_text_result` 计入失败统计，**绝不写入失败文本到笔记**，且不发起该项的 LLM 网络请求。
-     - 保留 Cancel / Collection 失效边界：已取消或窗口/Collection 失效后不再打开或发送下一项；已发出的在途请求遵循既有 Easy 写入安全合同。
+       - 其余本地图片引用（相对媒体文件名或 `file://` URL）：执行静态路径合法性检查（拒绝明显非法路径、控制字符、越界路径、UNC/设备命名空间等），不提前打开、读取或 Base64 编码全部本地图片，也不做全批 `stat`、Hash 或身份快照；仅将轻量图片引用、冻结的 `media_root` 与构造好的 `prompt` 放入 `items`。
+     - 若全部笔记在主线程准备阶段已失败（`not items`），保持原警告退出行为，不创建进度对话框与 worker。
+  2. **后台按需读取（复用现有 `GenerationWorker`，逐项顺序处理）**：
+     - 后台 worker 绝不访问 `mw.col`，也不重新获取当前 Collection 的媒体根目录。
+     - 处理当前本地图片项时按以下最小顺序执行：
+       1. 检查现有 Cancel（`self.gate.is_set()`）和 Collection 生命周期保护状态；若已取消或失效则停止，不再启动下一项图片读取或模型请求；
+       2. 根据冻结的 `media_root` 与图片引用构造目标路径；
+       3. 在实际打开前使用 Python 标准库重新规范化并验证路径（如 `os.path.realpath` 与 `os.path.commonpath` 验证位于 `media_root` 内）；
+       4. 拒绝目录越界、非法路径、远程 URL、明显不安全的符号链接、重解析点（如 `os.path.islink` / `os.lstat` 检查）及特殊文件（如目录、FIFO、设备文件、socket 等非普通文件）；
+       5. 使用标准 Python 文件读取机制打开并读取普通图片文件：
+          - **Windows**：直接使用标准 Python 文件访问接口（`open(...)` / 标准库 `os` / `stat`），**不调用 Win32 原生 API**；
+          - **POSIX**：允许使用必要的 `os.O_NONBLOCK`、`os.O_NOFOLLOW`、`os.fstat` 等局部标准库保护（例如以非阻塞方式打开后立即校验 `stat.S_ISREG`，避免 FIFO 阻塞及明显不安全的文件访问），但**不得**重新建立逐级 `dir_fd` 目录描述符协议或根目录设备/inode 冻结协议；
+          - 具体标准库函数组合由实施方在上述最小范围内选择，不新增通用文件访问抽象层；
+       6. Base64 编码后调用现有视觉 Provider（`provider.generate_image_response(image_ref, prompt, cfg)`）；
+       7. 当前项结束后（成功、失败或异常均在 `with` / `try...finally` 中关闭文件句柄并释放图片数据引用），使普通本地图片的 Base64 峰值内存随**单张图片**而非 N 张总量增长。
+  3. **安全模型与剩余风险说明（D06）**：
+     - 本实现保留普通不可信卡片内容所涉及的路径安全边界，防止静态目录逃逸及明显不安全文件引用导致非授权文件读取。
+     - 按用户已批准的 **D06（方案 A）**：对于拥有同用户文件写权限、能够主动在路径检查与实际打开之间替换文件或目录的本地并发进程，本插件**不提供完整的原子路径访问安全保证**，用户已明确接受该残余 TOCTOU 风险。
+     - **严禁**将 `realpath`、`commonpath`、`stat`、`lstat`、`fstat` 等普通标准库检查描述为已经彻底消除 TOCTOU 风险；亦**不得**以该剩余风险为由重新提出原生 Windows API、POSIX 逐级 `dir_fd` 打开或其他加强型防御方案。
+  4. **既有业务与数据安全合同（D04）**：
+     - 按 D04 读取实际处理时的当前图片文件内容；文件不存在、路径非法、不安全链接/特殊文件或读取/编码失败时，该项明确失败并构造具体、安全的错误摘要（例如 `Image file not found`、`Refusing to read an image outside the Anki media folder or through an unsafe file/link`、`Failed to read or encode image`），**不泄露本机绝对路径**，不降级为笼统网络错误。
+     - 失败项不发起 LLM 请求、不写入错误文本到笔记、不无故中断同批其他合法项（非 `fatal_request_error`）。
+     - 保留既有请求 gate、Cancel、Collection 生命周期写入安全、Undo 与结果结算机制；不主动删除、修改或管理用户媒体文件。
 
 ---
 
@@ -296,7 +290,7 @@
 | **V02** | P02 (F02) | Kokoro 响应长度不为 3（含仅 2 元素、缺失第二输出位置）明确按协议错误拒绝；三返回中 `result[0]` 合法且 `result[1]` 为 `None`、空值、不同 URL、任意非文件对象或不可访问 URL 时均仅发起 **1 次** MP3 下载且成功返回；`result[0]` 非法/跨源/损坏/超 20 MiB/超时明确失败、不 fallback 到 `result[1]`、不写 Anki；Breeze B02 回归通过 | 独立 Python + 本地模拟 HTTP 服务 |
 | **V03** | P03 (F03) | 100% skip（仅使用实际适用于 Edge 的跳过条件：`skipped_existing_audio`、`skipped_empty`、`skipped_invalid_fields`，不混用仅属本地 Provider 的 `MAX_TEXT`）批次零远端请求、无 500ms/项延迟且经 `QTimer` 异步推进（非递归）；混合批次（请求 → N×skip → 请求）及模拟定时器提前唤醒场景实测两次真实 Edge 请求间 `monotonic` 间隔 `>= 500ms`（早唤醒正确补足剩余冷却）；冷却等待期间触发 Cancel 或 Collection 失效时立即结算并结束批次，迟到定时器零派发、零重复计数；在途请求取消后及最后一项结束无额外 500ms 等待；允许派发前必要新鲜性检查但不重新引入 P04 全批预缓存 | 独立 Qt 替身测试（可注入时钟/计时器） |
 | **V04** | P06 + P13 (D03) | 批次内多次请求（含 retry 与 stream-unsupported fallback）仅在批次开始调用 **1 次** `ConfigManager.read_debug_logging()`；运行中修改磁盘 Debug 开关不影响当前冻结批次、在下一批生效；Check 与 Schema probe 启动时读最新值；直接调用 Provider（无 `_debug_logging`）仍读取最新磁盘值且不受旧 `config["debug_logging"]` 干扰；计数测试证明模型切换、Provider 填充、Refresh/Check/Generate 及 `TextTab.__init__` 无重复 `schema_model_state()` 读盘与无关 `get_all()` 深拷贝；无变化保存仍零写盘、跨窗口 CAS 与原子写保护不变 | 独立 Python/Qt 测试 |
-| **V05** | P07 (D04/F04/F05/F05-R1) | 100 张合成图片准备阶段主线程零本地图片打开/Base64、`QProgressDialog` 立即出现；worker 逐项读取并在单次请求后释放（记录峰值 RSS 对比，不预设固定加速倍数）；验证 `_html_to_prompt_text` 单次调用；验证无引号带字母 `s` 文件名（如 `<img src=sample.png>`）、空白分隔与单/双引号 `<img>` 解析；验证缺图、远程 URL、内嵌 `data:image/`、第一张图优先；**POSIX 隔离安全场景**：FIFO 命名管道（`O_NONBLOCK` 立即拒绝、绝不无限阻塞）、冻结媒体根目录被替换/偷换（`(st_dev, st_ino)` 校验拒绝）、中间目录被替换为符号链接或目录逃逸、叶节点符号链接、成功/失败/取消全路径 fd 零泄漏；**Windows 安全打开合同测试**：正常本地媒体文件（根目录与子目录）按 `CreateFileW` + 句柄四重校验 + `ReadFile` 路径成功读取且有效句柄恰好 `CloseHandle` 一次（无重复关闭/无泄漏）、非法路径（UNC/设备命名空间/保留设备名/ADS/`..`/越界）、重解析点/符号链接/非磁盘句柄被拒绝（非 Windows 宿主机以确定性替身验证句柄校验与单次关闭分支，真实 Windows 运行标记 `NOT_VERIFIED`）；所有读图失败报安全具体摘要（不含绝对路径、不写笔记、不中断后续合法项）；Cancel/Collection 失效后不打开下一文件 | 独立 Python/Qt + 合成媒体测试 |
+| **V05** | P07 (D04/D06/B01) | 主线程准备阶段不打开、不读取、不 Base64 编码本地图片（`QProgressDialog` 立即出现）；worker 逐项按需读取当前图片并在成功与失败路径释放文件句柄及图片数据；使用代表性合成图片对比启动耗时与峰值内存（不预设固定加速比例）；普通合法媒体图片正常处理；远程 URL、路径越界、非法路径、明显不安全符号链接/重解析点与特殊文件（如目录、POSIX FIFO 非阻塞拒绝）被拒绝；图片正常修改、删除及读取失败时按 D04 报安全具体摘要（不含绝对路径、不发 LLM 请求、不写笔记、不中断其他合法项）；验证第一张图片优先、内嵌 `data:image/`、合并 `_html_to_prompt_text` 与无引号带字母 `s` 文件名（如 `<img src=sample.png>`）正则兼容；验证 Cancel 与 Collection 失效后不再打开或发送下一项及安全错误结算；不要求模拟同用户主动竞争攻击精确时序，不增跨平台专项安全认证门禁 | 独立 Python/Qt + 合成媒体测试 |
 | **V06** | P08 | `_protocol.py` 片段列表解析与旧实现在全量 SSE/NDJSON 回归（含跨 chunk UTF-8、CRLF、多行 data、注释、错误事件、`[DONE]`/`done:true`、截断、脱敏回调）下结果 100% 等价；隔离本地模拟服务对比 `chunk_size` ∈ `{1, 64, 256, 1024, 4096}` 在 chunked 慢流、非 chunked 慢流、高频小事件与 500 KB 长行下的 CPU、首事件延迟、相邻事件延迟与总耗时，依实测结果记录选型或回退决策 | 独立 Python + 本地模拟 HTTP 实验 |
 | **V07** | P09 | Advanced `batch_size > 1` + Schema On 首次与重试请求中 `compile_batch_prompt` 调用次数为 **0**、`compile_schema_batch_prompt` 调用次数为 **1**/请求；单条模式、Schema Off 模式及最终请求体、动态 Schema、错误分类与计数完全不变 | 独立 Python 单元测试 |
 | **V08** | P10 | 模拟持续返回 `stream_unsupported` 且非流式成功的服务：10 次同形态逻辑请求共发 **11 次**物理 HTTP（首次流式 1 + 非流式 1，后续 9 次直发非流式且不沿用旧 `_fallback_from`）；模拟非流式失败、普通 400、401、超时、断流、Schema 不支持均不写入记忆；不同 endpoint/model/协议/vision/Schema 及新批次不误继承；支持流式服务仍 1 次/逻辑请求；取消 gate 仍拦住未发请求 | 独立 Python 单元测试 |
@@ -304,14 +298,14 @@
 | **V10** | 回归与边界 | 保留项回归：P04（`validate_batch_note_types` 全选混合类型零请求）、P05（F12 写后重读确认与故障注入）、P11（不引入 `requests.Session` 批内连接池、保持顶层 `requests.post` 调用形态、不为连接池额外 drain 流；允许按已批准的 P06/P08/P10 等更新必要测试断言）、Easy/Advanced/Audio 既有 Cancel/Undo/Collection/Library 回归；确认无新增 SQLite、缓存框架、线程池、全局调度器、第三方安全库、Lite/Studio 服务端改动或 GitHub Actions 改动 | 全量本地独立测试 + 必要受控真实 Anki 验收 |
 
 **明确 `NOT_VERIFIED` 边界**：
-- 本候选 SPEC 阶段未执行任何真实 Mac mini profiling、真实 Anki 桌面压测、真实 Edge 批量压测或非 macOS 平台（Windows/Linux）运行测试；Issue #7 及复核报告中的理论耗时、内存（如 1000 张 1 MB 图片 ~1.33 GB、1000 张 skip ~500 秒）均属静态估算，不构成实测性能承诺。
-- Windows 宿主上的真实 `CreateFileW`/`GetFinalPathNameByHandleW`/`ReadFile` 运行验证在 macOS 本地开发环境中无法直接执行，实施验收中须如实标记为 `NOT_VERIFIED`（仅以确定性单元测试覆盖逻辑分支），直至在真实 Windows 环境验证。
+- 本候选 SPEC 阶段未执行任何真实 Mac mini profiling、真实 Anki 桌面压测、真实 Edge 批量压测；Issue #7 及复核报告中的理论耗时、内存（如 1000 张 1 MB 图片 ~1.33 GB、1000 张 skip ~500 秒）均属静态估算，不构成实测性能承诺。
+- 真实 Windows / macOS / Linux 运行结果在实际验证前均如实标记 `NOT_VERIFIED`，不将平台未实测解释为设计缺陷。
 
 ---
 
 ## 5. 审阅与授权门禁
 
 1. 当前文件处于 **`DRAFT / NOT AUTHORIZED`**；
-2. 需提交**独立技术设计审计局部复核**验证 F05-R1 与 F06-R1 整改结果（已关闭的 F01–F04 及 V10 不重复修改）；
-3. 技术设计审计 PASS 后，交**独立架构把关人**执行四项强制检查（删除测试、职责归属、审计意见独立判断、完整成本检查）；
-4. 仅在完成上述门禁并获得**用户明确实施授权**、且对齐届时最终接受的代码基线后，方可进入代码开发。
+2. 提交原**独立技术设计审计人**仅针对 P07 / D06 / V05 受影响范围做增量复核（不重复全量技术设计审计，其余九项优化保持已关闭/不变状态）；
+3. 增量技术复核通过后，交原**独立架构把关人**关闭 B01（不新增审批节点）；
+4. 仅在完成上述门禁、对齐届时用户最终接受的代码基线（含 `main` 与 PR #6 间必要回归证据对齐）并获得**用户明确实施授权**后，方可进入代码开发。
