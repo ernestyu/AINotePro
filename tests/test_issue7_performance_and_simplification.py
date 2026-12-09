@@ -743,10 +743,13 @@ class V04DebugFreezeAndConfigTrimTests(unittest.TestCase):
 
                 # Verify mid-batch debug_logging freeze (1 read at batch start, changes take effect next batch)
                 class _FakeResp:
-                    status_code = 200
+                    def __init__(self, use_schema=False):
+                        self.status_code = 200
+                        self._use_schema = use_schema
                     def raise_for_status(self): pass
                     def iter_content(self, chunk_size=1):
-                        yield b'data: {"choices":[{"delta":{"content":"ans"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+                        content = '{"content":"ans"}' if self._use_schema else "ans"
+                        yield ("data: " + json.dumps({"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}) + "\n\ndata: [DONE]\n\n").encode("utf-8")
                     def close(self): pass
 
                 notes_data = {i: {"Front": f"src-{i}", "Back": ""} for i in (1, 2)}
@@ -766,12 +769,15 @@ class V04DebugFreezeAndConfigTrimTests(unittest.TestCase):
                 other_cfg = manager.ConfigManager()
                 buf = io.StringIO()
                 post_count = [0]
+                captured_requests = []
 
                 def post_side(*_a, **_kw):
                     post_count[0] += 1
+                    payload = dict(_kw.get("json") or {})
+                    captured_requests.append((_a[0] if _a else _kw.get("url", ""), payload))
                     if post_count[0] == 1:
                         other_cfg.set_debug_logging(True)  # Modified mid-batch!
-                    return _FakeResp()
+                    return _FakeResp(use_schema=("response_format" in payload))
 
                 with (
                     patch.object(text_tab, "mw", fake_mw2),
@@ -807,19 +813,71 @@ class V04DebugFreezeAndConfigTrimTests(unittest.TestCase):
                     self.assertEqual(dbg_spy.call_count, 1)
                     self.assertIn("request-body", buf.getvalue())
 
-                    # F05: Real on_generate_text must query schema_model_state ONCE when Model/Endpoint unchanged,
-                    # query fresh state on change, and abort safely on read error.
-                    post_count[0] = 0
+                    # F05-R1 / F05-R2: Real on_generate_text saves first, then reads authoritative
+                    # schema_model_state ONCE (preventing stale Schema requests after endpoint/external writes).
+                    ep_a = "https://example.test/v1/chat/completions"
+                    ep_b = "https://other-window.example.test/v1/chat/completions"
+                    ep_alt = "https://alt.example.test/v1/chat/completions"
+                    cfg.set_schema_model_state("openai", {"chat_endpoint": ep_a}, "gpt-4o-mini", enabled=True, verified=True)
+                    tab2.json_schema_checkbox.blockSignals(True)
+                    tab2.json_schema_checkbox.setChecked(True)
+                    tab2.json_schema_checkbox.blockSignals(False)
+
+                    captured_requests.clear()
                     with patch.object(manager.ConfigManager, "schema_model_state", wraps=cfg.schema_model_state) as schema_gen_spy:
+                        # 1) Verified Schema On + unchanged Model/Endpoint -> 1 read, response_format sent
                         tab2.on_generate_text()
                         while tab2._generation_active:
                             app.processEvents()
                             time.sleep(0.005)
                         app.processEvents()
                         self.assertEqual(schema_gen_spy.call_count, 1)
+                        self.assertEqual(len(captured_requests), 2)
+                        self.assertIn("response_format", captured_requests[-1][1])
+                        self.assertEqual(captured_requests[-1][1]["response_format"]["type"], "json_schema")
 
-                        # Switch model cleanly and verify Generate queries the newly selected model once
+                        # 2) Other ConfigManager writes Endpoint B to disk while tab2 still shows Endpoint A & checked box.
+                        # Save in tab2 overwrites disk endpoint back to A and invalidates schema BEFORE schema_model_state read!
+                        other_cfg.set_provider_config("text", "openai", {
+                            "chat_endpoint": ep_b,
+                            "api_key": "k",
+                            "model": "gpt-4o-mini",
+                            "temperature": 0.5,
+                        })
                         schema_gen_spy.reset_mock()
+                        captured_requests.clear()
+                        tab2.on_generate_text()
+                        while tab2._generation_active:
+                            app.processEvents()
+                            time.sleep(0.005)
+                        app.processEvents()
+                        self.assertEqual(schema_gen_spy.call_count, 1)
+                        self.assertFalse(tab2.json_schema_checkbox.isChecked())
+                        self.assertEqual(len(captured_requests), 2)
+                        self.assertTrue(all("response_format" not in req_body for _url, req_body in captured_requests))
+
+                        # 3) Local unsaved Endpoint edit before Generate invalidates Schema on save -> 1 read, NO response_format
+                        cfg.set_schema_model_state("openai", {"chat_endpoint": ep_a}, "gpt-4o-mini", enabled=True, verified=True)
+                        tab2.json_schema_checkbox.blockSignals(True)
+                        tab2.json_schema_checkbox.setChecked(True)
+                        tab2.json_schema_checkbox.blockSignals(False)
+                        tab2.base_url_edit.setText(ep_alt)
+                        schema_gen_spy.reset_mock()
+                        captured_requests.clear()
+                        tab2.on_generate_text()
+                        while tab2._generation_active:
+                            app.processEvents()
+                            time.sleep(0.005)
+                        app.processEvents()
+                        self.assertEqual(schema_gen_spy.call_count, 1)
+                        self.assertFalse(tab2.json_schema_checkbox.isChecked())
+                        self.assertEqual(len(captured_requests), 2)
+                        self.assertEqual(captured_requests[-1][0], ep_alt)
+                        self.assertTrue(all("response_format" not in req_body for _url, req_body in captured_requests))
+
+                        # 4) Switch model cleanly -> 1 read for newly selected model, NO response_format
+                        schema_gen_spy.reset_mock()
+                        captured_requests.clear()
                         tab2.model_combo.setEditText("gpt-4.1-mini")
                         tab2.on_generate_text()
                         while tab2._generation_active:
@@ -828,20 +886,16 @@ class V04DebugFreezeAndConfigTrimTests(unittest.TestCase):
                         app.processEvents()
                         self.assertEqual(schema_gen_spy.call_count, 1)
                         self.assertEqual(schema_gen_spy.call_args[0][2], "gpt-4.1-mini")
+                        self.assertTrue(all("response_format" not in req_body for _url, req_body in captured_requests))
 
-                        # Unsaved endpoint edit before Generate re-verifies post-save state
-                        schema_gen_spy.reset_mock()
-                        tab2.base_url_edit.setText("https://alt.example.test/v1/chat/completions")
-                        tab2.on_generate_text()
-                        while tab2._generation_active:
-                            app.processEvents()
-                            time.sleep(0.005)
-                        app.processEvents()
-                        self.assertGreaterEqual(schema_gen_spy.call_count, 1)
-
-                    # Read error safely aborts without starting a worker thread
+                    # 5) Config read or save failure -> zero Provider requests
                     prev_post = post_count[0]
                     with patch.object(manager.ConfigManager, "schema_model_state", side_effect=OSError("disk err")):
+                        tab2.on_generate_text()
+                    self.assertEqual(post_count[0], prev_post)
+                    self.assertFalse(tab2._generation_active)
+
+                    with patch.object(tab2.cfg, "set_provider_config", side_effect=OSError("save err")):
                         tab2.on_generate_text()
                     self.assertEqual(post_count[0], prev_post)
                     self.assertFalse(tab2._generation_active)

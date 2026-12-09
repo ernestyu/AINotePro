@@ -123,3 +123,17 @@
 - **无头 `python3` 套件**（`python3 -m unittest tests/test_issue7_performance_and_simplification.py tests/test_audio_studio_ui_and_batch.py tests/test_local_gradio_transport.py -b -v`）：运行 **46** 个测试，**34 通过、0 失败、0 错误、12 跳过**（执行全部 V01/V03 headless `tts_tab` 替身测试，无 PyQt6/Anki/`requests` 依赖环境按条件跳过其余 12 项）。
 - **字节码编译校验**（`python3 -m compileall -q __init__.py ainotepro tests`）：退出码 `0`。
 - 真实 Windows/Linux、真实外部服务及本地桌面 Anki 实机最终验收仍保持 **`NOT_VERIFIED`**。
+
+## 7. 第二轮技术复审局部整改记录（F05-R1 / F05-R2）
+
+基于 `252bd8e5e0eae816a1cdbd2c673ab99c91010dcd`，针对第二轮技术复审仅余的 F05-R1 / F05-R2 完成如下局部整改（状态保持 `PENDING IMPLEMENTATION AUDIT`）：
+
+- **代码调整**（`ainotepro/ui/text_tab.py`）：
+  - 在 `_model_selection_changed(*_, _out_config=None)` 中调整执行顺序为：**收集当前表单配置 → 执行 `_save_current_provider_config()` 写盘 → 读取一次最新权威 `schema_model_state()` → 同步 UI 并填充 `_out_config`**；若处于 `_loading_provider` 且调用方请求 `_out_config` 则返回 `False` 防止读取未就绪配置。
+  - 删除 `_last_saved_endpoint_text` 及其在 `_save_current_provider_config()`、`_populate_provider_cfg()` 中的维护和二次 `schema_model_state()` 判断逻辑，不新增配置缓存、版本协议、CAS 或事务框架。
+- **专项测试强化**（`tests/test_issue7_performance_and_simplification.py`）：
+  - `V04DebugFreezeAndConfigTrimTests.test_p06_batch_freeze_and_p13_config_read_counts` 直接拦截 `requests.post` 请求体并校验真实 `TextTab.on_generate_text()` 行为：已验证 Schema 且无变化时仅读 **1** 次 `schema_model_state()` 并发送 `response_format`；外部另一 `ConfigManager` 实例改写 Endpoint 或本地未保存编辑 Endpoint 后均仅读 **1** 次且不发送失效 `response_format`；模型切换仅读 **1** 次；`schema_model_state` 或 `set_provider_config` 失败时发出 **0** 次 HTTP 请求。
+- **第二轮整改后受影响路径定向回归结果**：
+  - `PYTHONPATH=/Applications/Anki.app/Contents/Resources/app_packages QT_QPA_PLATFORM=offscreen python3.13 -m unittest tests/test_issue7_performance_and_simplification.py tests/test_advanced_qt_controls.py tests/test_text_provider_minimal.py tests/test_issue4_regressions.py tests/test_batch_note_types.py tests/test_main_dialog_close.py -b -v`：运行 **158** 个测试，**155 通过、0 失败、0 错误、3 跳过**（仅跳过 headless `tts_tab` 替身专用的 V01/V03 注入测试）。
+  - `python3 -m compileall -q __init__.py ainotepro tests`：退出码 `0`。
+- 真实 Windows/Linux、真实远端服务及本地桌面 Anki 实机最终验收仍保持 **`NOT_VERIFIED`**。

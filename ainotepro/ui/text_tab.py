@@ -1961,8 +1961,6 @@ class TextTab(QWidget):
             config.pop("provider_key", None)
             if self.cfg.set_provider_config("text", pv, config):
                 diagnostic_call(print, f"[AINotePro] Saved settings for Text/{pv}")
-            if hasattr(self, "base_url_edit"):
-                self._last_saved_endpoint_text = self.base_url_edit.text().strip()
             return True
         except Exception:
             showWarning("Could not save Text provider settings.")
@@ -1970,7 +1968,7 @@ class TextTab(QWidget):
 
     def _model_selection_changed(self, *_, _out_config: Optional[Dict[str, Any]] = None):
         if self._loading_provider:
-            return True
+            return False if _out_config is not None else True
         new_model = self.model_combo.currentText().strip()
         if self._active_model != new_model:
             self._stop_schema_probe()
@@ -1992,9 +1990,14 @@ class TextTab(QWidget):
             self.reasoning_combo.setCurrentIndex(index if index >= 0 else self.reasoning_combo.findData("default"))
         finally:
             self._loading_provider = False
+        form_fn = getattr(self, "_form_provider_config", None)
+        form_cfg = form_fn() if callable(form_fn) else None
+        save_fn = getattr(self, "_save_current_provider_config", None)
+        if callable(save_fn) and not save_fn():
+            return False
         try:
-            form_fn = getattr(self, "_form_provider_config", None)
-            form_cfg = form_fn() if callable(form_fn) else self._current_provider_config()
+            if form_cfg is None:
+                form_cfg = self._current_provider_config()
             state, _key = self.cfg.schema_model_state(self._service_map(), form_cfg, new_model)
         except Exception:
             self._schema_config_unavailable = True
@@ -2004,30 +2007,13 @@ class TextTab(QWidget):
             showWarning("Could not read the saved JSON Schema setting.")
             return False
         self._schema_config_unavailable = False
+        enabled = bool(state.get("enabled") and state.get("verified"))
         self.json_schema_checkbox.blockSignals(True)
-        self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
+        self.json_schema_checkbox.setChecked(enabled)
         self.json_schema_checkbox.blockSignals(False)
-        endpoint_changed = (
-            hasattr(self, "base_url_edit")
-            and (hasattr(self, "_last_saved_endpoint_text") or hasattr(self, "_shown_chat_endpoint"))
-            and self.base_url_edit.text().strip() != getattr(
-                self, "_last_saved_endpoint_text", getattr(self, "_shown_chat_endpoint", "")
-            )
-        )
-        if not self._save_current_provider_config():
-            return False
         if _out_config is not None:
-            if endpoint_changed:
-                try:
-                    form_fn = getattr(self, "_form_provider_config", None)
-                    form_cfg = form_fn() if callable(form_fn) else self._current_provider_config()
-                    state, _key = self.cfg.schema_model_state(self._service_map(), form_cfg, new_model)
-                except Exception:
-                    self._schema_config_unavailable = True
-                    showWarning("Could not read the saved JSON Schema setting.")
-                    return False
             _out_config.update(form_cfg)
-            _out_config["json_schema_enabled"] = bool(state.get("enabled") and state.get("verified"))
+            _out_config["json_schema_enabled"] = enabled
         return True
 
     def _reasoning_selection_changed(self, *_):
@@ -2192,7 +2178,6 @@ class TextTab(QWidget):
             else:
                 shown_chat = self._stored_chat_endpoint or self._legacy_chat_endpoint(self._legacy_base_url)
             self._shown_chat_endpoint = shown_chat
-            self._last_saved_endpoint_text = shown_chat
             self.base_url_edit.setText(shown_chat)
             local = pv in {"llama_cpp", "vllm", "ollama"}
             self.endpoint_label.setText("<b>Server Address:</b>" if local else "<b>Chat Endpoint:</b>")
