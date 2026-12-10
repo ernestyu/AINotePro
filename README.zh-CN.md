@@ -4,7 +4,7 @@
 
 AINotePro 是一款 Anki 插件，可根据笔记字段内容生成 AI 文本或语音，并写入指定字段。可从浏览器（Browse）菜单或笔记编辑器工具栏打开。
 
-**当前源码版本为 1.3.0（用户最终验收已完成，待上传 AnkiWeb）。** 插件窗口标题从 `manifest.json` 读取版本号，不再硬编码。顶部 `Model` 用于选择大模型，底部 `Mode` 用于选择 Easy 或 Advanced 工作模式。窗口标题为 `AINotePro — v1.3.0`。本版用户最终验收已完成；源码合并、分发打包与 AnkiWeb 发布仍为独立步骤。
+**当前版本：1.4.0。** [GitHub 下载安装包](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0) · [更新日志](changelog.zh-CN.md)。窗口从 `manifest.json` 读取版本号，显示 `AINotePro — v1.4.0`。GitHub 发布与 AnkiWeb 上传是独立步骤，核验范围见发布检查表。
 
 ## 功能
 
@@ -15,7 +15,8 @@ AINotePro 是一款 Anki 插件，可根据笔记字段内容生成 AI 文本或
 - 13 个内置文本 Provider：OpenAI、Anthropic、DeepSeek、OpenRouter、DashScope/Qwen、Moonshot/Kimi、Zhipu GLM、SiliconFlow、Groq、Gemini、llama.cpp、vLLM 和 Ollama。
 - 支持模型列表 Refresh（服务端需提供模型枚举接口）、手动输入模型名称，以及按 Provider 保存模型和配置。
 - **Reasoning 对全部 13 个 Provider 开放**，按模型保存 Off、Low、Medium、High 或 Model Default。
-- Audio：Edge TTS 和可选本地 Kokoro MLX；Edge 音色列表显示地区代码（如 `US-AriaNeural`、`GB-SoniaNeural`）；四个独立 Voice 区块、Audio Profile、每条笔记随机选择已启用 Voice、异步合成与受控音频写入。
+- Audio：支持 Edge TTS、[UtterFolio Lite（Kokoro MLX）](https://github.com/ernestyu/utterfolio-lite) 和 [UtterFolio Studio（Breeze TTS）](https://github.com/ernestyu/utterfolio-studio)。支持本地多语言音色、Studio 已保存音色、四个独立 Voice 区块、Audio Profile、试听、每条笔记随机选择已启用 Voice、后台合成与受控媒体写入。
+- v1.4.0 优化 Audio 和 Text 批处理：本地 TTS 仅下载一次 MP3，Edge 仅在实际请求之间等待，Refresh Models 与 Check 后台执行，OCR 按需读取图片。
 - 浏览器可选择一条或多条笔记处理。Advanced **没有固定的每批 100 条上限**，但仍对全部选中笔记执行预检。
 
 ## 环境要求
@@ -28,9 +29,9 @@ AINotePro 是一款 Anki 插件，可根据笔记字段内容生成 AI 文本或
 
 ## 安装
 
-**AnkiWeb：** Anki → `Tools > Add-ons > Get Add-ons` → 输入插件代码 → 重启 Anki。正式发布后才会提供 AnkiWeb 代码。
+**AnkiWeb：** Anki → `Tools > Add-ons > Get Add-ons` → 输入插件代码 → 重启 Anki。如果 AnkiWeb 尚未提供 v1.4.0，请使用 GitHub 安装包。
 
-**本地文件：** 下载 `.ankiaddon`，双击安装，或通过 `Tools > Add-ons > Install from file` 安装，然后重启 Anki。
+**本地文件：** 先备份 `user_files`，从 [GitHub Release](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0) 下载 `AINotePro-v1.4.0.ankiaddon`，双击安装或通过 `Tools > Add-ons > Install from file` 安装，然后重启 Anki。升级前请阅读下方升级说明。
 
 ## Text 使用方法
 
@@ -90,7 +91,7 @@ Text Easy 和 Audio 会在生成前检查本批选中的所有笔记：必须属
 
 ## 提示词库导入、导出与 GitHub
 
-**Import / Export** 现在一次处理完整的 AINotePro Library（`format: AINotePro.library`，`version: 1`），单个 UTF-8 JSON 同时保存 Easy、Advanced 提示词和完整 Audio Profiles（Edge/Kokoro、四个 Voice、源/目标字段等）。新功能仅接受该统一格式，不兼容开发阶段未发布的 Prompt-only 格式。不导出未保存的草稿、Text Provider 设置、API Key 或当前机器的 Audio Profile ID。若本地导出文件已存在，自动追加 `(1)`、`(2)`。导入遇到同名不同内容则重命名，内容完全相同则跳过；新的 Audio Profile 分配新 UUID，已有 Profile ID 与当前选中项不变。Easy Default 不被覆盖，Advanced 动态 Default 不导出。全部数据先校验，再一次性写入本地配置。
+**Import / Export** 现在一次处理完整的 AINotePro Library（`format: AINotePro.library`，`version: 2`），单个 UTF-8 JSON 同时保存 Easy、Advanced 提示词和完整 Audio Profiles（Edge/Kokoro/Breeze、四个 Voice、源/目标字段等）。新版可读取统一 Library v1/v2；新导出和 GitHub Save 一律写 v2。旧版无法读取 v2，共用 Library 的设备应先全部升级；不支持旧的单 Prompt JSON。不导出未保存的草稿、Text Provider 设置、API Key 或当前机器的 Audio Profile ID。若本地导出文件已存在，自动追加 `(1)`、`(2)`。导入遇到同名不同内容则重命名，内容完全相同则跳过；新的 Audio Profile 分配新 UUID，已有 Profile ID 与当前选中项不变。Easy Default 不被覆盖，Advanced 动态 Default 不导出。全部数据先校验，再一次性写入本地配置。
 
 ### GitHub 同步：从零开始配置（推荐 Private 仓库）
 
@@ -159,20 +160,36 @@ Text Easy 和 Audio 会在生成前检查本批选中的所有笔记：必须属
 
 ## Audio 使用方法
 
-1. 选择 **Audio**，在 **Generate using** 选择 **Edge-TTS** 或 **Kokoro MLX (Local)**。Kokoro 需要自行启动本地 Gradio 服务，默认地址 `http://127.0.0.1:7860`；不可用时使用 Retry。
-2. 配置最多四个 Voice 区块。Kokoro 提供美式/英式口音、Female/Male、Voice 和速度（0.70–1.30 倍）；Edge 提供语言、性别筛选及 Speed、Volume 调节；现有音色列表在人名前显示地区代码（如 `US-AriaNeural`、`GB-SoniaNeural`），不增加 Accent 筛选器。界面已移除原有 Pitch 控件。每条笔记从完整启用的 Voice 区块中等概率选择一个。
-3. Speed、Volume 滑杆两端用 **Qt 绘制的左/右箭头按钮**调节，每次调整 1%。Kokoro 不支持的 Volume 控件仍保持原有禁用规则。
-4. 选择 Source/Destination。默认遇到已有声音标签时跳过；勾选 `Replace existing audio` 时无论原有音频来源为何（含真人录音）都会替换为新引用，并在单卡与多卡时均会弹出确认提醒；原有文稿与空白保持不变，旧媒体文件不主动删除，遗留 `audio_provenance_v1.json` 已退役不再读写。
-5. 选择现有 Audio Profile 即立即加载其设置。有未保存更改时，切换会要求 Save / Discard / Cancel；Save 保存的是此前 Profile。新名称可用 Save 创建，Delete 只删除 Profile，不删除音频文件。Generate 可以使用未保存设置，不会自动保存 Profile。
-6. 预览使用 Qt Multimedia 和临时 MP3；语音在后台合成，Anki 媒体注册与集合写入由 UI 线程处理。
+在 **Generate using** 中选择语音服务：
 
-Kokoro HTTP 适配器采用标准库请求，等待队列 120 秒、处理与下载 300 秒、总计 420 秒的时间限制。生成后的音频一旦同步到 Anki 媒体库，移动端播放不需要连接原 TTS 服务。
+| Provider | 使用方式 |
+| --- | --- |
+| Edge-TTS | 需要联网；提供语言、性别、音色、Speed 和 Volume。地区代码如 `US-AriaNeural` 用于区分口音。 |
+| Kokoro MLX (UtterFolio Lite) | 自行启动 [UtterFolio Lite](https://github.com/ernestyu/utterfolio-lite)，默认地址 `http://127.0.0.1:7860`；选择语言、口音、性别和音色。 |
+| Breeze TTS (UtterFolio Studio) | 自行启动 [UtterFolio Studio](https://github.com/ernestyu/utterfolio-studio)，默认地址 `http://127.0.0.1:7861`；先在 Studio 保存音色，再在插件中选择已注册音色。 |
+
+Lite 支持英语（美式/英式）、中文（普通话）、日语、西班牙语、法语、印地语、意大利语、巴西葡萄牙语音色分类。实际可用音色取决于服务端目录；部分语言推理可能需要服务端额外 G2P 依赖。Studio 提供已保存的英语、中文及 Reference voices；音色设计、导入、删除与引擎设置仍在 Studio 完成。插件不安装或启动模型。两个本地适配器仅支持本机 loopback HTTP，不支持局域网远程地址、代理转发或重定向。
+
+1. 选择 Provider、语言，配置最多四个启用的 Voice 区块。每个启用区块须选择有效音色；本地服务速度 0.70–1.30 倍，不支持 Volume；Edge 提供 Speed 和 Volume。左右箭头每次调整 1%。每条笔记从完整启用的 Voice 区块中等概率选择一个。
+2. 本地服务不可用时使用 Retry。Studio 成功发现的音色列表在当前窗口与地址内复用；在 Studio 新增音色后关闭并重开 AINotePro 即可重新发现。保存的音色不可用时不会自动换声。
+3. 在对应区块填写试听文本，点击 Preview。试听使用 Qt Multimedia 与临时 MP3，不写入 Anki 媒体库。
+4. 选择 Source/Destination。默认跳过已有声音标签的笔记。勾选 Replace existing audio 会移除所有匹配的旧声音引用（包括真人录音），追加一个新引用，保留其他文字、HTML 和空白；单卡也需要确认。旧媒体文件不主动删除，历史 `audio_provenance_v1.json` 不再读取、迁移或删除。
+5. 选择 Audio Profile 即加载设置。未保存修改会提示 Save（保存此前 Profile）、Discard 或 Cancel。Save 创建或更新名称，Delete 仅删除 Profile，不删除媒体；Generate 不自动保存草稿。
+6. 点击 Generate，按顺序后台合成；Anki 媒体注册和笔记写入在 UI 线程执行，保留 Collection 生命周期检查。Cancel 停止后续工作，已完成写入保留。
+
+两个本地适配器共用标准库 HTTP 传输，合成与下载总时限 420 秒、发现时限 10 秒、文本上限 6000 字符、MP3 上限 20 MiB；只下载和验证 API 第一项 MP3。Studio 使用固定的 instruction/seed/CFG 默认值。Edge 仅在实际请求之间保留至少 500ms 冷却，跳过项和末尾收尾不增加等待。Anki 媒体同步完成后，移动端播放无需连接原 TTS 服务。
+
+## 升级到 v1.4.0
+
+安装前备份 `user_files`。原有 Audio Profile 保留；已有磁盘配置确实需要 Studio 迁移时，程序在迁移前保留原始完整配置 `user_files/user_config.json.pre-studio-audio.bak`。备份可能含 API Key，应私下保存，不要上传。迁移失败时先解决问题，不要覆盖原配置。
+
+**Library 兼容性：** v1.4.0 读取统一 Library v1/v2，但新导出和 GitHub Save 一律写 v2。v1.3.0 等旧版不能读取 v2。共用同一个 GitHub Library 的设备应先全部升级，再从 v1.4.0 保存；如需回退，保留旧格式备份。旧的单 Prompt JSON 不受支持。详见[更新日志](changelog.zh-CN.md)。
 
 ## 隐私
 
 通过 Anki 的“附加组件 → AINotePro → 配置”主动开启 **Debug Logging** 后，启动 Anki 的终端可能输出完整提示词、请求体和模型回复。该开关默认关闭；分享终端输出前请先清理或妥善保护其中的敏感内容。
 
-文本生成会向选定的 LLM Endpoint 发送 Prompt 和所选来源字段；OCR 可能将 Anki 媒体图像编码后发送给视觉模型。Audio 会向 Edge TTS 或配置的本地 Kokoro 服务发送所选文本。API Key、模型及相关设置保存在本地 `user_files/user_config.json`。
+文本生成会向选定的 LLM Endpoint 发送 Prompt 和所选来源字段；OCR 可能将 Anki 媒体图像编码后发送给视觉模型。Audio 会向 Edge TTS 或配置的本地 UtterFolio Lite 或 Studio 服务发送所选文本。API Key、模型及相关设置保存在本地 `user_files/user_config.json`。
 
 如笔记包含医疗、法律或其他保密信息，应先了解所用服务的隐私政策。完整说明见 [隐私政策](PRIVACY.md)。
 

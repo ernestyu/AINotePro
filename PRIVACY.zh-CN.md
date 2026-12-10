@@ -16,23 +16,23 @@ AINotePro 不运行自有云端服务。它将处理所需的数据发送至用�
 
 ## 语音生成时发送的数据
 
-生成语音时，根据选择的 Audio Provider，AINotePro 会将来源字段文本发送至 **Edge TTS** 或用户自行配置的**本地 Kokoro Gradio 服务**。得到的 MP3 会存入 Anki 媒体库。AINotePro 不会自行启动本地 Kokoro 服务。
+生成语音时，根据选择的 Audio Provider，AINotePro 会将来源字段文本发送至 **Edge TTS、UtterFolio Lite（Kokoro MLX）或 UtterFolio Studio（Breeze TTS）**。得到的 MP3 会存入 Anki 媒体库。本地语音引擎独立运行，插件不负责安装或启动。两个本地适配器仅连接 loopback HTTP，不使用代理或重定向。发现音色时从本地服务读取音色元数据；试听会发送试听文本和所选音色设置，播放临时 MP3，不写入 Anki 媒体库。本地服务可能按自身配置保留合成文件。
 
 ## 本地保存的数据
 
-Provider 配置（包含 Temperature 及按模型保存的 Reasoning）、API Key、模型名称、Audio Profile 与 Prompt 模板等保存在插件的 `user_files` 目录。Anki 升级插件时会保留该目录。
+Provider 配置（包含 Temperature 及按模型保存的 Reasoning）、API Key、模型名称、Audio Profile 与 Prompt 模板等保存在插件的 `user_files` 目录。Anki 升级插件时会保留该目录。已有配置确需 Studio 迁移时，会在该目录创建原始配置备份 `user_config.json.pre-studio-audio.bak`，可能含 API Key；不会导出或同步该备份，请私下保存。
 
 ## 可选的 GitHub Library 手动同步
 
-只有在用户主动点击 **Save to GitHub** 时，AINotePro 才通过 GitHub HTTPS Contents API 将一个完整 Library JSON 写入所设置的仓库、分支和路径。文件包含已保存的 Easy/Advanced Prompt 文本与 Audio Profile 设置（Voice、Provider、来源/目标字段名称、Kokoro 本地服务地址等）。**有权限读取该仓库的其他人也能读取这些内容；如果仓库是公开的，任何人都可以查看。** **Load from GitHub** 则读取此 JSON 并与本地数据合并。此功能不做后台自动同步。
+只有在用户主动点击 **Save to GitHub** 时，AINotePro 才通过 GitHub HTTPS Contents API 将一个完整 Library v2 JSON 写入所设置的仓库、分支和路径。文件包含已保存的 Easy/Advanced Prompt 文本与 Audio Profile 设置（Voice、Provider、来源/目标字段名称、Lite/Studio 本地服务地址、保存的试听文本等）。**有权限读取该仓库的其他人也能读取这些内容；如果仓库是公开的，任何人都可以查看。** **Load from GitHub** 则读取统一 Library v1/v2 并与本地数据合并，旧客户端不能读取 v2。此功能不做后台自动同步。
 
-Library 不包含 Text Provider 的 API Key 和配置、GitHub Token、未保存的草稿、Audio Profile 的本地 UUID 或当前选中项。GitHub Fine-grained Token 按仓库存入操作系统凭据库（macOS Keychain、Windows Credential Manager 或 Linux Secret Service），不写入 Library 或 `user_config.json`。进行需要身份验证的 HTTPS 请求时，GitHub 会收到相应的认证凭据。
+Library 不包含 Text Provider 的 API Key 和配置、GitHub Token、未保存的草稿、Audio Profile 的本地 UUID、当前选中项、动态音色发现列表、参考音频/编码及生成的媒体。GitHub Fine-grained Token 按仓库存入操作系统凭据库（macOS Keychain、Windows Credential Manager 或 Linux Secret Service），不写入 Library 或 `user_config.json`。进行需要身份验证的 HTTPS 请求时，GitHub 会收到相应的认证凭据。
 
 GitHub 同步日志位于 `user_files/logs/github_sync.log`，并同步输出到启动 Anki 的终端，记录操作阶段、HTTP 状态、GitHub Request ID、仓库/分支/路径以及是否提供 Token；不会主动记录 Token 值、Authorization 请求头或 Library 内容。仓库名称与路径本身也可能透露信息，公开日志前应检查并脱敏。
 
 ## 诊断日志
 
-启用 Debug Logging 后，插件会在 Anki 启动终端记录 Provider、模型、经过脱敏的 Endpoint URL、实际发出的 Temperature 与 Reasoning 请求参数、可获取的 Token 统计及耗时，也可能记录完整 Prompt、生成响应和请求体。日志副本会替换单个片段中完整出现的已知 API Key 并隐藏图片 Base64 数据；跨片段或以其他编码形式出现的凭据可能未被识别，分享终端记录前仍应审查内容。
+启用 Debug Logging 后（设置变更从下一批次或操作生效），插件会在 Anki 启动终端记录 Provider、模型、经过脱敏的 Endpoint URL、实际发出的 Temperature 与 Reasoning 请求参数、可获取的 Token 统计及耗时，也可能记录完整 Prompt、生成响应和请求体。日志副本会替换单个片段中完整出现的已知 API Key 并隐藏图片 Base64 数据；跨片段或以其他编码形式出现的凭据可能未被识别，分享终端记录前仍应审查内容。
 
 日志不影响外部服务接收处理所需的笔记字段数据；请依据实际使用的服务判断是否适合处理敏感信息。
 

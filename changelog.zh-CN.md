@@ -2,6 +2,27 @@
 
 [English](changelog.md) | [简体中文](changelog.zh-CN.md)
 
+## v1.4.0 — 本地 TTS 与批处理性能（2026-12-10）
+
+### Audio
+- 新增 [UtterFolio Studio](https://github.com/ernestyu/utterfolio-studio) 的 Breeze TTS 接入：发现已保存音色、选择、试听及使用 Audio Profile 生成语音。模型运行和音色管理仍在 Studio 完成。
+- [UtterFolio Lite](https://github.com/ernestyu/utterfolio-lite)（Kokoro MLX）从英语扩展至英语、中文、日语、西班牙语、法语、印地语、意大利语及葡萄牙语八种语言分类。实际音色和 G2P 可用性取决于本地服务。
+- 两种本地适配器共用 loopback HTTP 传输，仅下载、验证第一项 MP3，不自动切换 Provider 或并行合成。
+- 简化 Replace existing audio：确认后替换全部旧声音引用（含真人录音），保留其他文字、HTML 和空白，不主动删除旧媒体文件；退役音频来源索引。
+- 内置 edge-tts 从 7.3.1 升级至 7.4.2；仅在实际 Edge 请求之间保留至少 500ms 冷却，跳过项和末尾收尾不增加该等待。
+
+### Text
+- 减少重复配置读取、Advanced Prompt 编译及 SSE/NDJSON 解析开销。同一批次内仅对相同请求形态记忆已成功的非流式兼容回退。
+- Refresh Models 和 Check 后台执行；Debug Logging 按批次或操作读取一次。OCR 按需读取和编码当前图片，不预载所有图片。
+- 保留 Schema 验证、取消、Collection 安全及 Undo 行为。不承诺不同模型、平台具有固定加速比例。
+
+### 升级及 Library 兼容性
+- 安装前备份 `user_files`。保留现有 Audio Profile；配置确需迁移时创建 `user_config.json.pre-studio-audio.bak`。备份可能含凭据，应私下保存。
+- Library 导入读取 v1/v2；新导出和 GitHub Save 一律写 v2，旧客户端无法读取。共用 Library 的设备应先全部升级，再从 v1.4.0 保存。
+- 下载 [v1.4.0 安装包](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0)，重启 Anki 并按[发布检查表](docs/RELEASE_CHECKLIST.zh-CN.md)核对。本地语音引擎需独立启动。
+
+GitHub 发行版已于 2026-12-10 发布。已记录测试与未验证范围见 [Studio 接入记录](docs/specs/2026-12-08-utterfolio-studio-audio-integration-SPEC.md) 和 [Issue #7 实施记录](docs/reports/2026-12-09-issue-7-implementation-record.md)。发布不代表独立全平台或桌面实机验收已完成；AnkiWeb 上传是独立步骤。
+
 ## v1.3.0 — Text 流式生成、结构化输出与取消安全（2026-12-03）
 
 - Text 默认通过 SSE 或原生 Ollama NDJSON 流式接收；连接超时 15 秒、流式读取无数据超时 300 秒，明确拒绝 Streaming 时允许一次非流式重发（读取超时 900 秒）。

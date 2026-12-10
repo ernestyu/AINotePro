@@ -2,7 +2,7 @@
 
 [English](RELEASE_CHECKLIST.md) | [简体中文](RELEASE_CHECKLIST.zh-CN.md)
 
-本检查表用于 v1.3.0 发布到 AnkiWeb 前的核对。2026-12-03 用户已确认最终验收完成；以下仍是验收参考，不代表每项均有独立执行证据。见 [实现记录](reports/2026-12-03-issue-4-implementation-record.md)。
+本检查表适用于 v1.4.0 及后续版本。v1.4.0 已于 2026-12-10 在 GitHub 发布；AnkiWeb 上传与功能验收仍是独立事项。已记录证据及 NOT_VERIFIED 范围见 [Studio 接入 SPEC](specs/2026-12-08-utterfolio-studio-audio-integration-SPEC.md) 和 [Issue #7 实施记录](reports/2026-12-09-issue-7-implementation-record.md)。本检查表不表示所有检查已通过。
 
 ## 1. 发布前功能检查
 
@@ -10,7 +10,7 @@
 - 从 Browse 菜单及笔记编辑器工具栏打开 AINotePro。
 - 选择一条笔记生成 Text，确认输出写入目标字段；再验证选择多条笔记时的生成与写入。
 - 在 Advanced 中验证来源/目标字段与 `{OUT:字段名}` 声明、严格 JSON 格式以及整批预检。选中**超过 100 条有效笔记**时，不应再因固定条数限制拒绝；不合格笔记仍须在发出请求前拒绝整批。
-- **v1.2.1 历史回归项目：** 验证 Advanced 多字段复选框、已选字段摘要、来源/目标互斥和弹窗跟随选择器；GitHub 设置按钮显示为标准 **Settings** 文字；Easy OCR 不受 Provider 名称白名单限制，明确不支持图像输入时弹窗并停止剩余请求；当前窗口标题显示 `AINotePro — v1.3.0`。
+- **v1.2.1 历史回归项目：** 验证 Advanced 多字段复选框、已选字段摘要、来源/目标互斥和弹窗跟随选择器；GitHub 设置按钮显示为标准 **Settings** 文字；Easy OCR 不受 Provider 名称白名单限制，明确不支持图像输入时弹窗并停止剩余请求；当前窗口标题显示 `AINotePro — v1.4.0`。
 - **v1.2.0 历史验收项目（JSONL 适用于 Schema Off；取消及超限合同以 Issue #4 为准）：** 检查 Advanced Batch Size 可编辑下拉框（预设 1–10、默认 1、可输入 1–99，最多两位，可保存），灰色 Resolve 按钮已移除且失效字段仍可取消勾选，Easy OCR 显示及行为不变；B=1 原单 JSON、B=10 JSONL 的 10→2→下一批 10、重复/未知 ID、截断与损坏行、连续三次零进展终止、明确上下文超限弹窗，以及非取消部分成功安全提交。
 - 使用真实 Anki 检查 Advanced 整批 Undo、快照冲突、生成 Cancel 保留合法结果，以及 Collection/生命周期安全停止阻止不安全写入；关闭 TextTab 后后台协调对象正确结算。Easy/OCR 与 Remove 使用原生逐张撤销且不再出现旧 checkpoint 警告，Audio 原分组不变。Mock 测试不能替代用户实机验收。
 - 记录 `.github/workflows/advanced-batch-tests.yml` 在待发布 Commit 已存在的结果；未经单独授权不得主动触发 CI，失败或未运行不得记为通过。
@@ -22,21 +22,29 @@
 - Debug Off 仅摘要；On 输出实际请求体、Prompt、推理、答案、错误、请求 ID、耗时和可用 Usage，替换单片段完整已知凭据并隐藏图片数据。普通文本 JSON 转义不丢失；诊断异常不影响请求与写入。
 - 检查底部左侧 GitHub → Restore Default LLM Parameters → Help，以及右侧 Close → Generate。Restore 仅恢复当前 Text Provider，保留 API Key 和本地服务器地址，在 Audio 标签隐藏。
 - **Mac mini 实机**检查 Audio 所有 Speed/Volume 滑杆两端的 Qt 左右箭头可见；每次点击调整 1%，边界及不支持的控件保持正确禁用。
-- 使用 Edge TTS 和可用的本地 Kokoro 测试 Audio Profile、Voice、生成及 `[sound:...]` 字段写入，确认切换 Profile 不错误保存草稿。Edge 音色列表显示地区代码加人名（如 `US-AriaNeural`、`GB-SoniaNeural`）；Voice ID 与筛选逻辑不变。
-- **V1.1.1 Library：** 导出统一 JSON，检查包含已保存的 Easy/Advanced Prompt 和 Edge/Kokoro 四 Voice 的 Audio Profile，且不含 Provider API Key、本地 Profile UUID。使用临时 Anki 配置导入，检查冲突重命名、重复导入幂等性及原有 UUID、选中 Profile 不变。
+- 使用 Edge TTS 和可用的本地 Lite/Studio 测试 Audio Profile、Voice、生成及 `[sound:...]` 字段写入，确认切换 Profile 不错误保存草稿。Edge 音色列表显示地区代码加人名（如 `US-AriaNeural`、`GB-SoniaNeural`）；Voice ID 与筛选逻辑不变。
+- **Library 回归：** 检查新版 v2 导出包含 Easy/Advanced Prompt 与三个 Audio Provider 配置，不含凭据或本地 Profile ID；导入 v1/v2，验证已有数据保留、冲突重命名及幂等。旧单 Prompt JSON 和旧客户端读取 v2 均应拒绝。
 - **V1.1.1 GitHub：** 使用临时测试仓库和最小权限 Fine-grained Token，检查包含子目录路径的 Save/Load、公开与私有仓库的权限表现、切换仓库的 Token 状态、Replace/Remove 确认及非覆盖合并。公开仓库可被他人读取，测试不得上传私人 Prompt。
 - **V1.1.1 Audio 与批量预检：** 检查四个 Voice 区块、已有三槽 Profile 的迁移，以及 Edge/Kokoro 生成；Text Easy 和 Audio 遇到混合 Note Type 时必须在请求或写入前拒绝整批，同一 Note Type 不同 Card Template 可一起处理。
 - 按 `docs/testing/library-github-sync-v1-acceptance.md` 在支持的桌面系统执行真实 Anki/Qt 和凭据库验收。GitHub Actions 使用 Mock 代替系统凭据服务，不能视为真实平台测试完成。
 - 记录 `.github/workflows/library-sync-tests.yml` 对待发布 Commit 已存在的四平台结果；未经单独授权不得主动触发 CI，未运行、排队或失败不得记录为通过。
-- **当前源码版本为 1.3.0：** `manifest.json` 是唯一权威版本号，`ainotepro/version.py` 负责读取，窗口标题显示 `AINotePro — v1.3.0`；`__init__.py` 不重复硬编码数值。用户已确认最终验收并批准分发准备；源码合并不等于已发布 AnkiWeb。安装前备份 `user_files`。此前单 Prompt 导出 JSON 不能直接作为新版统一 Library 导入。
+- **当前源码版本为 1.4.0：** `manifest.json` 是唯一权威版本号，`ainotepro/version.py` 负责读取，`__init__.py` 不重复硬编码数值。核查安装包 manifest，安装前备份 `user_files`，GitHub 发布不等于 AnkiWeb 上传。
 - 视本次发布的功能声明，测试真实视觉模型的 OCR。
 - 确认 `user_files/user_config.json` 及提示词跨版本升级仍保留，失败请求不将 `[Error]` 写入字段。
 - 确认 OCR 拒绝 Anki 媒体目录外的 `file://` 文件，以及远程 `http(s)://` 图像 URL。
 
+### v1.4.0 回归项目
+
+- 独立启动 Lite（7860）及 Studio（7861），验证 loopback 音色发现、Lite 多语言目录、Studio 已保存音色、试听、离线/Retry、新增音色后重开窗口、仅下载一次 MP3。记录实际可用语言，不以目录推断 G2P 可用性。
+- 验证迁移保留现有 Profile，确需迁移时创建私有升级前备份；失败不覆盖原配置。检查 v1/v2 导入、v2 导出及 GitHub Save、旧客户端拒绝 v2。共用 Library 的设备应先全部升级。
+- 验证 Skip、Replace 确认（含单卡及真人录音）、保留其他文字/HTML/空白、不主动删除旧媒体、Collection 安全写入及 Undo。Edge 跳过与末尾不额外等待，实际请求之间保持 ≥500ms；等待期间取消正确结算。
+- 验证批次固定 Debug Logging 和非流式回退记忆、OCR 按需读图（缺失或非法路径安全失败）、SSE/NDJSON 部分结果、Advanced Prompt 复用、异步 Refresh Models/Check 及失败/取消/关闭处理。范围与证据以现有 SPEC 和实施记录为准。
+- 分别记录真实 Anki、真实服务及各平台测试结果。打包、历史测试和用户决定的 GitHub 发布不等于独立桌面验收。
+
 ## 2. 文档检查
 
 - 同步 `README.md` 和 `README.zh-CN.md`。
-- 同步 `changelog.md` 和 `changelog.zh-CN.md`。
+- 同步 `changelog.md` 和 `changelog.zh-CN.md`。 发布脚本运行前，中英文日志均应存在目标版本标题。
 - 同步 `docs/ANKIWEB_DESCRIPTION.md` 和 `docs/ANKIWEB_DESCRIPTION.zh-CN.md`。
 - 行为变更时同步本检查表和 PRIVACY 的中英文版本。
 - 检查 GitHub Issues 链接及外部说明是否有效；确认隐私文字与实际传输一致。
@@ -73,7 +81,9 @@ git pull --ff-only origin main
 
 若中途失败，检查错误并在 main 仍指向同一发布源码时重新执行相同版本；不强制覆盖 Tag 或不匹配的 Release 附件，已核验的附件可以复用。脚本不代替真实 Anki 功能测试，也不自动上传 AnkiWeb；正式执行发布前应完成用户验收。
 
-## 4. 源码版本与插件分发分支（v1.3.0 手动流程参考）
+## 4. 历史参考：v1.3.0 手动分发流程
+
+以下仅保留历史命令，不用于当前发布。新版采用上方自动发布流程。
 
 完整源码、文档、测试、Agent 规则及现有工作流保留在 **main**。合并已验收的开发分支后，在 main 源码提交建立 `v1.3.0` Tag，不重写历史 Tag 或 Release。本轮用户明确授权清理旧开发、设计及分发分支（本地和远端），随后从 main 的版本快照建立独立无父提交的 **addon/v1.3.0**；最终仅保留 main 与 addon/v1.3.0。删除旧分支不删除历史 Tag 和已发布附件。
 
@@ -102,4 +112,4 @@ shasum -a 256 AINotePro-v1.3.0.ankiaddon
 
 - 在全新 Anki Profile 中安装插件，检查启动、Browse、编辑器、Text、提示词、Audio 及写入。
 - 将正式 AnkiWeb 插件代码更新到 README。
-- 确认已创建的 v1.3.0 源码 Tag 与发布附件对应批准的快照，不重写历史 Tag。
+- 确认当前版本源码 Tag 与已发布附件对应批准的快照，不重写历史 Tag。

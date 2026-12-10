@@ -1,6 +1,6 @@
 # AINotePro — 当前架构参考
 
-代码参考基线：[e85ed51c](https://github.com/ernestyu/AINotePro/commit/e85ed51c87b3b141f3af1286d037db4b9598dd82)（Issue #4 实现及旧 checkpoint 清理），[885e1f26](https://github.com/ernestyu/AINotePro/commit/885e1f26bb159779fce54b225a60ac3b522f4184)（默认温度调整）。针对 Issue #4，用户此前已确认最终架构把关与用户验收通过，批准版本升级至 1.3.0 及分发准备（manifest 为 1.3.0，尚未执行 AnkiWeb 上传；历史证据见 [Issue #4 实现记录](reports/2026-12-03-issue-4-implementation-record.md)，**仅限 Issue #4 范围**）。当前工作分支 `feat/utterfolio-studio-audio-integration` 已集成 UtterFolio Studio/Audio v2 并在统一基线 `5df82169` 之上完成了 [Issue #7 正式 SPEC](specs/2026-12-09-batch-performance-and-simplification-SPEC.md) 的开发实现（当前状态：`PENDING IMPLEMENTATION AUDIT`，尚未合入 `main` 或获最终用户验收与发布授权；实际测试证据与未验证范围见 [Issue #7 实现记录](reports/2026-12-09-issue-7-implementation-record.md)）。历史验收记录不自动继承为 Issue #7 已验证结果，历史 SPEC 仅供追溯。
+当前发布基线：[v1.4.0 / 104af901](https://github.com/ernestyu/AINotePro/commit/104af9016a64512d476985d27f738f3d35d2d609)，功能实现固定提交 [a41af96](https://github.com/ernestyu/AINotePro/commit/a41af96f16d1f8d872c63f399271db80dcd7339a)。用户已于 2026-12-10 手动合并 main 并完成 GitHub v1.4.0 发布；原开发/SPEC 分支已清理。当前实现包含 [Studio 接入](specs/2026-12-08-utterfolio-studio-audio-integration-SPEC.md) 与 [Issue #7 批处理优化](specs/2026-12-09-batch-performance-and-simplification-SPEC.md)。历史 Issue #4 的 v1.3.0 验收证据见 [实施记录](reports/2026-12-03-issue-4-implementation-record.md)，仅限该范围。本轮独立审核及实机核验状态以原有证据为准；GitHub 发布不自动关闭未验证项目，也不等同于 AnkiWeb 上传。
 
 ## 插件入口与 UI
 
@@ -24,7 +24,7 @@ Easy/OCR 由 `GenerationWorker` 后台生成并发送 Qt 结果信号，主线�
 
 ## 配置、音频及同步
 
-`config/manager.py` 管理持久配置（含 `get_text_setting` 轻量标量只读访问，减少 UI 触发无关全量深拷贝）；`provider_presets.py` 定义 Provider 默认参数；`core/endpoint_urls.py` 处理接口地址。Prompt 与 Audio Profiles 的库导入导出见 `core/prompt_bundle.py`；GitHub 同步见 `services/github_prompts.py`、`github_credentials.py`、`github_settings_transaction.py`。Audio 入口为 `ui/tts_tab.py`，适配 `services/audio/edge_tts.py`、`kokoro_gradio.py` 与 `breeze_gradio.py`（共走 `_gradio_transport.py`）；配置与预览见 `config/audio_profiles.py`、`core/audio_preview.py`。历史 `core/audio_provenance.py` 机制已按 Issue #7 P01 彻底退役（不读、不迁、不删磁盘遗留 `audio_provenance_v1.json`）；Replace 移除字段中全部匹配的旧 `[sound:...]` 引用（无论来源，含单卡亦弹出确认提醒）并在保留原有文字/HTML/空白的前提下追加新引用，不主动删除旧媒体文件。Kokoro 对齐 Breeze B02 单 MP3 输出合同；Edge-TTS 仅在两次真实远端请求之间保留 ≥500ms 冷却。
+`config/manager.py` 管理持久配置（含 `get_text_setting` 轻量标量只读访问，减少 UI 触发无关全量深拷贝）；`provider_presets.py` 定义 Provider 默认参数；`core/endpoint_urls.py` 处理接口地址。Prompt 与 Audio Profiles 的库导入导出见 `core/prompt_bundle.py`；GitHub 同步见 `services/github_prompts.py`、`github_credentials.py`、`github_settings_transaction.py`。Audio 入口为 `ui/tts_tab.py`，适配 `services/audio/edge_tts.py`、`kokoro_gradio.py` 与 `breeze_gradio.py`（共走 `_gradio_transport.py`）；配置与预览见 `config/audio_profiles.py`、`core/audio_preview.py`。历史 `core/audio_provenance.py` 机制已按 Issue #7 P01 彻底退役（不读、不迁、不删磁盘遗留 `audio_provenance_v1.json`）；Replace 移除字段中全部匹配的旧 `[sound:...]` 引用（无论来源，含单卡亦弹出确认提醒）并在保留原有文字/HTML/空白的前提下追加新引用，不主动删除旧媒体文件。本地 Lite/Studio 仅连接 loopback HTTP，禁用代理及重定向，分别默认 7860/7861；Studio 通过 /list_voices 获取当前会话音色列表，Lite 从服务接口发现多语言音色；两者只下载首项 MP3。Library 读取 v1/v2、新写入 v2；本地 Audio schema_version 保持 2，确需迁移时保留独立 pre-studio-audio 原始配置备份。Kokoro 对齐 Breeze B02 单 MP3 输出合同；Edge-TTS 仅在两次真实远端请求之间保留 ≥500ms 冷却。
 
 ## 测试与核验边界
 

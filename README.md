@@ -4,7 +4,7 @@
 
 AINotePro is an Anki add-on for adding AI-generated text and audio to note fields. It can be opened from the Browse window menu or from the editor toolbar button above a note.
 
-**Source version: 1.3.0 (user acceptance completed; AnkiWeb upload pending).** The AINotePro window title reads the version from `manifest.json`, rather than a hard-coded string. The `Model` selector chooses the LLM; the `Mode` selector chooses Easy or Advanced. The window title is `AINotePro — v1.3.0`. User acceptance for this version is complete; source integration, distribution packaging and AnkiWeb publication remain separate steps.
+**Current version: 1.4.0.** [Download from GitHub Releases](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0) · [What's new](changelog.md#v140--local-tts-and-batch-performance-2026-12-10). The window title reads `AINotePro — v1.4.0` from `manifest.json`. GitHub publication and AnkiWeb upload are separate; see the release checklist for verification scope.
 
 ## Features
 
@@ -16,8 +16,9 @@ AINotePro is an Anki add-on for adding AI-generated text and audio to note field
 - Refresh available models when the provider exposes a models endpoint. Chat Endpoint remains editable; model discovery uses its own built-in endpoint or the local server address.
 - Remember settings and model selections for each provider, including per-model Reasoning preferences. All 13 providers expose the Reasoning selector; **Model Default** sends no reasoning override.
 - Optionally send images from a source field as Base64 image data to a vision-capable OpenAI-compatible model. In Easy mode, **Image Recognition** is user-selectable for any Text provider preset, including custom endpoints; if the model/API explicitly rejects images, the add-on shows an error dialog and stops the remaining OCR batch. Advanced mode does not support image input.
-- Audio: Edge TTS plus optional local Kokoro MLX (English only); Edge voice names include region codes (for example, `US-AriaNeural`, `GB-SoniaNeural`); four independent voice blocks, uniform per-note random selection, named Audio Profiles, asynchronous synthesis, conservative Skip/Replace and Anki media references.
+- Audio: Edge TTS, [UtterFolio Lite (Kokoro MLX)](https://github.com/ernestyu/utterfolio-lite) and [UtterFolio Studio (Breeze TTS)](https://github.com/ernestyu/utterfolio-studio). Multilingual local voice selection, saved Studio voices, four independent Voice blocks, per-note random selection, named Audio Profiles, preview, background synthesis and controlled media writes.
 - Process one selected note or multiple selected notes from the Browser; Advanced has no arbitrary 100-note batch cap (preflight validation still applies).
+- v1.4.0 reduces repeated work in Audio and Text batches: local TTS downloads one MP3, Edge waits only between actual requests, model refresh/check run in the background, and OCR reads images on demand.
 
 ## Requirements
 
@@ -37,11 +38,11 @@ AINotePro is an Anki add-on for adding AI-generated text and audio to note field
 3. Paste the AnkiWeb code for AINotePro.
 4. Restart Anki.
 
-The AnkiWeb code will be available after the add-on is published.
+For v1.4.0, use the [GitHub release package](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0) if the version on AnkiWeb is older or unavailable.
 
 ### From a local `.ankiaddon` file
 
-1. Download the `.ankiaddon` package.
+1. Back up `user_files` before upgrading, then download `AINotePro-v1.4.0.ankiaddon` from [GitHub Releases](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0). See [Upgrade notes](#upgrading-to-v140).
 2. Double-click it, or use `Tools > Add-ons > Install from file`.
 3. Restart Anki.
 
@@ -88,16 +89,32 @@ must be escaped as `{{` and `}}`.
 
 Before Text Easy or Audio generation, all selected notes are checked for a single **Note Type** and valid Source/Destination fields. A mixed selection is rejected before any model or TTS request or note write. Different card templates of the same Note Type are allowed; Text Advanced already performs its own full-batch validation.
 
-For Audio (the compact Audio page has no internal scrollbar):
+### Audio
 
-1. Open `Audio`, select `Edge-TTS` or `Kokoro MLX (Local)` under `Generate using`.
-2. For Kokoro, run your separate local Gradio service at `http://127.0.0.1:7860`; use `Retry` if the status is unavailable. The plugin does not start Kokoro or install models.
-3. Configure one to four enabled Voice blocks. Kokoro has per-block American/British accent, Female/Male, voice and speed (0.70–1.30×); Edge provides language, gender filtering, Speed, and Volume controls. Edge voice names show their region codes (for example, `US-AriaNeural` and `GB-SoniaNeural`) in the existing voice list, without adding an Accent selector. The former Pitch control is no longer shown. A different complete enabled block is chosen uniformly for each note.
-4. Choose Source/Destination fields. The default policy is Skip if any sound tag already exists. Check `Replace existing audio` to replace all existing audio tags in the destination field regardless of source (a confirmation dialog warns before replacing, including for a single note; old media files are left for Anki's Check Media). Legacy `audio_provenance_v1.json` is retired and unused.
-5. At the bottom of the Audio page, select an existing Profile to load its complete settings immediately. If the current Profile was edited, switching offers `Save` (save the **previous** Profile), `Discard` or `Cancel`. Type a new name and click `Save` to create a Profile; `Save` with an existing name updates that Profile. `Delete` removes a saved Profile, not Anki media. There is no `Load`, New or Save As button. Generation does not save Profile edits.
-6. Use the visible left/right arrow buttons beside each Speed/Volume slider to adjust by 1% (the buttons use Qt-drawn icons rather than font symbols). Click `Generate` with either saved or unsaved Audio settings. Generating never saves a Profile. Synthesis runs in the background; collection writes and media registration are handled by the Anki UI thread. Preview uses a managed Qt Multimedia player and a temporary MP3, not an Anki media file.
+Choose **Generate using**:
 
-The Kokoro adapter currently uses Python standard-library HTTP with queue (120 s), processing + download (300 s), and overall (420 s) deadlines, not `gradio_client`. No remote service is started or required for mobile Anki playback once media sync completes.
+| Provider | Setup and voices |
+| --- | --- |
+| Edge-TTS | Internet access; language, gender, voice, Speed and Volume. Region codes such as `US-AriaNeural` identify accents. |
+| Kokoro MLX (UtterFolio Lite) | Start [UtterFolio Lite](https://github.com/ernestyu/utterfolio-lite) separately; default `http://127.0.0.1:7860`. Select language, accent, gender and voice. |
+| Breeze TTS (UtterFolio Studio) | Start [UtterFolio Studio](https://github.com/ernestyu/utterfolio-studio) separately; default `http://127.0.0.1:7861`. Create/save voices in Studio, then select an available registered voice in AINotePro. |
+
+Lite recognizes English (American/British), Chinese (Mandarin), Japanese, Spanish, French, Hindi, Italian and Brazilian Portuguese voice categories. Actual choices depend on the server catalog; synthesis may require additional language/G2P dependencies on the server. Studio exposes its saved English, Chinese and Reference voices; voice design, import, deletion and engine settings remain in Studio. AINotePro does not install or start either engine. Local services must use loopback HTTP; remote LAN addresses, redirects and proxy routing are not supported for these two adapters.
+
+1. Choose the provider and language; configure up to four enabled Voice blocks. Select an available voice for every enabled block. Local services support speed 0.70–1.30×, not Volume; Edge supports Speed and Volume. Arrow buttons adjust supported sliders by 1%. A complete enabled block is chosen uniformly for each note.
+2. Use **Retry** if a local service is unavailable. Studio discovers saved voices when activated and retains a successful list for the current dialog/address. Close and reopen AINotePro after adding voices in Studio. No automatic voice substitution is performed when a saved ID is unavailable.
+3. Enter preview text and click **Preview** on the desired Voice block. Playback uses Qt Multimedia and a temporary MP3, not an Anki media entry.
+4. Choose Source/Destination fields. By default, notes with an existing sound tag are skipped. **Replace existing audio** removes all matching old sound references, including human recordings, and appends one new reference while retaining other text, HTML and whitespace. Confirm before generation even for one note; old media files are not proactively deleted. The historical `audio_provenance_v1.json` is no longer read, migrated or removed.
+5. Select an Audio Profile to load its settings. Unsaved changes prompt Save (the previous Profile), Discard or Cancel. Save creates or updates the named Profile; Delete removes the Profile, not media. Generate does not save draft edits.
+6. Click **Generate**. Synthesis is sequential and runs in the background; media registration and note writes use the Anki UI thread with collection-lifecycle checks. Cancel stops further work; previously completed writes are retained.
+
+Both local adapters use shared standard-library HTTP transport, a 420-second overall deadline for synthesis/download, a 10-second discovery deadline, a 6000-character text limit and a 20 MiB MP3 limit. The plugin downloads and validates the first MP3 output only. Studio uses the saved voice with fixed instruction/seed/CFG defaults. Edge retains at least 500 ms between actual requests; skipped notes and final cleanup do not add that delay. Once Anki media sync completes, playback does not need the original TTS service.
+
+### Upgrading to v1.4.0
+
+Back up `user_files` before installing. Existing Audio Profiles are retained; when an existing on-disk configuration requires Studio migration, the original configuration is backed up as `user_files/user_config.json.pre-studio-audio.bak` before migration. This backup may contain API keys: keep it private and do not upload it. An incompatible or failed migration should be resolved without overwriting the original configuration.
+
+**Library compatibility:** v1.4.0 reads unified Library v1 and v2; new exports and explicit GitHub Save always write v2. Older clients such as v1.3.0 cannot read v2. Upgrade all clients sharing the same GitHub Library before saving from v1.4.0, and retain an old-format backup if rollback is needed. Old single-prompt JSON is not supported. See [v1.4.0 changelog](changelog.md).
 
 ## Prompt Templates
 
@@ -105,7 +122,7 @@ Prompt templates are stored in the add-on's `user_files` folder. Anki preserves 
 
 Select a saved prompt from **Prompt Name** to load it immediately. **New** asks for a name and starts a blank, unsaved prompt; **Save** creates that new prompt or updates the selected saved prompt. **Save As** copies the current editor text to a different, new name. **Delete** removes the selected saved prompt. New, Save, Save As and Delete remain on the right.
 
-**Import** and **Export** operate on one complete **AINotePro library** JSON (`format: AINotePro.library`, `version: 1`), containing saved Easy prompts, Advanced prompts, and all Audio Profiles with their Edge/Kokoro Voice configurations, source and destination fields. Only this unified format is supported by the new library feature. Export never includes unsaved drafts, Text Provider settings, API keys, or the machine's selected Audio Profile ID. Export to an existing filename creates a `(1)`, `(2)` copy. Import does not overwrite existing entries: the same name and contents are skipped, while name conflicts with different contents create `Name (1)`, `Name (2)` copies. New Audio Profiles receive new internal UUIDs; existing Profile IDs and the active selection are unchanged. Easy's protected Default is never overwritten, and Advanced's dynamic Default is excluded. All three domains are validated before one atomic local configuration write.
+**Import** and **Export** operate on one complete **AINotePro library** JSON (`format: AINotePro.library`, `version: 2`), containing saved Easy prompts, Advanced prompts, and all Audio Profiles with their Edge/Kokoro/Breeze Voice configurations, source and destination fields. Import reads unified Library v1 and v2; export and GitHub Save write v2 only. Upgrade all sharing clients before writing v2; older clients cannot read it. Export never includes unsaved drafts, Text Provider settings, API keys, or the machine's selected Audio Profile ID. Export to an existing filename creates a `(1)`, `(2)` copy. Import does not overwrite existing entries: the same name and contents are skipped, while name conflicts with different contents create `Name (1)`, `Name (2)` copies. New Audio Profiles receive new internal UUIDs; existing Profile IDs and the active selection are unchanged. Easy's protected Default is never overwritten, and Advanced's dynamic Default is excluded. All three domains are validated before one atomic local configuration write.
 
 ### GitHub library sync: complete setup guide (private repository recommended)
 
@@ -184,7 +201,7 @@ AINotePro uses OpenAI-compatible HTTP requests for most text providers. A provid
 
 **JSON Schema:** Optional, off by default. Enable it next to Reasoning; the plugin performs a live structured-output capability check for the current provider, endpoint and model. A failed check leaves it Off. Changing the endpoint invalidates prior verification. Easy/OCR request a content object; Advanced uses the declared fields or a records array. Schema constrains output structure, not factual or semantic quality.
 
-**Streaming and Cancel:** Text requests normally use SSE (OpenAI-compatible) or NDJSON (native Ollama). Connection timeout is 15 seconds and streaming read timeout is 300 seconds of inactivity, not a total generation limit. Only an explicit unsupported-stream response permits one non-streaming retry (900-second read timeout). Cancel stops new requests and retains valid in-flight results; it does not abort HTTP already in progress.
+**Streaming and Cancel:** Text requests normally use SSE (OpenAI-compatible) or NDJSON (native Ollama). Connection timeout is 15 seconds and streaming read timeout is 300 seconds of inactivity, not a total generation limit. Only an explicit unsupported-stream response permits one non-streaming retry (900-second read timeout). After a successful compatibility retry, the same request shape within the current batch can use non-streaming directly; this is not stored across batches. Advanced reuses the compiled prompt within a batch. Cancel stops new requests and retains valid in-flight results; it does not abort HTTP already in progress.
 
 **Diagnostics:** Enable Debug Logging in Anki's Add-ons → AINotePro → Config. It is off by default and is frozen at the start of each generation batch or manual Check/Schema check (changes take effect from the next batch or operation; direct API calls read the latest saved setting). When enabled, terminal diagnostics can include the actual prompt, serialized request body and model output; complete known API keys in each log fragment and image payloads are redacted in the log copy; credentials split across fragments or encoded differently may appear. Protect terminal output before sharing it.
 
@@ -206,11 +223,11 @@ Provider URL examples (the UI edits **Chat Endpoint**, not these base URLs, for 
 | vLLM | `http://127.0.0.1:8000` | user-defined |
 | Ollama | `http://localhost:11434` | `llama3` |
 
-If `Refresh` returns no models, type the model name manually. The Models Endpoint field is not user-editable in this UI; model refresh uses the provider's saved/built-in Models Endpoint, while llama.cpp and vLLM derive it from the current Server Address. Many OpenAI-compatible servers do not provide a complete `/models` response.
+Refresh Models and Check run in background workers; the relevant controls remain busy until the operation completes. If `Refresh` returns no models, type the model name manually. The Models Endpoint field is not user-editable in this UI; model refresh uses the provider's saved/built-in Models Endpoint, while llama.cpp and vLLM derive it from the current Server Address. Many OpenAI-compatible servers do not provide a complete `/models` response.
 
 ## Privacy
 
-AINotePro sends selected note field content to the provider you configure. If image source mode is enabled, images in the source field may be read from your Anki media folder, encoded as Base64 data, and sent to the configured model endpoint. Audio generation sends selected text to the chosen Edge TTS service or to the configured local loopback Kokoro Gradio service.
+AINotePro sends selected note field content to the provider you configure. If image source mode is enabled, images in the source field may be read from your Anki media folder, encoded as Base64 data, and sent to the configured model endpoint. Audio generation sends selected text to the chosen Edge TTS service or to the configured local loopback UtterFolio Lite or Studio Gradio service.
 
 Do not use the add-on with private, medical, legal, or confidential notes unless you understand and accept the privacy policy of the selected provider.
 

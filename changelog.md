@@ -2,6 +2,27 @@
 
 [English](changelog.md) | [简体中文](changelog.zh-CN.md)
 
+## v1.4.0 — Local TTS and batch performance (2026-12-10)
+
+### Audio
+- Added Breeze TTS via [UtterFolio Studio](https://github.com/ernestyu/utterfolio-studio): discover saved voices, select and preview them, and generate audio using named Audio Profiles. The engine and voice management remain in Studio.
+- Extended [UtterFolio Lite](https://github.com/ernestyu/utterfolio-lite) (Kokoro MLX) from English to eight language categories: English, Chinese, Japanese, Spanish, French, Hindi, Italian and Portuguese. Actual voices and G2P availability depend on the local server.
+- Both local adapters share loopback-only HTTP transport and download/validate only the first MP3 output. No automatic provider fallback or parallel synthesis.
+- Simplified Replace existing audio: confirm replacement of all old sound references, including human recordings; preserve other text/HTML/whitespace and leave old media files untouched. Retired the audio provenance index.
+- Upgraded bundled edge-tts from 7.3.1 to 7.4.2; retain at least 500 ms between actual Edge requests, without adding that delay for skipped notes or final cleanup.
+
+### Text
+- Reduced repeated configuration reads, Advanced prompt compilation and SSE/NDJSON parsing work. Remember a successful non-streaming compatibility fallback only within the current batch and request shape.
+- Refresh Models and Check run in background workers; Debug Logging is read once per batch/operation. OCR reads and encodes the current image on demand rather than loading all images in advance.
+- Preserve existing Schema validation, cancellation, collection safety and Undo behavior. No fixed performance improvement is claimed across different models or platforms.
+
+### Upgrade and Library compatibility
+- Back up `user_files` before installing. Existing Audio Profiles are retained; configuration migration creates `user_config.json.pre-studio-audio.bak` when needed. Keep this backup private because it may contain credentials.
+- Library import reads v1 and v2; new exports and GitHub Save always write v2. Older clients cannot read v2. Upgrade all devices sharing a library before saving with v1.4.0.
+- Install the [v1.4.0 package](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0), restart Anki and run the [release checks](docs/RELEASE_CHECKLIST.md). Local engines must run separately.
+
+GitHub distribution was published on 2026-12-10. See the [Studio integration record](docs/specs/2026-12-08-utterfolio-studio-audio-integration-SPEC.md) and [Issue #7 implementation record](docs/reports/2026-12-09-issue-7-implementation-record.md) for recorded tests and remaining verification limits. Publication does not establish independent full-platform or desktop acceptance. AnkiWeb upload is a separate step.
+
 ## v1.3.0 — Text Streaming, structured output and safer cancellation (2026-12-03)
 
 - Stream Text responses with SSE or native Ollama NDJSON; use 15-second connect and 300-second idle read timeouts (900 seconds for the one permitted non-streaming compatibility retry).

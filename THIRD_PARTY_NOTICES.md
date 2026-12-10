@@ -13,12 +13,13 @@ AINotePro vendors selected Python dependencies in `libs/` so users do not need t
 | attrs / attr | 25.3.0 | MIT | `libs/attrs-25.3.0.dist-info/` includes metadata and license text |
 | certifi | 2025.01.31 | MPL-2.0 | `libs/certifi-2025.1.31.dist-info/` |
 | charset-normalizer | 3.4.1 | MIT | `libs/charset_normalizer-3.4.1.dist-info/` |
-| edge-tts | 7.0.0 | LGPL-3.0 | `libs/edge_tts-7.0.0.dist-info/` |
+| edge-tts | 7.4.2 | LGPL-3.0-only AND MIT | `libs/edge_tts-7.4.2.dist-info/licenses/` (LICENSE, gpl-3.0.txt) |
 | frozenlist | 1.5.0 | Apache-2.0 | `libs/frozenlist-1.5.0.dist-info/` |
 | idna | 3.10 | BSD-3-Clause | `libs/idna-3.10.dist-info/` includes metadata and license text |
 | multidict | 6.1.0 | Apache-2.0 | `libs/multidict-6.1.0.dist-info/` |
 | propcache | 0.2.1 | Apache-2.0 | `libs/propcache-0.2.1.dist-info/` |
 | srt | 3.5.3 | MIT | `libs/srt-3.5.3.dist-info/` |
+| tabulate | 0.10.0 | MIT | `libs/tabulate-0.10.0.dist-info/licenses/LICENSE` |
 | typing_extensions | 4.12.2 | PSF-2.0 | `libs/typing_extensions-4.12.2.dist-info/` |
 | yarl | 1.18.3 | Apache-2.0 | `libs/yarl-1.18.3.dist-info/` |
 

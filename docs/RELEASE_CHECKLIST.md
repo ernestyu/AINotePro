@@ -2,7 +2,7 @@
 
 [English](RELEASE_CHECKLIST.md) | [简体中文](RELEASE_CHECKLIST.zh-CN.md)
 
-Use this checklist before publishing v1.3.0 to AnkiWeb. User acceptance was confirmed on 2026-12-03; this checklist remains a reference, not a record that every test was independently executed. See the [implementation record](reports/2026-12-03-issue-4-implementation-record.md).
+Use this checklist for v1.4.0 and subsequent releases. The v1.4.0 GitHub distribution was published on 2026-12-10; AnkiWeb upload and functional acceptance are separate. Check the [Studio integration SPEC](specs/2026-12-08-utterfolio-studio-audio-integration-SPEC.md) and [Issue #7 implementation record](reports/2026-12-09-issue-7-implementation-record.md) for existing evidence and NOT_VERIFIED items. This checklist is not a declaration that all checks passed.
 
 ## 1. Pre-release checks
 
@@ -13,7 +13,7 @@ Use this checklist before publishing v1.3.0 to AnkiWeb. User acceptance was conf
 - Generate text into a destination field for one note.
 - Generate text into destination fields for two or more selected notes.
 - Test Advanced source/destination declarations and strict JSON output, including more than 100 selected valid notes without an arbitrary batch-size rejection. Confirm invalid notes still reject the entire batch before requests.
-- **Prior v1.2.1 regression coverage:** Verify Advanced checkable multi-field selection, accurate selected-field summaries, source/destination conflicts, and the popup staying anchored to its selector; confirm GitHub **Settings** is a standard text button. Confirm Easy Image Recognition is selectable regardless of Provider preset, and explicit image-unsupported API errors display a warning and stop remaining OCR requests. Check the current dialog title reads `AINotePro — v1.3.0`.
+- **Prior v1.2.1 regression coverage:** Verify Advanced checkable multi-field selection, accurate selected-field summaries, source/destination conflicts, and the popup staying anchored to its selector; confirm GitHub **Settings** is a standard text button. Confirm Easy Image Recognition is selectable regardless of Provider preset, and explicit image-unsupported API errors display a warning and stop remaining OCR requests. Check the current dialog title reads `AINotePro — v1.4.0`.
 - **v1.2.0 (historical acceptance coverage; JSONL applies to Schema Off, cancellation/limits follow Issue #4):** Test editable Batch Size (dropdown 1–10, default 1, manual range 1–99, two digits), persistence and removed Resolve button with invalid fields still removable, Easy OCR visibility, B=1 original JSON, B=10 JSONL 10→2→next 10, duplicate/unknown IDs, truncated or malformed lines, three zero-progress stops, explicit context-limit popup, and non-cancel partial commit.
 - Verify Advanced grouped Undo and snapshot-conflict skips; generation Cancel retains validated results before and during commit, while collection/lifecycle safety stops prevent unsafe writes. Close TextTab during queued/active commit and check the coordinator settles. Verify Easy/OCR and Remove use native per-note Undo without obsolete checkpoint warnings; Audio grouping remains unchanged. Real UI/Undo checks remain user acceptance.
 - Record any existing `.github/workflows/advanced-batch-tests.yml` results for the exact release commit; do not trigger CI without separate authorization. Four-platform headless tests do not count as real Anki acceptance.
@@ -27,24 +27,32 @@ Use this checklist before publishing v1.3.0 to AnkiWeb. User acceptance was conf
 - Verify the footer's left group (GitHub link → Restore Default LLM Parameters → Help) and right group (Close → Generate). Confirm Restore affects only the selected provider, preserves its API key and local server address, and is hidden on Audio.
 - Confirm the last successful model is still selected after closing and reopening the dialog.
 - On macOS, visually confirm that each Audio Speed/Volume slider has a visible Qt-drawn left/right arrow button; check both directions adjust 1% and disabled states remain correct.
-- Generate audio and confirm `[sound:...]` is appended to the configured field. Verify Edge/Kokoro selection and Audio Profile switching without unrequested saves. Edge voice labels show region codes before names (for example, `US-AriaNeural` and `GB-SoniaNeural`); voice IDs and filtering remain unchanged.
-- **v1.1.1 Library:** Export one unified JSON and verify it contains saved Easy/Advanced prompts and four-slot Edge/Kokoro Audio Profiles, but excludes provider API keys and Audio UUIDs. Import into a disposable Anki profile; verify conflicts are renamed, repeat imports are idempotent, and original Profile UUIDs and selection remain unchanged.
+- Generate audio and confirm `[sound:...]` is appended to the configured field. Verify Edge/Lite/Studio selection and Audio Profile switching without unrequested saves. Edge voice labels show region codes before names (for example, `US-AriaNeural` and `GB-SoniaNeural`); voice IDs and filtering remain unchanged.
+- **Library regression:** Verify the v1.4.0 v2 export contains Easy/Advanced prompts and all three Audio Provider configurations, excludes credentials and local Profile IDs, imports v1/v2, preserves existing data and handles conflicts/idempotency. Old single-prompt JSON and v2 on old clients must be rejected.
 - **v1.1.1 GitHub:** Use a disposable repository and least-privilege fine-grained token. Verify Save/Load with nested JSON path, public/private access behavior, repository-switch token status, Replace/Remove confirmations, and non-destructive merges. Confirm a public repository exposes library contents; never test with real private prompts.
 - **v1.1.1 Audio and batch preflight:** Verify four Voice blocks, migration of saved three-slot Profiles, and Edge/Kokoro generation. Mixed Note Types must be rejected before Text Easy or Audio requests and note writes, while multiple card templates of one Note Type remain supported.
 - Verify the V1.1.1 GitHub-synchronization acceptance items in `docs/testing/library-github-sync-v1-acceptance.md` on each supported OS. GitHub Actions tests mock native credentials and do not replace real Keychain/Credential Manager/Secret Service testing.
 - Record any existing four-platform results from `.github/workflows/library-sync-tests.yml` for the release commit; do not trigger CI without separate authorization or report missing/failed runs as passed.
-- **Current source version is v1.3.0:** `manifest.json` is the single authoritative version; `ainotepro/version.py` reads it for the dialog title (`AINotePro — v1.3.0`), while `__init__.py` intentionally does not duplicate a numeric version. Verify the version in the packaged add-on. User acceptance and distribution preparation are authorized; source merge is not AnkiWeb publication. Back up `user_files` before installing. Older single-prompt export JSON is not accepted by the unified Library Import.
+- **Current source version is v1.4.0:** `manifest.json` is authoritative; `ainotepro/version.py` reads it for the window title, while `__init__.py` does not duplicate it. Verify the packaged manifest, back up `user_files`, and keep publication separate from AnkiWeb upload.
 - Test image OCR with a known vision-capable endpoint if advertising image-source support in the release notes.
 - Confirm `user_files/user_config.json` and prompt files survive an add-on upgrade.
 - Confirm failed text generation does not write `[Error]` into destination fields.
 - Confirm image OCR refuses `file://` paths outside Anki's media folder.
 - Confirm image OCR refuses remote `http://` and `https://` image URLs.
 
+### v1.4.0 regression coverage
+
+- Start Lite (7860) and Studio (7861) separately. Verify local loopback discovery, multilingual Lite catalog, Studio saved voices, preview, offline/Retry, reopening after voice changes and one MP3 download. Verify actual available languages; do not infer G2P availability from a catalog.
+- Verify migration preserves existing Profiles and produces the private pre-Studio backup only when needed. Test a failed migration without losing the original, v1/v2 import, v2 export and GitHub Save, and old-client rejection of v2. Upgrade all sharing devices before writing v2.
+- Verify Skip and confirmed Replace (including one note and human recordings), preservation of other text/HTML/whitespace, no deletion of old media, collection-safe writes and Undo. Verify Edge skips and final cleanup have no fixed wait, actual requests retain ≥500 ms cooldown, and cancellation during cooldown settles safely.
+- Verify batch-scoped Debug Logging and non-streaming fallback, on-demand OCR (missing/invalid paths fail safely), SSE/NDJSON partial handling, Advanced prompt reuse, and asynchronous Refresh Models/Check including failure and cancellation/close. Use the existing SPEC and implementation record for scope and evidence.
+- Record real Anki/service and platform test outcomes separately. Do not equate packaging, historical test results or user-directed GitHub publication with independent desktop acceptance.
+
 ## 2. Documentation checks
 
 - Update `README.md` and `README.zh-CN.md` together.
 - Update `docs/ANKIWEB_DESCRIPTION.md` and `docs/ANKIWEB_DESCRIPTION.zh-CN.md` together.
-- Update `changelog.md` and `changelog.zh-CN.md` together.
+- Update `changelog.md` and `changelog.zh-CN.md` together. Both files should have the intended version heading before running the release script.
 - Update both language versions of this checklist and the privacy policy when behaviors change.
 - Confirm the support URL works.
 - Confirm privacy wording still matches the actual network behavior.
@@ -88,7 +96,9 @@ Only after successful publication does the script remove obsolete local and orig
 
 If interrupted, inspect the reported error and rerun the same version while main still identifies the same source commit; do not force-update a tag or overwrite a mismatched release asset. Existing verified assets are reused. The script does not perform functional Anki tests or upload to AnkiWeb. Complete the manual acceptance checks before invoking the publishing command.
 
-## 4. Release source and distributable branches (v1.3.0 manual reference)
+## 4. Historical reference: v1.3.0 manual distribution
+
+The commands below are historical only. For current releases use the automated routine above.
 
 Keep the complete authoritative source, documentation, tests, agent rules and existing workflows on **main**. After merging the accepted development branch, tag the source commit `v1.3.0` without rewriting historical tags or releases. As explicitly authorized for this release, delete old development/design/distribution branches locally and remotely, then create the independent orphan branch **addon/v1.3.0** from the tagged main snapshot. Only main and addon/v1.3.0 remain. Deleting obsolete branches does not delete historical tags or release assets.
 
@@ -121,4 +131,4 @@ The archive must have the add-on entrypoint and manifest directly at its root. V
 - Install the add-on from AnkiWeb in a clean Anki profile.
 - Confirm startup, Browse menu, editor toolbar button, text generation, prompt save/delete, and audio generation.
 - Add the AnkiWeb code to `README.md`.
-- Confirm the existing v1.3.0 source tag and published asset match the approved snapshots; do not rewrite historical tags.
+- Confirm the current source tag and published assets match the approved snapshots; do not rewrite historical tags.

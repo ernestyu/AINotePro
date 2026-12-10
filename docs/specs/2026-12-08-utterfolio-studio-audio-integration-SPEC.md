@@ -10,6 +10,10 @@
 
 遵循 AGENTS.md、agents/design-audit.md、agents/architecture-review.md、docs/DEVELOPMENT-WORKFLOW.md（治理基线 0a03fdbe38fc6ee841992e17480146b2fcfba2f3，SPEC 分支同步 1279f0a0e2dab5fb3ad4992df5f208fc4c40dfd0）。本阶段仅此候选规范；不修改现行架构文档。批准后仅替换本文件明确涉及的 Audio V2 合同，其余继续有效；现行四 Voice 实现优先于历史三 Voice 描述。
 
+## 2026-12-10 发布状态补记
+
+用户已手动将最终功能提交 `a41af96f16d1f8d872c63f399271db80dcd7339a` 快进合入 main，随后运行发布脚本，GitHub [v1.4.0](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0) 已发布，源码版本提交 `104af9016a64512d476985d27f738f3d35d2d609`。原开发及 SPEC 分支已清理；本文件中的分支、基线与原裁决均为历史实施记录。本补记仅同步已发生的合并及发布事实，不将发布视作独立审计 PASS 或补造用户实机验收证据，原 `NOT_VERIFIED` 范围继续保留。现行用户文档及升级说明见 README 与 v1.4.0 changelog。
+
 ## 1. 用户决定、候选方案及范围
 
 | ID | 决策 | 授权状态 |
