@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 REPO = "ernestyu/AINotePro"
@@ -166,7 +167,13 @@ def publish(tag, paths, tmp):
                              encoding="utf-8")
             args += ["--notes-file", str(notes)]
         print(gh(*args), flush=True)
-        info = release_info(tag)
+        for attempt in range(10):
+            info = release_info(tag)
+            if info is not None:
+                break
+            if attempt < 9:
+                time.sleep(2)
+        require(info is not None, "New release is not visible yet; rerun the same version.")
     require(info and not info["prerelease"], "Expected a stable GitHub release.")
     for path in verify_assets(info, paths, tmp, allow_missing=info["draft"]):
         print(f"Uploading {path.name}", flush=True)
