@@ -786,7 +786,9 @@ class TextTab(QWidget):
             self.service_combo.addItem(group_label, "")
             header = self.service_combo.model().item(header_index)
             if header is not None: header.setEnabled(False)
-            for key, (label, preset_group, *_rest) in PROVIDER_PRESETS.items():
+            for key, (label, preset_group, *_rest) in sorted(
+                PROVIDER_PRESETS.items(), key=lambda item: item[1][0].casefold()
+            ):
                 if preset_group == group:
                     self.service_combo.addItem(label, key)
         saved_provider = self.cfg.get_text_setting("provider", "openai")
