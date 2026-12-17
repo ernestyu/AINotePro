@@ -43,6 +43,7 @@ from ..services.audio._gradio_transport import (
     kokoro_prefix_for,
 )
 from ..services.provider_factory import create_provider
+from .website_link import website_link
 
 SOUND_RE = re.compile(r"\[sound:[^\]\r\n]+\]")
 HTML_RE = re.compile(r"<[^>]*>")
@@ -233,7 +234,11 @@ class TTSTab(QWidget):
         root.setContentsMargins(8, 4, 8, 2)
         root.setSpacing(4)
         title = QLabel('<b>Generate audio from a note field</b>')
-        root.addWidget(title)
+        title_row = QHBoxLayout()
+        title_row.addWidget(title)
+        title_row.addStretch(1)
+        title_row.addWidget(website_link(self), 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(title_row)
 
         h = QHBoxLayout()
         h.setSpacing(6)

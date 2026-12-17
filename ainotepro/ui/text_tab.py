@@ -40,6 +40,7 @@ from ..services.github_settings_transaction import (
     apply_github_settings, GitHubSettingsTransactionError,
 )
 from .github_prompt_dialog import GitHubPromptSettingsDialog
+from .website_link import website_link
 from ..core.advanced_text import (
     AdvancedRequest, compile_prompt, default_prompt, parse_response,
     preflight_requests, reconcile_field_selection,
@@ -758,7 +759,11 @@ class TextTab(QWidget):
 
         # Title
         title = QLabel('<div style="font-size:14px; font-weight:900;">Insert AI-generated content into the selected note</div>')
-        layout.addWidget(title)
+        title_row = QHBoxLayout()
+        title_row.addWidget(title)
+        title_row.addStretch(1)
+        title_row.addWidget(website_link(self), 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(title_row)
 
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
