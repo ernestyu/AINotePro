@@ -77,6 +77,7 @@ def default_breeze_config():
     return {
         "base_url": DEFAULT_BREEZE_URL,
         "language": "en",
+        "compact": True,
         "voices": [
             _breeze_voice(category="us_female"),
             _breeze_voice(category="us_male"),
@@ -105,6 +106,7 @@ def default_profile(name="English", provider="edge_tts"):
             "kokoro_gradio": {
                 "base_url": DEFAULT_URL,
                 "language": "en",
+                "compact": True,
                 "voices": [
                     _kokoro_voice(False, "af_heart"),
                     _kokoro_voice(False, "bf_emma", "British"),
@@ -192,6 +194,8 @@ def _validate_breeze_config(breeze):
     lang = breeze.get("language")
     if lang not in BREEZE_LANGUAGE_NAMES:
         raise ValueError("Invalid Breeze TTS language")
+    if "compact" in breeze and type(breeze["compact"]) is not bool:
+        raise ValueError("Invalid Breeze TTS compact option")
     voices = breeze.get("voices")
     if not isinstance(voices, list) or len(voices) != VOICE_SLOTS:
         raise ValueError(f"Exactly {VOICE_SLOTS} Voice blocks are required")
@@ -261,8 +265,12 @@ def validate_audio(audio, *, require_breeze=True, allow_kokoro_multilingual=True
         edge, kokoro = configs["edge_tts"], configs["kokoro_gradio"]
         if not isinstance(edge, dict) or not isinstance(edge.get("language_code"), str) or not edge["language_code"]:
             raise ValueError("Invalid Edge language")
+        if "compact" in edge:
+            raise ValueError("Edge-TTS configuration must not define compact")
         if not isinstance(kokoro, dict):
             raise ValueError("Invalid Kokoro configuration")
+        if "compact" in kokoro and type(kokoro["compact"]) is not bool:
+            raise ValueError("Invalid Kokoro compact option")
         kokoro_lang = kokoro.get("language")
         if allow_kokoro_multilingual:
             if kokoro_lang not in KOKORO_LANGUAGE_NAMES:

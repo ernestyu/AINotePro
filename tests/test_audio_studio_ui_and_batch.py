@@ -76,6 +76,9 @@ def _install_aqt_stubs_if_needed():
         def setToolTip(self, t):
             self._tooltip = t
 
+        def toolTip(self):
+            return self._tooltip
+
         def setContentsMargins(self, *_):
             pass
 
@@ -93,6 +96,9 @@ def _install_aqt_stubs_if_needed():
 
         def style(self):
             return types.SimpleNamespace(standardIcon=lambda *_: None)
+
+        def palette(self):
+            return types.SimpleNamespace(color=lambda *_: types.SimpleNamespace(lightness=lambda: 255))
 
     class _Layout:
         def __init__(self, parent=None):
@@ -117,12 +123,25 @@ def _install_aqt_stubs_if_needed():
         def __init__(self, text="", parent=None):
             super().__init__(parent)
             self._text = text
+            self.linkActivated = _Signal()
 
         def setText(self, text):
             self._text = text
 
         def text(self):
             return self._text
+
+        def setWordWrap(self, *_):
+            pass
+
+        def setFont(self, *_):
+            pass
+
+        def setTextInteractionFlags(self, *_):
+            pass
+
+        def setOpenExternalLinks(self, *_):
+            pass
 
     class _PushButton(_Widget):
         def __init__(self, text="", parent=None):
@@ -142,6 +161,9 @@ def _install_aqt_stubs_if_needed():
 
         def isChecked(self):
             return self._checked
+
+        def text(self):
+            return self._text
 
         def setChecked(self, v):
             v = bool(v)
@@ -349,10 +371,16 @@ def _install_aqt_stubs_if_needed():
 
     qt_mod = types.ModuleType("aqt.qt")
     for name, val in dict(
+        QApplication=type("QApplication", (), {"font": staticmethod(lambda *_: None)}),
+        QPalette=types.SimpleNamespace(ColorRole=types.SimpleNamespace(Window=0)),
         QWidget=_Widget, QVBoxLayout=_Layout, QLabel=_Label, QHBoxLayout=_Layout,
         QPushButton=_PushButton, QComboBox=_ComboBox, QCheckBox=_CheckBox,
         QLineEdit=_LineEdit, QSlider=_Slider, QGroupBox=_GroupBox, QFrame=_Frame,
-        Qt=types.SimpleNamespace(Orientation=types.SimpleNamespace(Horizontal=1)),
+        Qt=types.SimpleNamespace(
+            Orientation=types.SimpleNamespace(Horizontal=1),
+            AlignmentFlag=types.SimpleNamespace(AlignVCenter=0),
+            TextInteractionFlag=types.SimpleNamespace(TextBrowserInteraction=0),
+        ),
         QProgressDialog=_ProgressDialog, QMessageBox=_MessageBox, QTimer=_Timer,
         QStyle=types.SimpleNamespace(StandardPixmap=types.SimpleNamespace(SP_ArrowLeft=1, SP_ArrowRight=2)),
         QThread=_Thread, pyqtSignal=lambda *_a: _Signal(),
@@ -361,6 +389,7 @@ def _install_aqt_stubs_if_needed():
     utils_mod = types.ModuleType("aqt.utils")
     utils_mod.showInfo = lambda *_a: None
     utils_mod.showWarning = lambda *_a: None
+    utils_mod.openLink = lambda *_a: None
     aqt_mod.qt = qt_mod
     aqt_mod.utils = utils_mod
     sys.modules["aqt"] = aqt_mod
@@ -1307,7 +1336,7 @@ class RealQtAndAnkiCollectionTests(unittest.TestCase):
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
-                elif self.path.startswith("/gradio_api/call/synthesize/s1"):
+                elif self.path.startswith(("/gradio_api/call/synthesize/s1", "/gradio_api/call/synthesize_compact/s1")):
                     if server_state["delay"] > 0:
                         time.sleep(server_state["delay"])
                     payload = [{"url": "/gradio_api/file=/tmp/studio.mp3"}, {"url": "/gradio_api/file=/tmp/studio.mp3"}, "ok"]

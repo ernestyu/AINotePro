@@ -251,6 +251,13 @@ class TTSTab(QWidget):
         h.addWidget(QLabel("Language:"))
         self.language_combo = QComboBox()
         h.addWidget(self.language_combo, 1)
+        self.compact_check = QCheckBox("Compact")
+        self.compact_check.setChecked(True)
+        self.compact_check.setToolTip(
+            "Generate smaller MP3 files at 48 kbps to reduce storage and sync usage. "
+            "Uncheck to use standard audio quality."
+        )
+        h.addWidget(self.compact_check)
         root.addLayout(h)
 
         state_row = QHBoxLayout()
@@ -401,6 +408,7 @@ class TTSTab(QWidget):
 
         self.generate_combo.currentIndexChanged.connect(self._provider_changed)
         self.language_combo.currentIndexChanged.connect(self._language_changed)
+        self.compact_check.toggled.connect(self._compact_changed)
         self.src_combo.currentIndexChanged.connect(self._mark_dirty)
         self.dst_combo.currentIndexChanged.connect(self._mark_dirty)
 
@@ -558,9 +566,20 @@ class TTSTab(QWidget):
         name = self.profile_combo.currentText().strip()
         return self._profile_for_name(name) if name else None
 
+    @staticmethod
+    def _profile_for_dirty_compare(profile):
+        normalized = copy.deepcopy(profile)
+        configs = normalized.get("provider_configs")
+        if isinstance(configs, dict):
+            for provider in _LOCAL_PROVIDERS:
+                conf = configs.get(provider)
+                if isinstance(conf, dict) and "compact" not in conf:
+                    conf["compact"] = True
+        return normalized
+
     def _is_dirty(self):
         self._capture()
-        return self._draft != self._saved
+        return self._profile_for_dirty_compare(self._draft) != self._profile_for_dirty_compare(self._saved)
 
     def _confirm_discard(self):
         if not self._is_dirty():
@@ -644,6 +663,7 @@ class TTSTab(QWidget):
         conf = self._draft["provider_configs"][provider]
         if provider in _LOCAL_PROVIDERS:
             conf["base_url"] = self.url_edit.text().strip()
+            conf["compact"] = self.compact_check.isChecked()
         if provider == "edge_tts":
             conf["language_code"] = self.language_combo.currentData() or "en"
         elif provider in _LOCAL_PROVIDERS:
@@ -700,6 +720,9 @@ class TTSTab(QWidget):
             self._set_languages(provider)
             conf = self._draft["provider_configs"][provider]
             is_local = provider in _LOCAL_PROVIDERS
+            self.compact_check.setVisible(is_local)
+            if is_local:
+                self.compact_check.setChecked(bool(conf.get("compact", True)))
             self.url_edit.setPlaceholderText(
                 "http://127.0.0.1:7861" if provider == "breeze_gradio" else "http://127.0.0.1:7860"
             )
@@ -825,6 +848,13 @@ class TTSTab(QWidget):
         self._draft_revision += 1
         self._invalidate_preview()
         self._apply_draft()
+
+    def _compact_changed(self, *_):
+        if self._loading:
+            return
+        self._capture()
+        self._draft_revision += 1
+        self._invalidate_preview()
 
     def _language_changed(self, *_):
         if self._loading:
@@ -1360,6 +1390,8 @@ class TTSTab(QWidget):
             cur_url = _canonical_local_url(self._draft["provider_configs"][provider]["base_url"])
             if cur_url != pending["canonical_url"]:
                 return False
+            if bool(self._draft["provider_configs"][provider].get("compact", True)) != pending.get("compact"):
+                return False
         return True
 
     def _preview(self, index):
@@ -1374,6 +1406,7 @@ class TTSTab(QWidget):
         config = copy.deepcopy(conf["voices"][index])
         if provider in _LOCAL_PROVIDERS:
             config["base_url"] = conf["base_url"]
+            config["compact"] = bool(conf.get("compact", True))
         else:
             config["pitch"] = 0
         text = self.voice_blocks[index]["preview"].text().strip() or "Hello from AINotePro!"
@@ -1395,6 +1428,7 @@ class TTSTab(QWidget):
             "profile_id": self._profile_id,
             "canonical_url": canon_url,
             "studio_gen": studio_gen,
+            "compact": config["compact"] if provider in _LOCAL_PROVIDERS else None,
             "text": text,
             "voice": copy.deepcopy(config),
         }
@@ -1494,6 +1528,8 @@ class TTSTab(QWidget):
                 return
 
         config = copy.deepcopy(self._draft["provider_configs"][provider])
+        if provider in _LOCAL_PROVIDERS:
+            config["compact"] = bool(config.get("compact", True))
         if provider == "edge_tts":
             for voice in config["voices"]:
                 voice["pitch"] = 0
@@ -1616,6 +1652,7 @@ class TTSTab(QWidget):
         voice = _select_voice(spec["voices"])
         if spec["provider"] in _LOCAL_PROVIDERS:
             voice["base_url"] = spec["config"]["base_url"]
+            voice["compact"] = bool(spec["config"].get("compact", True))
         return (nid, raw, original, had_sound, text, voice)
 
     def _start_synthesis_task(self, token, item_index, nid, spec, snapshot):

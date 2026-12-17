@@ -40,8 +40,8 @@ _PROFILE_FIELDS = (
 )
 _PROVIDER_FIELDS = {
     "edge_tts": ("language_code",),
-    "kokoro_gradio": ("base_url", "language"),
-    "breeze_gradio": ("base_url", "language"),
+    "kokoro_gradio": ("base_url", "language", "compact"),
+    "breeze_gradio": ("base_url", "language", "compact"),
 }
 _VOICE_FIELDS = {
     "edge_tts": ("enabled", "voice", "gender", "speed", "volume", "pitch", "preview_text"),
@@ -136,6 +136,8 @@ def _profiles(raw, *, source_version=VERSION):
         for provider in providers_in_wire:
             raw_cfg = configs.get(provider)
             config = _project(raw_cfg, _PROVIDER_FIELDS[provider], provider)
+            if provider in ("kokoro_gradio", "breeze_gradio") and "compact" not in config:
+                config["compact"] = True
             config["voices"] = _normalize_voices(
                 provider,
                 raw_cfg.get("voices"),

@@ -162,6 +162,9 @@ class KokoroGradioProvider:
         text = str(text or "").strip()
         voice = str(config.get("voice", ""))
         speed = config.get("speed", 1.0)
+        compact = config.get("compact", False)
+        if not isinstance(compact, bool):
+            raise KokoroValidationError("Invalid Kokoro compact option")
         if not isinstance(speed, (int, float)) or isinstance(speed, bool):
             try:
                 if isinstance(speed, str):
@@ -178,16 +181,17 @@ class KokoroGradioProvider:
         endpoint = resolve_loopback_endpoint(
             config.get("base_url", DEFAULT_URL), deadline, error_class=KokoroValidationError
         )
+        api_name = "synthesize_compact" if compact else "synthesize"
         result = call_gradio_sse(
-            endpoint, "synthesize", [text, voice, float(speed)], deadline,
+            endpoint, api_name, [text, voice, float(speed)], deadline,
             error_class=KokoroQueueError, validation_class=KokoroValidationError,
         )
-        return self._read_outputs(endpoint, result, deadline)
+        return self._read_outputs(endpoint, result, deadline, api_name=api_name)
 
     @staticmethod
-    def _read_outputs(endpoint, result, deadline):
+    def _read_outputs(endpoint, result, deadline, *, api_name="synthesize"):
         if not isinstance(result, list) or len(result) != 3:
-            raise KokoroValidationError("Gradio /synthesize must return three outputs")
+            raise KokoroValidationError(f"Gradio /{api_name} must return three outputs")
         if not isinstance(result[2], str):
             raise KokoroValidationError("Gradio status output is not text")
         if not isinstance(result[0], (str, dict)):

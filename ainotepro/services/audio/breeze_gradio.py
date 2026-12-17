@@ -143,6 +143,9 @@ class BreezeGradioProvider:
         text = str(text or "").strip()
         voice = str(config.get("voice", ""))
         speed = config.get("speed", 1.0)
+        compact = config.get("compact", False)
+        if not isinstance(compact, bool):
+            raise BreezeValidationError("Invalid Breeze TTS compact option")
         if not isinstance(speed, (int, float)) or isinstance(speed, bool):
             try:
                 if isinstance(speed, str):
@@ -160,16 +163,17 @@ class BreezeGradioProvider:
             config.get("base_url", DEFAULT_URL), deadline, error_class=BreezeValidationError
         )
         # Approved D02: fixed instruction="", seed=42, cfg_scale=1.
+        api_name = "synthesize_compact" if compact else "synthesize"
         result = call_gradio_sse(
-            endpoint, "synthesize", [text, voice, float(speed), "", 42, 1], deadline,
+            endpoint, api_name, [text, voice, float(speed), "", 42, 1], deadline,
             error_class=BreezeQueueError, validation_class=BreezeValidationError,
         )
-        return self._read_outputs(endpoint, result, deadline)
+        return self._read_outputs(endpoint, result, deadline, api_name=api_name)
 
     @staticmethod
-    def _read_outputs(endpoint, result, deadline):
+    def _read_outputs(endpoint, result, deadline, *, api_name="synthesize"):
         if not isinstance(result, list) or len(result) != 3:
-            raise BreezeValidationError("Studio /synthesize must return three outputs")
+            raise BreezeValidationError(f"Studio /{api_name} must return three outputs")
         if not isinstance(result[2], str):
             raise BreezeValidationError("Studio status output is not text")
         if not isinstance(result[0], (str, dict)):
