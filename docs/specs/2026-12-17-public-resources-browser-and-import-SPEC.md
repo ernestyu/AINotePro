@@ -42,6 +42,8 @@ The top-level tab is deliberately named **Resources**, not “Demo” or “Libr
 
 At the fixed AINotePro baseline, the main dialog has only `Text` and `Audio` tabs in `ainotepro/ainotepro_gui.py`. Text prompt Library import/export is implemented in `ainotepro/ui/text_tab.py`, `ainotepro/core/prompt_bundle.py`, and `ainotepro/config/manager.py`. That Library is a portable private bundle containing both Text prompts and Audio Profiles. It is the wrong wire format and ownership boundary for public individual recipes.
 
+The current code baseline includes `6aca101da5d7934ebeb76e2045271ae4640afa4a`, merged by `af0c62b`, which adds the optional `compact` Audio Profile setting and compact local TTS transport paths. Its only overlap with this feature is `core/prompt_bundle.py`’s Audio-profile whitelist. It does not change Text prompt merge semantics. This SPEC therefore keeps the public recipe path as a narrow Text-only merge and explicitly forbids constructing or merging a full private Library bundle.
+
 At the fixed public-source baseline:
 
 - Recipes already have stable directories at `recipes/<category>/<id>/`, each with `meta.json`, `en.md`, and `zh.md`.
