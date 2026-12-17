@@ -5,7 +5,12 @@ from aqt.utils import openLink
 
 
 def website_link(parent):
-    label = QLabel('<a href="https://ainotepro.org/">AINotePro.org</a>', parent)
+    label = QLabel(
+        '<span style="color:gray;">Guides, Recipes &amp; Demo Decks &rarr; </span>'
+        '<a href="https://ainotepro.org/">AINotePro.org</a>',
+        parent,
+    )
+    label.setWordWrap(False)
     # Use the same platform-resolved font as the Text / Audio tabs.
     label.setFont(QApplication.font("QTabBar"))
     label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
