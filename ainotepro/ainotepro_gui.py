@@ -1,6 +1,6 @@
 """Main tabbed dialog (Text / Audio)."""
 
-from aqt.qt import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QTabWidget, QPushButton
+from aqt.qt import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QTabWidget, QPushButton, Qt, QWidget
 from aqt.utils import openLink
 
 from .ui.text_tab import TextTab
@@ -27,6 +27,17 @@ class AiNoteProConfigDialog(QDialog):
         # Tabs
         self.tab_widget = QTabWidget()
         main_layout.addWidget(self.tab_widget)
+
+        # Reserve equal space on both sides so centered tabs stay centered.
+        website_link = QLabel('<a href="https://ainotepro.org/">AINotePro.org</a>')
+        website_link.setToolTip("Explore recipes, demo decks, use cases and learning guides")
+        website_link.linkActivated.connect(openLink)
+        website_link.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        website_link.setContentsMargins(0, 0, 6, 0)
+        left_spacer = QWidget()
+        left_spacer.setFixedWidth(website_link.sizeHint().width())
+        self.tab_widget.setCornerWidget(left_spacer, Qt.Corner.TopLeftCorner)
+        self.tab_widget.setCornerWidget(website_link, Qt.Corner.TopRightCorner)
 
         self.tabs = {
             "Text": TextTab(parent=self, browser=browser, note_ids=self.note_ids, editor=editor),
