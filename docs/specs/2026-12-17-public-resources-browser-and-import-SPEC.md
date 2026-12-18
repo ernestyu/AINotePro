@@ -5,9 +5,9 @@
 **AINotePro documentation baseline:** `6d42a6670aa1fce7e4ab9a37a579c22770d9536c`  
 **AINotePro implementation baseline:** `af0c62bb12d6072922e97116f3eff220e759d4d2`  
 **Public repository content baseline:** `ernestyu/ainotepro-recipes@38a14c3eebdc3ae01a6986231b5dcefb95ebbe8e`  
-**Fixed public catalogue contract:** `ernestyu/ainotepro-recipes@6a3581fb920e389d04043c4e79650e3526a29fb2`:
-[`docs/resources-catalogue-contract-v1.md`](https://github.com/ernestyu/ainotepro-recipes/blob/6a3581fb920e389d04043c4e79650e3526a29fb2/docs/resources-catalogue-contract-v1.md) and
-[`schemas/resources.schema.v1.json`](https://github.com/ernestyu/ainotepro-recipes/blob/6a3581fb920e389d04043c4e79650e3526a29fb2/schemas/resources.schema.v1.json).
+**Fixed public catalogue contract:** `ernestyu/ainotepro-recipes@dbaa469bacff0eee88e8c2c2ac40320a0f5bb5ac`:
+[`docs/resources-catalogue-contract-v1.md`](https://github.com/ernestyu/ainotepro-recipes/blob/dbaa469bacff0eee88e8c2c2ac40320a0f5bb5ac/docs/resources-catalogue-contract-v1.md) and
+[`schemas/resources.schema.v1.json`](https://github.com/ernestyu/ainotepro-recipes/blob/dbaa469bacff0eee88e8c2c2ac40320a0f5bb5ac/schemas/resources.schema.v1.json).
 
 This replaces the earlier draft at this path. It records the approved design direction only. It does not authorize plugin implementation, public-repository restructuring, website deployment, release, GitHub Actions changes, or testing in a real user profile.
 
