@@ -4,21 +4,22 @@
 
 AINotePro is an Anki add-on for adding AI-generated text and audio to note fields. It can be opened from the Browse window menu or from the editor toolbar button above a note.
 
-**Current version: 1.4.0.** [Download from GitHub Releases](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0) · [What's new](changelog.md#v140--local-tts-and-batch-performance-2026-12-10). The window title reads `AINotePro — v1.4.0` from `manifest.json`. GitHub publication and AnkiWeb upload are separate; see the release checklist for verification scope.
+**Current version: 1.5.0.** [Download from GitHub Releases](https://github.com/ernestyu/AINotePro/releases/tag/v1.5.0) · [What's new](changelog.md#v150--resources-custom-endpoints-and-compact-audio-2026-12-18). The window title reads `AINotePro — v1.5.0` from `manifest.json`. GitHub publication and AnkiWeb upload are separate; see the release checklist for verification scope.
 
 ## Features
 
 - Generate text in **Easy** mode (single source/destination) or **Advanced** mode (multiple source/destination fields with checkable multi-select lists, batch size 1–99, and independently validated JSONL or Schema-constrained JSON records for multiple notes).
 - Use saved prompt templates with `{Source Field}` or `{Source}` placeholders.
 - Save, load, and delete prompt templates; import/export a complete library containing both Text prompt modes and saved Audio Profiles in one JSON file.
-- Manually save/load that library to GitHub using the HTTPS Contents API. GitHub tokens are kept in the operating system credential store; sync is not automatic.
-- Use the 13 built-in chat providers: OpenAI, Anthropic, DeepSeek, OpenRouter, DashScope/Qwen, Moonshot/Kimi, Zhipu GLM, SiliconFlow, Groq, Gemini, llama.cpp, vLLM, and Ollama.
+- Manually save a complete Library snapshot to GitHub, or load a remote snapshot after a default-Cancel overwrite confirmation. GitHub tokens are kept in the operating system credential store; sync is not automatic.
+- Use the 13 built-in chat providers: OpenAI, Anthropic, DeepSeek, OpenRouter, DashScope/Qwen, Moonshot/Kimi, Zhipu GLM, SiliconFlow, Groq, Gemini, llama.cpp, vLLM, and Ollama; add any number of saved Custom Endpoints using either OpenAI-compatible or native Anthropic-compatible Messages APIs.
 - Refresh available models when the provider exposes a models endpoint. Chat Endpoint remains editable; model discovery uses its own built-in endpoint or the local server address.
 - Remember settings and model selections for each provider, including per-model Reasoning preferences. All 13 providers expose the Reasoning selector; **Model Default** sends no reasoning override.
 - Optionally send images from a source field as Base64 image data to a vision-capable OpenAI-compatible model. In Easy mode, **Image Recognition** is user-selectable for any Text provider preset, including custom endpoints; if the model/API explicitly rejects images, the add-on shows an error dialog and stops the remaining OCR batch. Advanced mode does not support image input.
-- Audio: Edge TTS, [UtterFolio Lite (Kokoro MLX)](https://github.com/ernestyu/utterfolio-lite) and [UtterFolio Studio (Breeze TTS)](https://github.com/ernestyu/utterfolio-studio). Multilingual local voice selection, saved Studio voices, four independent Voice blocks, per-note random selection, named Audio Profiles, preview, background synthesis and controlled media writes.
+- Audio: Edge TTS, [UtterFolio Lite (Kokoro MLX)](https://github.com/ernestyu/utterfolio-lite) and [UtterFolio Studio (Breeze TTS)](https://github.com/ernestyu/utterfolio-studio). Multilingual local voice selection, saved Studio voices, four independent Voice blocks, per-note random selection, named Audio Profiles, preview, background synthesis and controlled media writes. Lite and Studio Profiles use Compact 48 kbps MP3 output by default; uncheck Compact to request standard output.
 - Process one selected note or multiple selected notes from the Browser; Advanced has no arbitrary 100-note batch cap (preflight validation still applies).
 - v1.4.0 reduces repeated work in Audio and Text batches: local TTS downloads one MP3, Edge waits only between actual requests, model refresh/check run in the background, and OCR reads images on demand.
+- Resource is a cache-first browser for official public Recipes and Demo Decks. It never fetches on first open; Refresh is explicit. Recipe import adds one compatible prompt, while Demo Deck import is separately confirmed and delegated to Anki's native package importer.
 
 ## Requirements
 
@@ -38,11 +39,11 @@ AINotePro is an Anki add-on for adding AI-generated text and audio to note field
 3. Paste the AnkiWeb code for AINotePro.
 4. Restart Anki.
 
-For v1.4.0, use the [GitHub release package](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0) if the version on AnkiWeb is older or unavailable.
+For v1.5.0, use the [GitHub release package](https://github.com/ernestyu/AINotePro/releases/tag/v1.5.0) if the version on AnkiWeb is older or unavailable.
 
 ### From a local `.ankiaddon` file
 
-1. Back up `user_files` before upgrading, then download `AINotePro-v1.4.0.ankiaddon` from [GitHub Releases](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0). See [Upgrade notes](#upgrading-to-v140).
+1. Back up `user_files` before upgrading, then download `AINotePro-v1.5.0.ankiaddon` from [GitHub Releases](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0). See [Upgrade notes](#upgrading-to-v150).
 2. Double-click it, or use `Tools > Add-ons > Install from file`.
 3. Restart Anki.
 
@@ -110,11 +111,23 @@ Lite recognizes English (American/British), Chinese (Mandarin), Japanese, Spanis
 
 Both local adapters use shared standard-library HTTP transport, a 420-second overall deadline for synthesis/download, a 10-second discovery deadline, a 6000-character text limit and a 20 MiB MP3 limit. The plugin downloads and validates the first MP3 output only. Studio uses the saved voice with fixed instruction/seed/CFG defaults. Edge retains at least 500 ms between actual requests; skipped notes and final cleanup do not add that delay. Once Anki media sync completes, playback does not need the original TTS service.
 
-### Upgrading to v1.4.0
+### Upgrading to v1.5.0
 
 Back up `user_files` before installing. Existing Audio Profiles are retained; when an existing on-disk configuration requires Studio migration, the original configuration is backed up as `user_files/user_config.json.pre-studio-audio.bak` before migration. This backup may contain API keys: keep it private and do not upload it. An incompatible or failed migration should be resolved without overwriting the original configuration.
 
-**Library compatibility:** v1.4.0 reads unified Library v1 and v2; new exports and explicit GitHub Save always write v2. Older clients such as v1.3.0 cannot read v2. Upgrade all clients sharing the same GitHub Library before saving from v1.4.0, and retain an old-format backup if rollback is needed. Old single-prompt JSON is not supported. See [v1.4.0 changelog](changelog.md).
+**Library compatibility and changed GitHub behavior:** v1.5.0 still reads Library v1 and v2 and writes v2; older clients cannot read v2. Local Import remains a non-destructive merge. GitHub **Save** now replaces the configured remote file with the current local Library snapshot, and GitHub **Load** replaces local Easy prompts, Advanced prompts and Audio Profiles only after an explicit default-Cancel confirmation. Use Git history to recover an earlier remote snapshot. Custom Endpoints, API keys, GitHub credentials, current provider settings and the public Resource cache are never included. Back up `user_files` and upgrade all devices that share the Library before using Save or Load. See the [v1.5.0 changelog](changelog.md).
+
+## Public Resources
+
+Choose the **Resource** tab to browse the official public catalogue. Opening the tab uses a valid local cache when one exists and does not contact the network. Click **Refresh** when you want to check the official repository for newer public content; each refresh binds the catalogue and its selected files to one resolved public commit.
+
+A **Recipe** is previewed before its single Easy or Advanced prompt is added to the matching local prompt list. Existing prompts are not replaced. A **Demo Deck** is only downloaded after you confirm; AINotePro verifies its declared path, byte size and SHA-256, then asks Anki's native package importer to perform the import. Resource is public content, not your private Library.
+
+## Custom Text Endpoints
+
+In **Text → Provider**, choose **Custom Endpoint…** to open the separate manager. Add a name, select **OpenAI-compatible** or **Anthropic-compatible**, enter a Base URL and optional API key, then click **Refresh Models** and select a returned model before saving. Custom model names cannot be typed manually.
+
+For safety, plain HTTP is allowed only for localhost, loopback, private or link-local IP addresses. Remote and named hosts require HTTPS. Custom requests do not follow redirects. Anthropic-compatible endpoints use the native Messages API, disable the AINotePro Reasoning override, and do not support OpenAI JSON Schema output. Custom Endpoints are local-only: they are excluded from Library files, GitHub sync, public Resources and Audio settings.
 
 ## Prompt Templates
 
@@ -162,15 +175,15 @@ This feature stores your **saved** Easy/Advanced prompts and Audio Profiles in *
 **Step 4 — Upload the first library (Save to GitHub).**
 
 1. First **Save** any Text prompts and Audio Profiles you intend to keep. **Unsaved drafts are not transferred**; save or discard outstanding prompt edits before syncing.
-2. Click **Save to GitHub**. A successful first Save creates the JSON file at the selected Branch/JSON path. Later saves fetch the remote library first and **merge** saved local entries without overwriting existing remote entries. You do not need to edit the JSON manually.
+2. Click **Save to GitHub**. A successful first Save creates the JSON file at the selected Branch/JSON path. Later saves write the current complete local Library snapshot to the same remote path, using the remote file SHA for conflict protection and retrying a concurrent update up to three times. GitHub commit history retains older snapshots. You do not need to edit the JSON manually.
 3. Wait for **AINotePro library saved to GitHub** or **GitHub AINotePro library is already up to date**. Open the repository on GitHub, select the configured branch, and verify that the file exists at the expected path. **This is the upload verification**, not the earlier token-storage message.
 
 **Step 5 — Restore the library on another computer (Load from GitHub).**
 
 1. Install AINotePro in Anki on the second computer. Open the same **Settings** window and enter the **same Repository, Branch, and JSON path**.
 2. For a private repository, you must **save a token on this computer as well** (the same still-valid repository-scoped token is acceptable). Tokens are **not** synchronized through the library. A public repository may allow Load without a token.
-3. Click **Load from GitHub**. AINotePro **merges** remote entries into the current computer without deleting existing prompts or Audio Profiles. Same-name, different-content entries receive numbered names. Review **Prompt Name** and the **Audio Profiles** list after import.
-4. Later, after changing something on computer A, use **Save to GitHub** on A and **Load from GitHub** on B. Repeat in the other direction if B also added content. This is **not real-time two-way automatic sync**.
+3. Click **Load from GitHub**. AINotePro first explains that Load will replace the local Library and defaults to **Cancel**. After confirmation it atomically replaces Easy prompts, Advanced prompts and Audio Profiles; remote items absent from the snapshot are removed locally. It does not change Provider settings, API keys, GitHub settings, the Resource cache or Custom Endpoints.
+4. Later, after changing something on computer A, use **Save to GitHub** on A and **Load from GitHub** on B. Save the intended complete state before loading it elsewhere. This is **not real-time two-way automatic sync**, conflict merge or version browser; use GitHub commit history to recover an older remote snapshot.
 
 **Troubleshooting by error stage.**
 
@@ -184,7 +197,7 @@ This feature stores your **saved** Easy/Advanced prompts and Audio Profiles in *
 | Credential store unavailable | Check macOS Keychain, Windows Credential Manager, or the Linux Secret Service session and `secret-tool`. Do not copy the token into plaintext configuration |
 | Prompt names get `(1)`, `(2)` | Same name, different content existed on different devices; numbered copies are intentional non-overwriting merge behavior |
 
-**V1 conflict contract:** synchronization preserves the *union of saved content* without overwriting existing local names, but does **not** force the same name-to-content mapping on different devices. Identically named, different-content entries gain numeric suffixes; repeated Save/Load must not create additional copies of that content in the same numbered-name family. Different names with identical text are deliberate aliases and are retained. Easy/Advanced prompts and Audio Profiles use case-insensitive, NFC-normalized name identity. Audio exports use a fixed V1 field allowlist and silently omit unknown Profile/provider/Voice properties, including accidental credential fields. Existing Text provider settings and API keys are never synchronized. These decisions are intentional and are not cross-device canonical naming guarantees.
+**Snapshot contract:** GitHub Save is a complete replacement of the configured remote Library file, guarded by its current SHA. GitHub Load is a confirmed complete replacement of the local Library domains. Local JSON Import and public Recipe Import keep their separate non-destructive merge/add semantics. Existing Text provider settings, API keys, Custom Endpoints and GitHub credentials are never synchronized.
 
 **GitHub synchronization diagnostics and security:** GitHub requests check repository and branch visibility before treating a 404 on the library file as a first-time upload. The error dialog reports the failing stage (check_repository, check_branch, read_file, create_or_update_file), HTTP status, and GitHub Request ID. A bounded rotating log is stored under `user_files/logs/github_sync.log`, **and every request result is also printed in the Anki launch terminal**. Both include stage, status, GitHub Request ID, repository/branch/path and whether a token was supplied, but never the token, Authorization headers or library contents. If the log file cannot be written, the error dialog reports the logging failure instead of claiming the file was saved. For a private repository, a saved Keychain token alone does not prove that GitHub granted access: verify the fine-grained token's resource owner, selected repository, Contents permissions, and expiry. For support, share the error stage and a redacted diagnostic log, not your token.
 
