@@ -72,8 +72,9 @@ class AiNoteProConfigDialog(QDialog):
     def _on_tab_changed(self, *_):
         current = self.tab_widget.currentWidget()
         if current is self.tabs["Audio"]:
-            self.tabs["Audio"]._refresh_availability()
             self.generate_button.setVisible(True)
+            self.generate_button.setEnabled(True)
+            self.tabs["Audio"]._refresh_availability()
             self.restore_llm_button.setVisible(False)
         elif current is self.tabs.get("Resource"):
             self.generate_button.setEnabled(False)

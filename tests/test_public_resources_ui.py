@@ -937,11 +937,14 @@ class ResourceUITests(unittest.TestCase):
                 return True
 
         class FakeAudioTab:
-            def __init__(self, **_kwargs):
-                pass
+            def __init__(self, parent=None, **_kwargs):
+                self._parent = parent
+                self.ready = True
 
             def _refresh_availability(self):
                 calls.append("audio.refresh")
+                if not self.ready and self._parent is not None:
+                    self._parent.generate_button.setEnabled(False)
 
             def can_close(self):
                 calls.append("audio.can_close")
@@ -979,6 +982,23 @@ class ResourceUITests(unittest.TestCase):
             self.assertTrue(dlg.generate_button.isVisible())
             self.assertTrue(dlg.generate_button.isEnabled())
             self.assertTrue(dlg.restore_llm_button.isVisible())
+
+            # Text -> Resource -> Audio: Generate is visible & enabled, Restore LLM hidden
+            dlg.tab_widget.setCurrentIndex(2)
+            self.assertFalse(dlg.generate_button.isVisible())
+            self.assertFalse(dlg.generate_button.isEnabled())
+            dlg.tab_widget.setCurrentIndex(1)
+            self.assertTrue(dlg.generate_button.isVisible())
+            self.assertTrue(dlg.generate_button.isEnabled())
+            self.assertFalse(dlg.restore_llm_button.isVisible())
+
+            # When Audio is unavailable/running, _refresh_availability() keeps Generate disabled
+            dlg.tabs["Audio"].ready = False
+            dlg.tab_widget.setCurrentIndex(2)
+            dlg.tab_widget.setCurrentIndex(1)
+            self.assertTrue(dlg.generate_button.isVisible())
+            self.assertFalse(dlg.generate_button.isEnabled())
+            self.assertFalse(dlg.restore_llm_button.isVisible())
 
             # Failed Audio guard must NOT invoke Resource.prepare_close()
             dlg.tabs["Audio"].can_close = lambda: calls.append("audio.can_close_fail") or False
