@@ -1,282 +1,335 @@
-# AINotePro Public Resources Browser and Import — SPEC
+# AINotePro Resource Browser and Import — Development SPEC
 
 **Status:** DRAFT / NOT AUTHORIZED FOR IMPLEMENTATION  
-**Date:** 2026-12-17  
-**AINotePro fixed baseline:** `af0c62bb12d6072922e97116f3eff220e759d4d2`  
-**Public source fixed baseline examined:** `ernestyu/ainotepro-recipes@38a14c3eebdc3ae01a6986231b5dcefb95ebbe8e`
+**Date:** 2026-12-18  
+**AINotePro implementation baseline:** `af0c62bb12d6072922e97116f3eff220e759d4d2`  
+**Prior documentation baseline replaced:** `7a49659acfa723da738d23f529d8a7818fcd5f0a`  
+**Public-resource source baseline examined:** `ernestyu/ainotepro-recipes@38a14c3eebdc3ae01a6986231b5dcefb95ebbe8e`
 
-This document records the agreed product design. It authorizes neither code changes, public-repository restructuring, release, nor installation into a real Anki profile. Implementation needs a later user authorization after design and architecture review.
+This replaces the previous DRAFT at this path. It records the approved product direction only. It does not authorize plugin implementation, public-repository restructuring, website deployment, release, or testing in a real user profile.
 
-## 1. Goal and user-visible result
+## 1. Goal
 
-AINotePro shall add a third top-level tab named **Resources**, beside the existing **Text** and **Audio** tabs. It gives users a small, browsable view of the fixed public repository [`ernestyu/ainotepro-recipes`](https://github.com/ernestyu/ainotepro-recipes), with two resource kinds:
+AINotePro gains one top-level tab named **Resource**, beside the existing **Text** and **Audio** tabs.
 
-- **Recipes**: inspect a public recipe in Chinese or English and add a compatible prompt to the local Text prompt collection.
-- **Demo Decks**: inspect a representative deck, then explicitly download and import its `.apkg` package into the current Anki collection.
+It is a thin, read-only browser for the official public resource catalogue. Users can:
 
-The feature makes the public recipes and demo decks discoverable where they are used. It does not turn AINotePro into a marketplace, a user account system, or a second synchronisation system.
+- browse public recipes and demo decks;
+- load one selected recipe’s complete prompt only when they choose it;
+- add a compatible recipe to their local Text prompt collection;
+- inspect a demo deck; and
+- explicitly download and import one selected deck.
 
-The top-level tab is deliberately named **Resources**, not “Demo” or “Library”:
+The tab is not named “Library”. “Library” already means the user’s private portable Text/Audio Library and its separate local/GitHub Load and Save functions.
 
-- Recipes are not demos.
-- “Library” already means the user’s portable private Text/Audio Library, including its own local and GitHub Load/Save paths.
-- A resource may be a recipe or a demo deck, and the public source remains clearly distinct from private user data.
+The Resource feature must remain usable when GitHub is slow or unavailable: it must never block opening AINotePro, change private GitHub settings, or make Text/Audio unavailable.
 
-## 2. Product decisions fixed by this SPEC
+## 2. Fixed user experience
 
-| Topic | Decision |
+The visible layout follows the agreed mock-ups.
+
+### 2.1 Top-level and initial state
+
+- The main dialog has three tabs in this order: **Text**, **Audio**, **Resource**.
+- Resource has the header **Explore public learning resources** and the existing official-site link treatment.
+- It has two internal choices: **Recipes** and **Demo Decks**.
+- It has a language selector, category selector, two-pane list/detail layout, resource count, and a bottom-right **Refresh** button.
+- It has no search field in this first release; category and language are enough for the current small catalogue.
+- First open of Resource makes **no network request**.
+- If there is no validated local catalogue cache, the list pane shows an empty instructional state: “Click Refresh to load public resources.”
+- If a valid local catalogue cache exists, it is shown immediately with “Last refreshed” time and a non-blocking notice that Refresh checks for newer public content.
+
+### 2.2 Explicit loading actions
+
+The feature uses three distinct user actions:
+
+| User action | Network/data action |
 |---|---|
-| Public source | One fixed, read-only public repository: `ernestyu/ainotepro-recipes` on `main`. No user-entered repository URL, token, or GitHub account is used. |
-| Entry point | One new **Resources** tab. There are no duplicate import controls in the Text or Audio tabs. |
-| Internal navigation | A compact `Recipes` / `Demo Decks` selector, search field, local category filter, language selector, Refresh button, resource list, and detail panel. |
-| Recipe import | Only a `published` recipe with `mode: easy` or `mode: advanced` can be added. It is merged only into the corresponding local Text prompt store. |
-| Audio | This release does not import Audio Profiles, TTS settings, API keys, endpoints, or models. The public recipe repository is not a portable private Library. |
-| Deck import | The user must select one deck, see its size and compatibility information, confirm, then explicitly choose **Download & Import**. There is no automatic deck download or import. |
-| Deck templates | A demo deck’s note types, card templates, cards, media, and fields are carried by the Anki package itself. The plugin does not separately parse or write templates. |
-| Public browsing | Opening Resources fetches the public catalogue once for that AINotePro dialog. Search/filtering afterwards is local. Refresh is user initiated. Nothing is fetched during add-on start-up. |
-| Source consistency | A catalogue refresh resolves one public Git commit first. All metadata, recipe prompt files, previews, and package downloads in that view use paths pinned to that commit, never a mixture of moving `main` files. |
-| Private data boundary | Public resource browsing never reads, uploads, changes, or synchronises the user’s configured private GitHub Library. Existing **Save to GitHub**, **Load from GitHub**, and **Settings** keep their present meaning. |
-| Non-goals | No ratings, accounts, favourites, comments, auto-update of imported decks, background polling, automatic chain execution, direct Collection/database writes, or custom deck/package parser. |
+| Click **Refresh** | Fetch only the small root catalogue `resources.json`; validate it and replace the local catalogue cache if valid. |
+| Click a recipe in the list | Fetch only the selected language prompt file declared by that catalogue entry; show it in Prompt Preview when valid. |
+| Click **Import Demo Deck** and confirm | Download only that selected `.apkg`, validate its declared size and SHA-256, then pass it to Anki’s native import API. |
 
-## 3. Current facts and why a source contract is required
+Selecting a demo deck does not download its package. Loading one recipe does not preload any other recipe. The plugin never downloads all recipes, all previews, or all decks merely because Resource was opened or refreshed.
 
-At the fixed AINotePro baseline, the main dialog has only `Text` and `Audio` tabs in `ainotepro/ainotepro_gui.py`. Text prompt Library import/export is implemented in `ainotepro/ui/text_tab.py`, `ainotepro/core/prompt_bundle.py`, and `ainotepro/config/manager.py`. That Library is a portable private bundle containing both Text prompts and Audio Profiles. It is the wrong wire format and ownership boundary for public individual recipes.
+### 2.3 Recipe screen
 
-The current code baseline includes `6aca101da5d7934ebeb76e2045271ae4640afa4a`, merged by `af0c62b`, which adds the optional `compact` Audio Profile setting and compact local TTS transport paths. Its only overlap with this feature is `core/prompt_bundle.py`’s Audio-profile whitelist. It does not change Text prompt merge semantics. This SPEC therefore keeps the public recipe path as a narrow Text-only merge and explicitly forbids constructing or merging a full private Library bundle.
+The Recipes view matches the first mock-up:
 
-At the fixed public-source baseline:
+- left pane: localized recipe title and category;
+- right pane: localized title, category, mode, localized summary, declared source/destination fields, and Prompt Preview;
+- Prompt Preview starts as “Select a recipe to load its prompt.”;
+- clicking a recipe is the explicit prompt-load action;
+- **Import Recipe** is disabled until the selected prompt has loaded and passed validation;
+- after import, the selected recipe stays visible and the user receives a precise result: added, renamed because of a collision, or already present.
 
-- Recipes already have stable directories at `recipes/<category>/<id>/`, each with `meta.json`, `en.md`, and `zh.md`.
-- The repository rules explicitly distinguish this public source from private plugin Libraries and forbid automatic private Library synchronisation.
-- Recipe Markdown already has a strict, useful contract: one nonempty three-backtick fence and no text outside it.
-- `decks/Active-English.apkg` is described by `decks/active-english.meta.json`, which fixes its title, localized description, 40,042,972-byte size, SHA-256, compatibility, and one-note/one-card demonstration scope.
-- `DECKS.md` and `DECKS.zh.md` are the human-readable deck indexes; the README files and maintenance rules define the sidecar contract.
+Recipe import does not automatically switch to Text, change the selected Text prompt, map fields, alter provider/model/API settings, or start generation.
 
-The plugin must use the sidecar metadata, not infer user-facing deck data or safety facts from a filename. A future bare `.apkg` without a matching valid sidecar remains unlisted.
+### 2.4 Demo Deck screen
 
-## 4. Public repository contract
+The Demo Decks view matches the second mock-up:
 
-The public repository remains the only distribution repository; no new repository is created. It keeps its present recipe layout and gains an explicit layout for published demo decks.
+- localized title, category, **Demo Deck** type, and localized description;
+- preview images if they are declared in the catalogue;
+- a concise declaration of what the package includes;
+- related recipes as clickable Resource navigation links;
+- **View Use Case**, enabled only if the catalogue declares an approved official URL;
+- **Import Demo Deck**, which opens a confirmation before any package request.
 
-### 4.1 Recipes
+The confirmation states the deck name, exact package size, that it will be added to the current Anki collection, and that scheduling information and deck configurations will not be imported. It must not claim undo, rollback, or automatic update safety.
 
-Existing recipe directories remain authoritative:
+## 3. Public-resource contract: root resources.json
 
-```text
-recipes/<category>/<stable-id>/
-  meta.json
-  en.md
-  zh.md
-```
-
-The plugin obtains catalogue information directly from the repository tree and recipe `meta.json` files. It does **not** add a duplicate global `catalog.json` or private-Library JSON export. This respects the current repository rule that the website can read recipe directories directly.
-
-For this release the following recipe eligibility rule is added at the plugin boundary:
-
-| `meta.json.mode` | Resource view | Add to My Prompts |
-|---|---|---|
-| `easy` | shown | enabled; adds to local Easy prompts |
-| `advanced` | shown | enabled; adds to local Advanced prompts |
-| `audio` | shown | disabled, with “This release has no public Audio Profile import.” |
-| `mixed` | shown | disabled, with “This recipe needs more than one workflow and cannot be imported as one Text prompt.” |
-| absent or unknown | skipped as invalid | not applicable |
-
-This does not alter the public recipe metadata schema. A future product decision may define how a mixed or audio recipe is represented in the plugin; it is out of scope here.
-
-### 4.2 Demo deck layout
-
-Every published demo deck consists of its Anki package and a sidecar metadata file:
+The plugin must not scan `recipes/`, `decks/`, GitHub directory listings, filenames, Markdown indexes, or arbitrary repository paths. It knows exactly one public catalogue path at repository root:
 
 ```text
-decks/<package-filename>.apkg
-decks/<stable-id>.meta.json
+resources.json
 ```
 
-The stable metadata ID is the plugin-facing identity and may differ from the package filename. This preserves the existing public package at `decks/Active-English.apkg` while its published sidecar lives at `decks/active-english.meta.json`. The deck package stays in the same public repository and is downloaded directly from GitHub. It is not copied to the website.
+The filename deliberately has no version suffix. Its stable identity is `resources.json`; compatibility is declared inside the document:
 
-`meta.json` must be UTF-8 JSON and contain only public descriptive information. Required fields are:
+```json
+{
+  "format": "AINotePro.resources",
+  "schema_version": 1,
+  "catalog_version": 1,
+  "resources": []
+}
+```
+
+- `schema_version` describes the wire contract understood by the plugin.
+- `catalog_version` is a publisher-controlled monotonically increasing content revision for diagnostics and cache display.
+- Additive compatible fields retain `schema_version: 1`.
+- A future incompatible schema needs an explicit product decision and supported migration path. This release does not pre-create `resources-v2.json`.
+- An unsupported schema is rejected as a new catalogue. The plugin keeps the last valid local catalogue, if any, and shows a clear refresh error.
+
+### 3.1 Catalogue is the only plugin-facing interface
+
+Each resource entry contains all lightweight data needed for list and detail display, plus declared content paths and integrity data. The plugin uses stable `id`, `kind`, `category`, localized fields, and explicit asset declarations. It does not infer them from a directory name.
+
+A representative recipe entry:
+
+```json
+{
+  "id": "english-speaking-scenario",
+  "kind": "recipe",
+  "status": "published",
+  "category": "language-learning",
+  "order": 10,
+  "mode": "advanced",
+  "zh": {
+    "title": "英语口语情境生成",
+    "summary": "……",
+    "inputs": ["Text", "Translation"],
+    "outputs": ["Scenario"],
+    "prompt": {
+      "path": "recipes/language-learning/english-speaking-scenario/zh.md",
+      "bytes": 2856,
+      "sha256": "..."
+    }
+  },
+  "en": {
+    "title": "English Speaking Scenario Generation",
+    "summary": "…",
+    "inputs": ["Text", "Translation"],
+    "outputs": ["Scenario"],
+    "prompt": {
+      "path": "recipes/language-learning/english-speaking-scenario/en.md",
+      "bytes": 2652,
+      "sha256": "..."
+    }
+  }
+}
+```
+
+A representative demo-deck entry:
 
 ```json
 {
   "id": "active-english",
   "kind": "demo-deck",
   "status": "published",
+  "category": "language-learning",
   "order": 10,
   "min_anki_version": "23.10",
-  "package": {
-    "path": "decks/Active-English.apkg",
-    "bytes": 40042972,
-    "sha256": "a51f19968d7469842ad10338fb62c0f3b38cad66d2bac9bd2c283654b1872c13"
+  "zh": {
+    "title": "……",
+    "summary": "……",
+    "description": "……"
   },
   "en": {
     "title": "…",
     "summary": "…",
     "description": "…"
   },
-  "zh": {
-    "title": "…",
-    "summary": "…",
-    "description": "…"
-  }
+  "package": {
+    "path": "decks/language-learning/active-english/active-english.apkg",
+    "bytes": 40042972,
+    "sha256": "..."
+  },
+  "previews": [],
+  "related_recipe_ids": [
+    "english-speaking-scenario",
+    "english-speaking-takeaway"
+  ],
+  "use_case_url": "https://ainotepro.org/..."
 }
 ```
 
-Optional fields are:
+The exact schema shall be defined as typed Python validation structures and documented in the public repository before implementation. The examples above show required direction, not a license to add unrelated fields.
 
-- `preview.front` and `preview.back`: relative paths beneath `decks/`.
-- `note_count`, `card_count`, `updated`: informative display values, not values the plugin trusts for safety.
-- `recipes`: stable recipe IDs that the deck uses or demonstrates.
-- `min_addon_version`: a display-only lower bound when a deck needs a particular AINotePro feature.
+### 3.2 Repository layout may evolve without plugin changes
 
-Validation rules:
-
-1. `id` is global, lowercase, and uses the same hyphenated stable-ID rule as recipes.
-2. `kind` is exactly `demo-deck`; `status` is exactly `published`.
-3. `package.path` is a relative POSIX path inside `decks/`, ends in `.apkg`, and identifies a blob in the same pinned tree.
-4. `package.bytes` is a positive integer not greater than the add-on’s fixed 512 MiB package limit. `package.sha256` is lowercase hexadecimal SHA-256.
-5. All required localized strings are nonempty; a missing requested language falls back to the other complete language only for display.
-6. Preview paths, if present, are relative paths inside `decks/` and are images below 2 MiB each.
-7. Every linked recipe ID must resolve to a published recipe in the same tree. A missing linked recipe makes that deck invalid.
-8. Invalid records are omitted from the list and reported only in a compact source-error detail. They do not prevent valid resources from loading.
-9. A bare `.apkg` with no valid matching sidecar metadata is not discovered by a filename scan.
-
-The public repository’s `README`, `README.zh.md`, `AGENTS.md`, `DECKS.md`, and `DECKS.zh.md` define the demo-deck publication contract. The source baseline above includes the initial Active English metadata and documentation. Future public deck changes must update these documents and their indexes in the same source-repository change.
-## 5. Resources tab layout and interactions
-
-The Resources tab uses conventional Qt widgets, matching the present desktop dialog.
-
-- Header row: a segmented `Recipes` / `Demo Decks` selector; a search box; a category filter; a `中文` / `English` content selector; and `Refresh`.
-- Left pane: a single-column resource list. Each row shows the localized title, category, and a small mode/type label.
-- Right pane: the selected resource’s details, with title, summary, inputs/outputs or deck information, source link, and one clear primary action.
-- Footer: `Source: ernestyu/ainotepro-recipes`, the pinned short commit, and an `Open repository` link.
-
-The empty state says what kind of content is absent or why the public source could not be reached. It never suggests that the user must configure GitHub.
-
-### 5.1 Recipes detail panel
-
-The detail panel shows:
-
-- localized title, summary, category, mode, domains/tags when present;
-- declared inputs and outputs;
-- the chosen complete prompt in a selectable read-only text widget;
-- a link to the same recipe on GitHub and, where available, the public website;
-- `Add to My Prompts` for compatible modes, or the precise disabled explanation from §4.1.
-
-The prompt is fetched lazily only after the user selects that recipe and language. Selecting a different entry before completion invalidates the pending request; late results must not overwrite the current selection.
-
-### 5.2 Demo deck detail panel
-
-The detail panel shows:
-
-- localized title, summary, and description;
-- declared note/card counts, update information, compatibility, and linked recipes when present;
-- front/back preview images when supplied;
-- exact download size;
-- a source link; and
-- `Download & Import`.
-
-The confirmation dialog immediately before download identifies the deck and size, explains that it will add or update notes in the current Anki collection, and states that the plugin will import with scheduling information and deck configurations disabled. Confirming is the only action that starts the download.
-
-The UI must not claim a deck will be a “safe update” or that an import can be rolled back. Anki determines duplicate/merge behaviour from the package and the current collection.
-
-## 6. Public fetch and parsing design
-
-### 6.1 Fixed endpoints and snapshot
-
-A new service owns the only network access for this feature. It uses HTTPS and these fixed public endpoints only:
-
-1. `GET https://api.github.com/repos/ernestyu/ainotepro-recipes/commits/main`
-2. `GET https://api.github.com/repos/ernestyu/ainotepro-recipes/git/trees/<resolved-tree-sha>?recursive=1`
-3. raw file URLs for paths that passed catalogue validation, each pinned to the resolved commit SHA.
-
-No wildcard host, arbitrary URL from metadata, redirect to a different host, GitHub token, credential store, user configuration, or private repository access is permitted.
-
-The refresh worker first resolves the commit/tree. It retains the resolved commit SHA in its immutable catalogue snapshot. Every later raw URL must contain that SHA. Refresh creates a new snapshot only after complete parsing succeeds; on a failed refresh, the already displayed in-memory snapshot stays visible.
-
-### 6.2 Limits, worker lifecycle, and errors
-
-- All HTTP and file parsing runs outside the Qt UI thread in one bounded worker at a time.
-- A new refresh cancels/supersedes an older refresh by generation token. Closing Resources invalidates all pending UI callbacks.
-- No automatic retry loop exists. The user may click Refresh.
-- The initial catalogue tree response is limited to 2 MiB. Individual `meta.json` files are limited to 64 KiB. Recipe Markdown is limited to 512 KiB. Preview files are limited to 2 MiB. The fixed deck package ceiling is 512 MiB.
-- Request timeouts are finite and shared through a small helper. Error strings shown to users identify the resource and operation but do not expose raw response bodies, local paths, credentials, or private configuration.
-- The catalogue exists only in memory for one open AINotePro dialog. This release writes no remote catalogue cache to the user’s configuration.
-- Search and filtering use the validated in-memory records only. They do not issue extra requests.
-
-### 6.3 Recipe prompt validation
-
-For a selected eligible recipe, normalize CRLF to LF and require exactly:
+The public repository should organize recipes and decks by the same first-level educational categories, for example:
 
 ```text
+recipes/
+  language-learning/
+  secondary-school/
+  university-courses/
+
+decks/
+  language-learning/
+    active-english/
+      meta.json
+      active-english.apkg
+      preview-front.webp
+      preview-back.webp
 ```
-<nonempty prompt content>
-```
-```
 
-There must be no language label on the opening fence, no second fence, and no text before or after the fence. The stored prompt is the inner content only; the fence markers are never saved to user configuration.
+That layout is for maintainers and people. It is not the plugin protocol.
 
-The localized recipe title is the suggested local prompt name. It must satisfy the current prompt-name limits. A source item with an invalid or too-long localized title cannot be imported until the public metadata is corrected.
+A resource may later move to a different category or directory without any plugin-code change. The publisher updates its stable `id` entry and paths in `resources.json` in the same commit. The plugin refreshes the new catalogue and follows the declared paths. Stable resource IDs must not be reused for a materially different resource.
 
-## 7. Recipe import and local configuration boundary
+Per-resource `meta.json` remains useful as authoring and website source material. `resources.json` is generated from the published per-resource metadata and actual files; it is not hand-maintained as a second independent truth. A repository validation/generation tool must check that:
 
-### 7.1 Required narrow configuration operation
+1. every published resource appears exactly once in `resources.json`;
+2. every entry’s IDs, category, localized display fields, mode, and declared links agree with source metadata;
+3. every declared path is relative, inside the repository, and exists;
+4. all declared byte sizes and SHA-256 values match final files;
+5. every related-recipe ID resolves to a published recipe;
+6. no unlisted published resource or stale catalogue entry remains.
 
-Add a narrow `ConfigManager` operation for one public prompt, conceptually:
+The generator and validation workflow are changes to the public resource repository, not to the plugin’s private Library system.
+
+## 4. Refresh, snapshot consistency, and local cache
+
+### 4.1 Refresh protocol
+
+Refresh is user initiated. It starts one background task:
+
+1. Resolve the public repository’s current `main` commit SHA using the fixed GitHub API endpoint.
+2. Fetch `resources.json` by that immutable commit SHA, not by moving `main`.
+3. Parse, size-limit, and validate the catalogue schema.
+4. Keep the resolved commit SHA with the accepted catalogue snapshot.
+5. Atomically write only this validated small catalogue snapshot to the local cache.
+6. Update Resource UI on the main thread.
+
+All subsequent prompt, preview, and package requests from that Resource snapshot use paths at the same resolved commit SHA. A repository update cannot produce a new catalogue combined with an old prompt or package.
+
+Refresh is disabled while its own task is running. It has no automatic retry loop. Clicking Refresh again after a failure creates a new task.
+
+### 4.2 What is cached
+
+Persistent cache contains only:
+
+- the validated `resources.json` bytes;
+- its resolved source commit SHA;
+- accepted `catalog_version`;
+- successful refresh time; and
+- a schema/cache format marker.
+
+It does **not** persist recipe prompt bodies, preview images, downloaded deck packages, GitHub credentials, user prompts, provider settings, or private Library data.
+
+A prompt may remain in the active Resource widget’s memory until the dialog closes. A downloaded deck exists only in a private temporary file until native import settles, then is deleted.
+
+The cache is limited to 1 MiB, uses atomic replacement, and is ignored/deleted if malformed, unsupported, oversized, or inconsistent with its validation record.
+
+### 4.3 Slow or unavailable GitHub
+
+Resource opening never waits for the network. Refresh runs outside the Qt UI thread with finite connect/read/overall time limits and cancellable generation tokens.
+
+On Refresh failure:
+
+- a valid cached catalogue remains visible and usable for browsing;
+- the UI states that refresh failed and shows the last successful refresh time;
+- no partially parsed catalogue replaces the cache;
+- Text and Audio remain unaffected;
+- a first-time user with no cache sees a retryable empty state.
+
+This handles intermittent GitHub access without hiding failures or downloading unwanted data. It cannot make a permanently unreachable GitHub host reachable. Any future official mirror or website-hosted catalogue/asset endpoint is a separate product decision and must have the same immutable-snapshot and integrity rules. Third-party proxy services are out of scope.
+
+## 5. Resource loading, validation, and trust boundaries
+
+### 5.1 Fixed source and permitted paths
+
+The source repository is fixed to `ernestyu/ainotepro-recipes`. The plugin has no editable repository URL, no GitHub token, no account login, and no access to the user’s private GitHub Library configuration.
+
+Only paths declared by a validated catalogue may be requested. They must:
+
+- be normalized relative POSIX paths;
+- contain no empty segment, `.`, `..`, absolute prefix, URL scheme, or backslash;
+- remain below fixed per-type size limits;
+- be fetched at the catalogue snapshot commit; and
+- be checked against the declared byte size and SHA-256 before use.
+
+The plugin accepts no arbitrary download URL from an entry. `use_case_url` is opened in the system browser only after validation against the fixed official `https://ainotepro.org/` origin.
+
+### 5.2 Recipe prompt loading
+
+Only `published` recipes with `mode: easy` or `mode: advanced` can enable Import Recipe.
+
+When a user clicks a recipe:
+
+1. the widget fetches only the selected localized prompt path;
+2. it verifies exact size and SHA-256 before decoding UTF-8;
+3. it normalizes CRLF to LF and requires exactly one nonempty three-backtick fence, with no language tag or outside text;
+4. it displays only the inner prompt content in Prompt Preview.
+
+An `audio` or `mixed` resource may be listed when present in the catalogue, but Import Recipe stays disabled with a precise explanation. This release does not import Audio Profiles or multi-step workflows.
+
+A stale completion from an earlier selected recipe/language or closed Resource tab must be discarded without changing the current detail panel.
+
+### 5.3 Demo deck loading
+
+Selecting a demo deck uses only catalogue data and optional declared preview images. It does not fetch the `.apkg`.
+
+After confirmation, the downloader streams only the declared package to a private temporary file. It enforces the declared exact byte count, a 512 MiB hard ceiling, and SHA-256 while streaming. A redirect to another host, cancellation, timeout, size/hash mismatch, or close-before-queue deletes the temp file and queues no collection operation.
+
+## 6. Local recipe import boundary
+
+Public recipe import is a narrow Text-only operation. It must not create a synthetic `AINotePro.library` bundle or call the existing full-Library merge/import flows.
+
+Add a narrow `ConfigManager` operation, conceptually:
 
 ```python
 add_public_recipe_prompt(mode, suggested_name, content) -> PromptImportResult
 ```
 
-It must:
+It:
 
-1. accept only `easy` or `advanced`, and validate the one name/content mapping through the existing prompt validators;
-2. merge using the existing `prompt_bundle.merge_mode()` naming and content rules;
-3. preserve every unrelated Text setting, all provider settings, all API credentials, all Audio data, and UI settings;
-4. atomically write through the existing `ConfigManager._replace_raw()` path;
-5. return whether the prompt was added, renamed because of a same-name/different-content collision, or already present unchanged.
+1. accepts only `easy` or `advanced`;
+2. reuses existing prompt-name/content validation and `merge_mode()` collision rules;
+3. atomically changes only the applicable Text prompt mapping through the existing configuration write path;
+4. preserves all provider settings, API keys, Audio Profiles including compact-audio settings, UI settings, and private Library state; and
+5. returns added, renamed, or unchanged.
 
-Consequences are fixed:
+Existing merge outcomes remain fixed:
 
-| Existing local state | Result |
+| Local state | Result |
 |---|---|
-| no same normalized name | add the public prompt under its localized title |
-| same normalized name and same content | no duplicate; report already present |
-| same normalized name and different content | retain the local prompt and add the public prompt using the existing numbered suffix rule, such as `Title (1)` |
-| Easy `Default` conflict | preserve the protected local Default; never overwrite it |
+| no same normalized name | add under localized catalogue title |
+| same normalized name and same content | unchanged; do not duplicate |
+| same normalized name and different content | retain local prompt and add the public prompt with the normal numbered suffix |
+| Easy Default collision | preserve local Default; never overwrite it |
 | Advanced virtual Default | never create or import it |
 
-This operation must not construct a synthetic full `AINotePro.library` bundle, call `merge_library()`, update Audio Profiles, invoke GitHub Load/Save, or alter a remote repository.
+Before the write, Resource must use a narrow TextTab bridge to check for a dirty prompt editor. Existing save/discard/cancel behaviour applies. Cancel means zero configuration change.
 
-### 7.2 Text-tab coordination
+After durable main configuration success, refresh the Text prompt selector without changing the active Text tab, selected prompt, provider, field mapping, or editor text. The legacy Easy `prompt.json` mirror remains a follow-up compatibility write; failure to update it or refresh a widget reports a warning after successful main commit and never reverses that commit.
 
-TextTab may have an unsaved edit open while Resources is visible. Before the public import writes configuration, Resources calls a narrow TextTab coordination method:
+## 7. Native demo-deck import
 
-- If TextTab is clean, proceed.
-- If it is dirty, use the existing save/discard/cancel decision path.
-- Cancel leaves both the public resource and user configuration unchanged.
-- After a successful configuration commit, refresh the Text prompt selector from the same updated `ConfigManager` instance without changing the user’s active tab, selected prompt, provider, field mapping, or current editor text.
-
-The legacy Easy `prompt.json` mirror remains a follow-up compatibility write, consistent with current Text Library import. If the atomic main configuration commit succeeds but that mirror or the open-widget refresh fails, report success plus a warning; never claim the import failed and never roll back the successful configuration commit.
-
-## 8. Demo deck download and native Anki import
-
-### 8.1 Download
-
-After user confirmation, a worker downloads only the already validated `package.path` at the pinned source commit.
-
-The worker streams bytes to a private temporary `.apkg` file instead of loading the package into memory. It:
-
-1. rejects redirect or final URL outside the fixed allowed GitHub raw host;
-2. stops if received bytes exceed declared `package.bytes` or the 512 MiB hard ceiling;
-3. requires exact final byte count;
-4. computes SHA-256 during streaming and requires exact equality with `package.sha256`;
-5. deletes the temporary file on cancellation, HTTP failure, size/hash mismatch, close-before-queue, or any validation failure.
-
-A failed, superseded, or cancelled download must enqueue no collection operation and must make no collection change.
-
-### 8.2 Native import
-
-AINotePro must not unzip, inspect, modify, or write an Anki package itself. The implementation requires Anki 23.10+ and uses the official collection API:
+AINotePro does not unzip, inspect, alter, or directly write an Anki package. It requires Anki 23.10+ and, after complete package validation, calls the official collection API from a retained `CollectionOp`-based coordinator:
 
 ```python
 from anki.collection import ImportAnkiPackageOptions, ImportAnkiPackageRequest
@@ -293,91 +346,100 @@ col.import_anki_package(
 )
 ```
 
-The call runs in a retained `CollectionOp`-based coordinator, never in the HTTP worker and never through a direct `mw.col` write on the Qt UI thread. The coordinator owns the temporary package until Anki reports completion or failure. Its success callback refreshes Anki’s visible collection state; its failure callback reports that Anki import failed without asserting whether Anki made no changes.
+The HTTP worker never touches `mw.col`. The CollectionOp coordinator owns the temporary package until completion, refreshes Anki’s visible collection state only after confirmed success, and removes the temporary file after it settles.
 
-Import is not cancelable once the CollectionOp has begun. Closing the Resources tab hides/detaches its UI callbacks but does not make claims about cancelling a started native import. The temporary package is removed after the operation settles. The plugin does not add a custom rollback or Undo promise around Anki package import.
+Import cannot be cancelled once its CollectionOp begins. Closing Resource detaches its widget callbacks but does not make an unsafe claim that an already-started native import was cancelled or rolled back. An import failure message must not claim that no collection changes occurred.
 
-The button is disabled with a clear explanation if the runtime does not provide the Anki 23.10 package-import API or the current version is below the deck’s declared `min_anki_version`. Recipe browsing and recipe import remain available on older supported Anki versions.
+If the runtime package-import API is unavailable or the deck requires a newer Anki version, only Import Demo Deck is disabled; catalogue refresh and recipe import remain available.
 
-## 9. Proposed code ownership
+## 8. Code ownership
 
 | Path | Responsibility |
 |---|---|
-| `ainotepro/core/public_resources.py` | Pure resource records, public metadata validation, fixed-path checks, prompt-fence extraction, local filtering/sorting, semantic version comparison. No Qt, HTTP, Anki, configuration, or file writes. |
-| `ainotepro/services/public_resources.py` | Fixed GitHub endpoint access, commit-pinned raw reads, bounded decoding, cancellable streaming package download, SHA-256/size verification, temporary-file cleanup. No Qt widgets or Anki collection calls. |
-| `ainotepro/config/manager.py` | Narrow atomic one-prompt merge operation described in §7.1. |
-| `ainotepro/ui/resources_tab.py` | Resources widgets, in-memory catalogue snapshot, worker-generation checks, filtering, detail rendering, confirmation dialogue, and signals/callbacks to TextTab and the deck-import coordinator. |
-| `ainotepro/ui/public_deck_import.py` | Retained native Anki package-import coordinator and its CollectionOp lifecycle. |
-| `ainotepro/ui/text_tab.py` | Narrow public-prompt coordination hook: dirty-editor gate, atomic local import through its current config instance, legacy mirror follow-up, and safe selector refresh. Existing private Library methods remain intact. |
-| `ainotepro/ainotepro_gui.py` | Construct the Resources tab, connect the narrow TextTab bridge, add it after Audio, and ensure bottom Generate/Restore controls are hidden or disabled when Resources is selected. |
-| `tests/test_public_resources_*.py` | Pure catalogue, transport/download, prompt merge, Resources UI contract, and deck-import coordinator tests. |
+| `ainotepro/core/public_resources.py` | Pure schema models, `resources.json` validation, fixed path rules, digest checks, category/filter logic, prompt-fence extraction, version comparison. No Qt, HTTP, Anki, or configuration writes. |
+| `ainotepro/services/public_resources.py` | Fixed GitHub snapshot resolution, bounded catalogue/prompt/preview reads, local catalogue cache, on-demand package streaming, temporary-file cleanup. No widgets or collection calls. |
+| `ainotepro/config/manager.py` | Narrow atomic one-public-prompt merge. |
+| `ainotepro/ui/resource_tab.py` | Resource tab layout, first-open/cache state, explicit Refresh, list/detail state, selection-generation checks, confirmation, and bridge calls. |
+| `ainotepro/ui/public_deck_import.py` | Retained native package import coordinator and CollectionOp lifecycle. |
+| `ainotepro/ui/text_tab.py` | Narrow dirty-editor and post-import selector-refresh bridge; existing private Library handling remains unchanged. |
+| `ainotepro/ainotepro_gui.py` | Add Resource after Audio and hide/disable Generate and Restore Default LLM Parameters while Resource is active. |
+| `tests/test_public_resources_*.py` | Pure contract, cache, transport, UI, prompt-import, and deck-import coordinator tests. |
 
-No existing provider, GitHub credential, private Library wire format, audio profile, or generation code should be reused as a public-resource transport.
+No provider implementation, private GitHub credential helper, private Library wire format, Audio Profile import/export, or generation code may be repurposed as the public Resource transport.
 
-## 10. States and failure boundaries
+## 9. Failure and lifecycle contract
 
 | Event | Required result |
 |---|---|
-| First Resources open, source available | show a validated snapshot and its short commit |
-| First Resources open, source unavailable | show a retryable source error; no private-GitHub settings prompt |
-| Refresh fails while a snapshot is shown | retain the old snapshot and show that refresh failed |
-| One recipe/deck has invalid metadata | omit that record; continue showing other valid records |
-| Selected recipe prompt fails fence/size validation | show a source-content error; do not write local configuration |
-| Text prompt editor is dirty and user cancels its decision | no public prompt import and no configuration change |
-| Recipe prompt already exists exactly | no duplicate; report unchanged |
-| Local prompt has same name but different content | retain both by existing suffix rule |
-| Download is cancelled or checksum/size fails | delete temporary file; no Anki import is queued |
-| Anki is too old | deck button disabled; browsing/recipe import still work |
-| Current collection changes before native operation begins | coordinator rejects submission safely and reports no successful import |
-| Native import raises or callback fails | do not claim zero collection changes; delete temporary package after settlement |
-| Resources closes during fetch/download | invalidate late UI callbacks and delete unqueued temporary data |
-| Resources closes after CollectionOp starts | do not touch destroyed widgets; allow coordinator to settle and clean up |
+| First Resource open, no cache | no network; instructional empty state |
+| Resource open, valid cache | show cached entries immediately; no automatic refresh |
+| Refresh valid | atomically replace cache and show new snapshot |
+| Refresh fails with cache | retain cache; show failure and last refresh time |
+| Refresh fails without cache | retryable empty state; no crash |
+| Catalogue unknown schema/invalid path/digest | reject entire new catalogue; retain last valid cache |
+| One selected prompt fails size/hash/fence validation | show source-content error; no local write |
+| User changes selection during prompt load | discard stale response |
+| Dirty Text editor is cancelled | no prompt import |
+| Imported prompt already exists | report unchanged; no duplicate |
+| Same prompt name, different content | add numbered sibling; do not overwrite |
+| Package download fails/cancels | delete temp package; no CollectionOp |
+| Resource closes during fetch | discard late UI result; retain only already valid catalogue cache |
+| Resource closes after CollectionOp starts | no destroyed-widget access; operation settles safely |
+| Native import errors | do not promise rollback or zero writes |
 
-## 11. Test requirements
+## 10. Required tests
 
-Implementation must add focused local tests. They use fake HTTP, fake files, fake collection operations, and a temporary configuration directory; they must not use a real user profile, a real GitHub token, the production public package, or GitHub Actions.
+Tests use fake HTTP, temporary directories, fake collection operations, and synthetic small packages only. They do not require live GitHub, a real TTS service, a real user collection, GitHub Actions, or a real `.apkg` import. A later disposable-profile check remains user acceptance, not a development test requirement.
 
-| ID | Required coverage |
+| ID | Coverage |
 |---|---|
-| R01 | Parse a pinned tree containing valid recipes and decks; reject traversal, absolute paths, unsupported kind/status/mode, missing blobs, duplicate IDs, oversize metadata, malformed localized fields, invalid package size/hash, and invalid linked recipe references while retaining unrelated valid records. |
-| R02 | Confirm only fixed GitHub API/raw origins and a resolved commit SHA are used; no token/config/credential path is read; a failed refresh preserves the previous snapshot. |
-| R03 | Strict recipe fence parsing: correct extraction, CRLF normalization, empty content, language-tag fence, extra fences, and prefix/suffix text rejection. |
-| R04 | Local filtering/search/sort changes no network state; selecting an item and switching language invalidates stale detail callbacks. |
-| R05 | Public Easy/Advanced import uses existing merge semantics: add, exact idempotence, same-name suffix, protected Easy Default, rejected Advanced Default, and no change to provider/Audio/private-Library fields. |
-| R06 | Dirty Text prompt gate: save/discard/cancel behaviour; successful public import refreshes the prompt selector without changing active provider or unsaved editor content unexpectedly; legacy mirror failure reports warning after durable main configuration success. |
-| R07 | Download streams rather than buffers a package; exact byte and SHA-256 validation; ceiling enforcement; cancellation/error cleanup; no CollectionOp before full validation; stale generation cannot enqueue an import. |
-| R08 | Native import coordinator passes exactly `merge_notetypes=True`, `with_scheduling=False`, and `with_deck_configs=False`; retains the temp file until settle; refreshes only after success; does not touch closed Resources widgets; error text does not promise rollback or zero writes. |
-| R09 | Runtime capability/version gating disables only deck import. Recipe browsing and Text prompt import remain available without the package import API. |
-| R10 | Existing private Library local import, GitHub Load/Save, Text generation, Audio, and existing prompt-bundle merge tests remain unchanged except where a narrowly necessary test import is added. |
+| R01 | `resources.json` schema: format/schema rejection, duplicate IDs, unsupported kind/status/mode, missing localized fields, invalid category, unsafe paths, invalid sizes/digests, unresolved related IDs, stable sorting. |
+| R02 | Refresh resolves one commit then fetches only `resources.json` at that commit; all later asset requests use that same commit. No tree scan, directory listing, token, private GitHub configuration, or arbitrary URL request. |
+| R03 | Cache is at most 1 MiB, atomically replaced only after full validation, survives refresh failure, is ignored when corrupted, and Resource opening issues no network request. |
+| R04 | First-open/cache/empty/refreshing/failure UI states; Refresh is explicit and single-flight; late callbacks after close or a newer refresh do not mutate UI. |
+| R05 | Recipe click loads only the selected prompt; SHA-256/size/fence rules; locale switch and selection race handling; no eager prompt download. |
+| R06 | Public prompt merge: add, exact idempotence, rename collision, Easy Default protection, Advanced Default rejection, dirty-editor save/discard/cancel, and no provider/Audio/private-Library changes. |
+| R07 | Demo selection does not download package; confirmation gates download; stream size ceiling/exact count/SHA-256/cancellation/cleanup; no CollectionOp before full validation. |
+| R08 | Native import coordinator uses exactly `merge_notetypes=True`, `with_scheduling=False`, and `with_deck_configs=False`; retains temp data until settled; does not touch closed widgets or claim rollback. |
+| R09 | Anki capability/version gating disables only demo-deck import. |
+| R10 | Existing Text/Audio/private Library tests remain intact; no regressions to compact Audio Profile handling or existing GitHub Library Load/Save. |
 
-A later user-run real-Anki acceptance check may use a disposable profile and a demo package to confirm download, native import, resulting note types/templates/media, and import-result behaviour. It is not a substitute for R01–R10 and is not authorized or required during the code-development phase of this SPEC.
+## 11. Public repository prerequisites
 
-## 12. Explicit exclusions and future decisions
+Before plugin implementation, the public repository must gain:
 
-This SPEC intentionally excludes:
+1. root `resources.json` with schema version 1;
+2. generator/validator that derives it from published recipe/deck metadata and files;
+3. category-organized deck directories, beginning with Active English;
+4. exact prompt and package bytes/SHA-256 in the generated catalogue;
+5. updated human README/index documents that explain the catalogue’s generated role.
 
-- auto-importing recipes into a selected note type or auto-mapping fields;
-- interpreting a deck’s note templates or prompt content;
-- import/export of Audio Profiles from public recipes;
-- publishing, downloading, or updating decks through the AINotePro website;
-- automatic deck updates, delete propagation, or source subscription;
-- a new global catalogue manifest;
-- support for source repositories other than `ernestyu/ainotepro-recipes`;
-- use of GitHub Releases or a CDN for this first implementation;
-- an Anki package fallback for versions earlier than 23.10.
+These source changes must be committed and validated first. The plugin must not add compatibility branches for today’s temporary flat deck layout or manually maintained sidecar metadata.
 
-A later change may reconsider package hosting if public GitHub bandwidth, package size, or GitHub repository cloning becomes a practical problem. It must not be silently added as an implementation detail of this feature.
+## 12. Explicit exclusions
+
+This release excludes:
+
+- automatic network refresh on opening Resource;
+- bulk resource download;
+- persistent prompt, preview, or deck-package caching;
+- custom mirrors, third-party GitHub proxies, or user-configurable repositories;
+- automatic deck updates, deletion propagation, subscriptions, ratings, accounts, comments, favourites, or marketplace behaviour;
+- automatic field mapping, note-type creation, or workflow execution;
+- public Audio Profile import;
+- parsing or modifying deck templates outside Anki’s native import;
+- website publication and external CDN deployment.
 
 ## 13. Implementation order
 
-After explicit implementation authorization:
+After design/architecture review and explicit user implementation authorization:
 
-1. Add or update the public-source package sidecar metadata and demo-deck documentation in the recipe repository; obtain its fixed commit.
-2. Implement and unit-test pure catalogue/parser and prompt-fence logic.
-3. Implement bounded fixed-source fetch and one-prompt configuration merge, with tests.
-4. Implement Resources UI and TextTab dirty-state bridge.
-5. Implement verified package download and native import coordinator behind runtime capability gating.
-6. Run the targeted local tests, then submit the fixed implementation commit for independent implementation audit.
-7. Only after the requested reviews and user approval, perform any disposable-profile real-Anki acceptance check.
+1. Implement and validate the public repository’s generated `resources.json` contract and category-organized resources.
+2. Implement pure plugin schema/path/digest/cache logic and tests.
+3. Implement explicit Refresh and cache-first Resource UI states.
+4. Implement on-demand recipe prompt loading and narrow Text prompt import.
+5. Implement on-demand validated package download and native Anki import coordinator.
+6. Run focused local tests and submit the fixed implementation commit for independent audit.
+7. After audit and user approval, perform any user-directed disposable-profile acceptance check.
 
-No code path may expose a demo package that lacks valid sidecar metadata before step 1 is complete.
+No code implementation begins from this document alone.
