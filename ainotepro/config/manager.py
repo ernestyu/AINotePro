@@ -7,6 +7,7 @@ import shutil
 import stat
 import tempfile
 import threading
+from dataclasses import dataclass
 import hashlib
 import copy
 from urllib.parse import urlsplit, urlunsplit, unquote_plus
@@ -18,7 +19,14 @@ from .audio_profiles import (
     profile_name_key,
     validate_audio,
 )
-from ..core.prompt_bundle import make_bundle, merge_bundles, parse_bundle
+from ..core.prompt_bundle import (
+    _base_name,
+    _same_numbered_family,
+    make_bundle,
+    merge_bundles,
+    merge_mode,
+    parse_bundle,
+)
 from ..services.github_prompts import validate_settings
 from ..provider_presets import PROVIDER_PRESETS, default_provider_config
 from ..core.endpoint_urls import normalize_local_server_address, legacy_chat_endpoint
@@ -140,6 +148,17 @@ def prompt_digest(raw, mode):
     data = normalize_prompts(raw, mode)
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class PromptImportResult:
+    """Outcome of a narrow Text-only public recipe import."""
+
+    mode: str
+    status: str  # "added" | "renamed" | "unchanged"
+    final_name: str
+    prompts: Dict[str, str]
+    changed: bool
 
 
 class ConfigManager:
@@ -758,6 +777,84 @@ class ConfigManager:
                 # Audio before disk mutation. There is no prompt-only commit path.
                 self._replace_raw(update)
             return merged, stats
+
+    def add_public_recipe_prompt(
+        self, mode: str, suggested_name: str, content: str
+    ) -> PromptImportResult:
+        """Atomically import one public recipe prompt into Easy or Advanced Text prompts.
+
+        Reuses existing prompt validation and ``merge_mode()`` collision rules
+        without creating a Library bundle or touching providers, API keys,
+        Audio Profiles, UI settings, or GitHub sync settings.
+        """
+        if mode not in ("easy", "advanced"):
+            raise ValueError("Public recipe import supports only 'easy' or 'advanced' modes")
+        if (
+            not isinstance(suggested_name, str)
+            or not suggested_name.strip()
+            or len(suggested_name) > 100
+        ):
+            raise ValueError("Prompt name must contain 1 to 100 non-whitespace characters")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Prompt content must be non-empty text")
+        if mode == "advanced" and profile_name_key(suggested_name) == "default":
+            raise ValueError("Advanced Default is generated dynamically and cannot be imported")
+
+        key_name = "prompts" if mode == "easy" else "advanced_prompts"
+        with _CONFIG_LOCK:
+            current, _digest = self.prompt_snapshot(mode)
+            merged, stats = merge_mode(
+                current, {suggested_name: content}, mode, protect_default=True
+            )
+            merged = normalize_prompts(merged, mode)
+            if stats["added"] == 0:
+                proposed_key = profile_name_key(suggested_name)
+                base = _base_name(suggested_name)
+                matched_name = next(
+                    (
+                        name
+                        for name, value in current.items()
+                        if profile_name_key(name) == proposed_key and value == content
+                    ),
+                    None,
+                )
+                if matched_name is None:
+                    matched_name = next(
+                        (
+                            name
+                            for name, value in current.items()
+                            if _same_numbered_family(name, base) and value == content
+                        ),
+                        suggested_name,
+                    )
+                return PromptImportResult(
+                    mode=mode,
+                    status="unchanged",
+                    final_name=matched_name,
+                    prompts=copy.deepcopy(current),
+                    changed=False,
+                )
+
+            added_names = sorted(set(merged.keys()) - set(current.keys()))
+            if len(added_names) != 1:
+                raise RuntimeError("Unexpected prompt merge result")
+            final_name = added_names[0]
+            status = "renamed" if stats["renamed"] else "added"
+
+            def update(raw):
+                text = raw.setdefault("text", {})
+                if not isinstance(text, dict) or not text.get("prompt_migration_done"):
+                    raise ValueError("Prompt migration required")
+                text[key_name] = copy.deepcopy(merged)
+
+            self._replace_raw(update)
+            return PromptImportResult(
+                mode=mode,
+                status=status,
+                final_name=final_name,
+                prompts=copy.deepcopy(merged),
+                changed=True,
+            )
 
     def github_prompt_settings(self):
         """Read non-secret GitHub settings. Tokens are deliberately never stored."""

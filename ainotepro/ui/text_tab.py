@@ -2950,6 +2950,50 @@ class TextTab(QWidget):
         """Resolve an unsaved Prompt draft before closing."""
         return self._confirm_leave_prompt()
 
+    def confirm_public_recipe_import(self) -> bool:
+        """Resolve an unsaved Text prompt draft before importing a public recipe."""
+        if not self._prompt_is_dirty():
+            return True
+        if not self._confirm_leave_prompt():
+            return False
+        if self._prompt_is_dirty():
+            # User chose Discard: clear dirty draft state without switching tabs.
+            self._new_prompt_name = None
+            if self._active_prompt_name is not None:
+                self.prompt_edit.setPlainText(self._saved_prompt_text)
+            self._restore_prompt_selector()
+            self._update_prompt_actions()
+        return True
+
+    def refresh_after_public_recipe_import(self, result) -> list[str]:
+        """Refresh Text prompt selector after a committed public recipe import."""
+        warnings: list[str] = []
+        if getattr(result, "mode", None) == "easy" and getattr(result, "changed", False):
+            try:
+                _write_json_file(PROMPT_FILE, result.prompts)
+            except Exception as exc:
+                warnings.append(f"Legacy prompt.json mirror was not updated: {exc}")
+        if getattr(result, "mode", None) == self._field_mode and getattr(result, "changed", False):
+            try:
+                prompts, self._prompt_digest = self.cfg.prompt_snapshot(self._field_mode)
+                self.all_prompts = dict(prompts)
+                if self._field_mode == "easy":
+                    self.all_prompts.setdefault("Default", DEFAULT_PROMPTS["Default"])
+                else:
+                    self.all_prompts["Default"] = default_prompt(
+                        self.advanced_source_fields.selected_fields(),
+                        self.advanced_destination_fields.selected_fields(),
+                    )
+                self._filter_prompts(
+                    preferred_name=self._active_prompt_name,
+                    load_selected=False,
+                )
+            except Exception as exc:
+                warnings.append(
+                    f"Open Text prompt selector could not refresh: {exc}. Reopen AINotePro."
+                )
+        return warnings
+
     def prepare_close(self, *, confirmed: bool = False) -> bool:
         """Cancel Advanced callbacks immediately before this tab is destroyed."""
         if not confirmed and not self.can_close():

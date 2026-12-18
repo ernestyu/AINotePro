@@ -1,8 +1,9 @@
-"""Main tabbed dialog (Text / Audio)."""
+"""Main tabbed dialog (Text / Audio / Resource)."""
 
 from aqt.qt import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QTabWidget, QPushButton
 from aqt.utils import openLink
 
+from .ui.resource_tab import ResourceTab
 from .ui.text_tab import TextTab
 from .ui.tts_tab import TTSTab
 from .version import addon_version
@@ -28,9 +29,13 @@ class AiNoteProConfigDialog(QDialog):
         self.tab_widget = QTabWidget()
         main_layout.addWidget(self.tab_widget)
 
+        text_tab = TextTab(parent=self, browser=browser, note_ids=self.note_ids, editor=editor)
+        audio_tab = TTSTab(parent=self, browser=browser, note_ids=self.note_ids, editor=editor)
+        resource_tab = ResourceTab(parent=self, text_tab=text_tab)
         self.tabs = {
-            "Text": TextTab(parent=self, browser=browser, note_ids=self.note_ids, editor=editor),
-            "Audio": TTSTab(parent=self, browser=browser, note_ids=self.note_ids, editor=editor),
+            "Text": text_tab,
+            "Audio": audio_tab,
+            "Resource": resource_tab,
         }
         for name, tab in self.tabs.items():
             self.tab_widget.addTab(tab, name)
@@ -65,10 +70,17 @@ class AiNoteProConfigDialog(QDialog):
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
 
     def _on_tab_changed(self, *_):
-        if self.tab_widget.currentWidget() is self.tabs["Audio"]:
+        current = self.tab_widget.currentWidget()
+        if current is self.tabs["Audio"]:
             self.tabs["Audio"]._refresh_availability()
+            self.generate_button.setVisible(True)
+            self.restore_llm_button.setVisible(False)
+        elif current is self.tabs.get("Resource"):
+            self.generate_button.setEnabled(False)
+            self.generate_button.setVisible(False)
             self.restore_llm_button.setVisible(False)
         else:
+            self.generate_button.setVisible(True)
             self.generate_button.setEnabled(True)
             self.restore_llm_button.setVisible(True)
 
@@ -117,7 +129,12 @@ class AiNoteProConfigDialog(QDialog):
             return False
         if not text.save_settings():
             return False
-        return text.prepare_close(confirmed=True)
+        if not text.prepare_close(confirmed=True):
+            return False
+        resource = self.tabs.get("Resource")
+        if resource is not None:
+            resource.prepare_close()
+        return True
 
     def on_help(self):
         openLink("https://github.com/ernestyu/AINotePro/blob/main/README.md")
