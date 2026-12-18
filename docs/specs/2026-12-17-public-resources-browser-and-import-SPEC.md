@@ -5,9 +5,9 @@
 **AINotePro documentation baseline:** `6d42a6670aa1fce7e4ab9a37a579c22770d9536c`  
 **AINotePro implementation baseline:** `af0c62bb12d6072922e97116f3eff220e759d4d2`  
 **Public repository content baseline:** `ernestyu/ainotepro-recipes@38a14c3eebdc3ae01a6986231b5dcefb95ebbe8e`  
-**Fixed public catalogue contract:** `ernestyu/ainotepro-recipes@0bbfc08d11d3db64a5253aea6d22bb93fc2790d7`:
-[`docs/resources-catalogue-contract-v1.md`](https://github.com/ernestyu/ainotepro-recipes/blob/0bbfc08d11d3db64a5253aea6d22bb93fc2790d7/docs/resources-catalogue-contract-v1.md) and
-[`schemas/resources.schema.v1.json`](https://github.com/ernestyu/ainotepro-recipes/blob/0bbfc08d11d3db64a5253aea6d22bb93fc2790d7/schemas/resources.schema.v1.json).
+**Fixed public catalogue contract:** `ernestyu/ainotepro-recipes@6a3581fb920e389d04043c4e79650e3526a29fb2`:
+[`docs/resources-catalogue-contract-v1.md`](https://github.com/ernestyu/ainotepro-recipes/blob/6a3581fb920e389d04043c4e79650e3526a29fb2/docs/resources-catalogue-contract-v1.md) and
+[`schemas/resources.schema.v1.json`](https://github.com/ernestyu/ainotepro-recipes/blob/6a3581fb920e389d04043c4e79650e3526a29fb2/schemas/resources.schema.v1.json).
 
 This replaces the earlier draft at this path. It records the approved design direction only. It does not authorize plugin implementation, public-repository restructuring, website deployment, release, GitHub Actions changes, or testing in a real user profile.
 
@@ -45,7 +45,7 @@ resources.json
 
 It must not scan `recipes/` or `decks/`, list GitHub directories, read Markdown indexes or source metadata, infer an ID/category from a path, or accept a repository URL from the user. It reads only a validated root `resources.json` at a resolved immutable commit.
 
-The complete v1 wire contract is fixed by the public contract commit cited above. Its JSON Schema is normative for object fields, types, requiredness, allowed values, text/array limits, paths, byte limits, asset declarations, preview declarations, and catalogue size. Its accompanying contract is normative for source derivation, source relationships, normalization, ordering, prompt fences, and `catalog_version`.
+The complete v1 wire contract is fixed by the public contract commit cited above. Its JSON Schema is normative for object fields, types, requiredness, allowed values, text/array limits, paths, byte limits, asset declarations, preview declarations, and catalogue size. Its accompanying contract is normative for source derivation, source relationships, normalization, ordering, and prompt fences.
 
 There is no “illustrative schema” left for implementation to fill in. Plugin validation must mirror that fixed contract without accepting extra fields. A generated catalogue has exactly these root fields:
 
@@ -53,7 +53,6 @@ There is no “illustrative schema” left for implementation to fill in. Plugin
 {
   "format": "AINotePro.resources",
   "schema_version": 1,
-  "catalog_version": 1,
   "resources": []
 }
 ```
@@ -62,19 +61,19 @@ There is no “illustrative schema” left for implementation to fill in. Plugin
 
 ### 3.1 Identity and layout decoupling
 
-For a recipe, the public generator derives `id` and `category` only from:
+For a recipe, public catalogue maintenance derives `id` and `category` only from:
 
 ```text
 recipes/<category>/<stable-id>/
 ```
 
-Recipe `meta.json` must not duplicate either field. The generator emits exactly one entry per published recipe directory and validates that its emitted identity equals this directory-derived identity.
+Recipe `meta.json` must not duplicate either field. The maintained catalogue contains exactly one entry per published recipe directory and its identity equals this directory-derived identity.
 
 For a demo deck, stable `id` and `category` come from published deck metadata. A category directory for decks is only a maintainer layout; moving a deck file or its sidecar does not alter its catalogue identity. The generator checks that every deck entry’s `id` equals its metadata `id`.
 
-This derivation is confined to the public repository generator. The plugin consumes entry fields from `resources.json` only and has no directory-layout dependency.
+This directory derivation belongs to public catalogue maintenance. The plugin consumes entry fields from `resources.json` only and has no directory-layout dependency.
 
-### 3.2 Language, ordering, fences, and versions
+### 3.2 Language, ordering, and fences
 
 Both `en` and `zh` are mandatory and complete for every entry. Empty, whitespace-only, incomplete, or over-limit localized data invalidates the entire candidate catalogue. There is no per-field display fallback in v1.
 
@@ -82,7 +81,6 @@ Entries are sorted exactly by category order `language-learning`, `secondary-sch
 
 The prompt rule means **one nonempty fenced block**, not “one fence”: after UTF-8 decoding and CRLF-to-LF normalization, the first line and last line are each exactly three backticks, no other such line exists, no language tag or outside text exists, and the inner content contains non-whitespace text.
 
-The public generator owns positive integer `catalog_version`. It increments it by exactly one when its canonical payload excluding that field changes, retains it for an identical payload, and starts at 1. The generator validates this against the immediately preceding committed catalogue. The plugin records the received value for diagnostics and cache display; it does not derive trust from a version alone.
 
 ## 4. Fixed transport and snapshot protocol
 
@@ -91,7 +89,7 @@ All public requests use a dedicated service with no user-configurable host, no G
 1. Commit resolution may request only the fixed HTTPS GitHub API endpoint for `ernestyu/ainotepro-recipes` main.
 2. Catalogue, prompt, preview, and package requests may request only the fixed HTTPS raw origin `https://raw.githubusercontent.com/ernestyu/ainotepro-recipes/<resolved-40-lowercase-sha>/<declared-path>`.
 3. Every request disables redirect following. A 3xx response is a failure, including catalogue and previews.
-4. The dedicated client disables system proxy discovery and does not accept a proxy-supplied replacement URL. It constructs every request from the fixed origins, resolved SHA, and already validated relative path.
+4. The dedicated client respects the user's normal system network configuration while constructing every logical request from the fixed origins, resolved SHA, and already validated relative path. It does not use a proxy result as a new logical resource URL.
 5. The catalogue cannot declare a download URL. The only non-raw URL is `use_case_url`, which is opened by the system browser only after validating the fixed `https://ainotepro.org/` origin; it is never fetched as resource data.
 
 Refresh is user initiated and single-flight:
@@ -119,7 +117,6 @@ It is independent of `user_config.json`, private Library files, GitHub credentia
 {
   "cache_format": 1,
   "source_commit": "<40 lowercase hex SHA>",
-  "catalog_version": 1,
   "refreshed_at": "<UTC RFC 3339 timestamp>",
   "catalog": { "...": "validated resources.json object" }
 }
@@ -200,8 +197,8 @@ Tests use fake HTTP, isolated temporary `user_files` directories, fake Collectio
 
 | ID | Coverage |
 |---|---|
-| R01 | Fixed public contract: root/entry extra fields, duplicate IDs, kinds/status/modes/categories, required bilingual blocks, field/preview/asset limits, safe paths, byte/digest forms, related IDs, exact sorting, and the one-nonempty-fenced-block rule. |
-| R02 | Commit resolution uses only fixed API HTTPS; catalogue, prompt, preview, and package use only fixed commit-pinned raw HTTPS. Verify all four reject redirects, host changes, system-proxy alternative URLs, arbitrary entry URLs, and wrong/missing commit SHA. |
+| R01 | Fixed public schema and contract: root/entry extra fields, duplicate IDs, kinds/status/modes/categories, required bilingual blocks, field/preview/asset limits, safe paths, byte/digest forms, related IDs, exact sorting, and the one-nonempty-fenced-block rule. |
+| R02 | Commit resolution uses only fixed API HTTPS; catalogue, prompt, preview, and package use only fixed commit-pinned raw HTTPS. Verify all four reject redirects, host changes, arbitrary entry URLs, and wrong/missing commit SHA while normal system proxy use remains possible. |
 | R03 | Cache is versioned under isolated `user_files/public_resources/`, at most 1 MiB, atomic only after validation, survives a refresh failure, deletes/ignores corruption without touching private data, and remains displayable after a fresh plugin-instance reconstruction with no network. |
 | R04 | First-open/cache/empty/refreshing/failure states; explicit single-flight Refresh; late Refresh, prompt, preview, and download callbacks after newer work or close cannot mutate UI; main close gate calls Resource only after Text/Audio guards pass. |
 | R05 | Recipe click loads only selected language prompt; size/SHA/fence validation; selection and locale races; no eager prompt download. |
@@ -211,18 +208,19 @@ Tests use fake HTTP, isolated temporary `user_files` directories, fake Collectio
 | R09 | Anki capability/version gating disables only demo-deck import. |
 | R10 | Existing Text/Audio/private Library tests remain intact, including compact Audio Profile handling and existing GitHub Library Load/Save. |
 
-## 11. Public repository prerequisite and implementation order
+## 11. Public repository responsibility and implementation order
 
-Before plugin code begins, the public repository must implement and validate its committed v1 contract: generated root `resources.json`, generator/validator, final file bytes and digests, and compatible human documentation. The plugin has no compatibility mode for temporary layouts or hand-maintained catalogue data.
+The public repository maintainer owns public resources and root `resources.json`. When a resource is published or changed, its metadata, paths, byte counts, SHA-256 values, and matching catalogue entry are updated in the same commit. The plugin treats a valid catalogue as data; it does not require a generator, a historical version workflow, or a particular repository-maintenance tool.
 
 After architecture approval and explicit user implementation authorization:
 
-1. implement and validate the public generator and generated catalogue;
-2. implement pure plugin contract/path/digest/cache logic and tests;
-3. implement explicit Refresh and cache-first UI;
-4. implement on-demand recipe loading and narrow Text import;
-5. implement on-demand package download and native import coordinator;
-6. submit the implementation commit for independent audit.
+1. implement pure plugin schema/path/digest/cache logic and tests against small fixtures;
+2. implement explicit Refresh and cache-first UI;
+3. implement on-demand recipe loading and narrow Text import;
+4. implement on-demand package download and native import coordinator;
+5. submit the implementation commit for independent audit.
+
+Before a public resource is offered to users, the maintainer supplies a valid `resources.json` and matching public files. This is a content-maintenance responsibility, not a prerequisite generator gate for plugin implementation.
 
 ## 12. Explicit exclusions
 
