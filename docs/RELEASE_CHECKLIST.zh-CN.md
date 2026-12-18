@@ -2,7 +2,7 @@
 
 [English](RELEASE_CHECKLIST.md) | [简体中文](RELEASE_CHECKLIST.zh-CN.md)
 
-本检查表适用于 v1.4.0 及后续版本。v1.4.0 已于 2026-12-10 在 GitHub 发布；AnkiWeb 上传与功能验收仍是独立事项。已记录证据及 NOT_VERIFIED 范围见 [Studio 接入 SPEC](specs/2026-12-08-utterfolio-studio-audio-integration-SPEC.md) 和 [Issue #7 实施记录](reports/2026-12-09-issue-7-implementation-record.md)。本检查表不表示所有检查已通过。
+本检查表适用于 v1.5.0 及后续版本。v1.4.0 已于 2026-12-10 在 GitHub 发布；AnkiWeb 上传与功能验收仍是独立事项。已记录证据及 NOT_VERIFIED 范围见 [Studio 接入 SPEC](specs/2026-12-08-utterfolio-studio-audio-integration-SPEC.md) 和 [Issue #7 实施记录](reports/2026-12-09-issue-7-implementation-record.md)。本检查表不表示所有检查已通过。
 
 ## 1. 发布前功能检查
 
@@ -10,7 +10,7 @@
 - 从 Browse 菜单及笔记编辑器工具栏打开 AINotePro。
 - 选择一条笔记生成 Text，确认输出写入目标字段；再验证选择多条笔记时的生成与写入。
 - 在 Advanced 中验证来源/目标字段与 `{OUT:字段名}` 声明、严格 JSON 格式以及整批预检。选中**超过 100 条有效笔记**时，不应再因固定条数限制拒绝；不合格笔记仍须在发出请求前拒绝整批。
-- **v1.2.1 历史回归项目：** 验证 Advanced 多字段复选框、已选字段摘要、来源/目标互斥和弹窗跟随选择器；GitHub 设置按钮显示为标准 **Settings** 文字；Easy OCR 不受 Provider 名称白名单限制，明确不支持图像输入时弹窗并停止剩余请求；当前窗口标题显示 `AINotePro — v1.4.0`。
+- **v1.2.1 历史回归项目：** 验证 Advanced 多字段复选框、已选字段摘要、来源/目标互斥和弹窗跟随选择器；GitHub 设置按钮显示为标准 **Settings** 文字；Easy OCR 不受 Provider 名称白名单限制，明确不支持图像输入时弹窗并停止剩余请求；当前窗口标题显示 `AINotePro — v1.5.0`。
 - **v1.2.0 历史验收项目（JSONL 适用于 Schema Off；取消及超限合同以 Issue #4 为准）：** 检查 Advanced Batch Size 可编辑下拉框（预设 1–10、默认 1、可输入 1–99，最多两位，可保存），灰色 Resolve 按钮已移除且失效字段仍可取消勾选，Easy OCR 显示及行为不变；B=1 原单 JSON、B=10 JSONL 的 10→2→下一批 10、重复/未知 ID、截断与损坏行、连续三次零进展终止、明确上下文超限弹窗，以及非取消部分成功安全提交。
 - 使用真实 Anki 检查 Advanced 整批 Undo、快照冲突、生成 Cancel 保留合法结果，以及 Collection/生命周期安全停止阻止不安全写入；关闭 TextTab 后后台协调对象正确结算。Easy/OCR 与 Remove 使用原生逐张撤销且不再出现旧 checkpoint 警告，Audio 原分组不变。Mock 测试不能替代用户实机验收。
 - 记录 `.github/workflows/advanced-batch-tests.yml` 在待发布 Commit 已存在的结果；未经单独授权不得主动触发 CI，失败或未运行不得记为通过。
@@ -28,7 +28,7 @@
 - **V1.1.1 Audio 与批量预检：** 检查四个 Voice 区块、已有三槽 Profile 的迁移，以及 Edge/Kokoro 生成；Text Easy 和 Audio 遇到混合 Note Type 时必须在请求或写入前拒绝整批，同一 Note Type 不同 Card Template 可一起处理。
 - 按 `docs/testing/library-github-sync-v1-acceptance.md` 在支持的桌面系统执行真实 Anki/Qt 和凭据库验收。GitHub Actions 使用 Mock 代替系统凭据服务，不能视为真实平台测试完成。
 - 记录 `.github/workflows/library-sync-tests.yml` 对待发布 Commit 已存在的四平台结果；未经单独授权不得主动触发 CI，未运行、排队或失败不得记录为通过。
-- **当前源码版本为 1.4.0：** `manifest.json` 是唯一权威版本号，`ainotepro/version.py` 负责读取，`__init__.py` 不重复硬编码数值。核查安装包 manifest，安装前备份 `user_files`，GitHub 发布不等于 AnkiWeb 上传。
+- **当前源码版本为 1.5.0：** `manifest.json` 是唯一权威版本号，`ainotepro/version.py` 负责读取，`__init__.py` 不重复硬编码数值。核查安装包 manifest，安装前备份 `user_files`，GitHub 发布不等于 AnkiWeb 上传。
 - 视本次发布的功能声明，测试真实视觉模型的 OCR。
 - 确认 `user_files/user_config.json` 及提示词跨版本升级仍保留，失败请求不将 `[Error]` 写入字段。
 - 确认 OCR 拒绝 Anki 媒体目录外的 `file://` 文件，以及远程 `http(s)://` 图像 URL。
@@ -40,6 +40,14 @@
 - 验证 Skip、Replace 确认（含单卡及真人录音）、保留其他文字/HTML/空白、不主动删除旧媒体、Collection 安全写入及 Undo。Edge 跳过与末尾不额外等待，实际请求之间保持 ≥500ms；等待期间取消正确结算。
 - 验证批次固定 Debug Logging 和非流式回退记忆、OCR 按需读图（缺失或非法路径安全失败）、SSE/NDJSON 部分结果、Advanced Prompt 复用、异步 Refresh Models/Check 及失败/取消/关闭处理。范围与证据以现有 SPEC 和实施记录为准。
 - 分别记录真实 Anki、真实服务及各平台测试结果。打包、历史测试和用户决定的 GitHub 发布不等于独立桌面验收。
+
+### v1.5.0 发布覆盖
+
+- 使用隔离 Profile，在无缓存和有有效缓存时打开 **Resource**：确认首次打开不联网，Refresh 只由用户触发，Recipe 仅添加一个兼容本地 Prompt，确认后的 Demo Deck 使用 Anki 原生 importer 导入。只使用公开测试内容，不使用个人 Collection。
+- 为 Custom Endpoint 分别建立一个 OpenAI-compatible 和 Anthropic-compatible 测试端点，Refresh Models 并生成文本；确认 Anthropic Reasoning 被禁用、JSON Schema 失败关闭、3xx 与远端 HTTP 被拒绝；删除活动端点后，只应使 Text Provider 回退到 OpenAI。
+- 使用临时 GitHub 仓库执行 Save → 本地删除 → Save → Load。Load 必须解释覆盖、默认 Cancel，确认后只替换 Easy Prompt、Advanced Prompt 与 Audio Profile。本地 JSON Import 和 Resource Recipe Import 仍应分别保持增量合并/添加。
+- 用 Lite 和 Studio 验证 Compact 默认开启、调用 `synthesize_compact`、生成可播放的紧凑 MP3，并可关闭为标准输出；旧 Audio Profile 未包含该字段时仍默认开启。
+- 真实 Anki 与真实服务结果要和离线测试分开记录；未运行的平台或服务检查不得写成通过。
 
 ## 2. 文档检查
 
@@ -69,8 +77,8 @@
 ~~~bash
 git switch main
 git pull --ff-only origin main
-./scripts/release.sh v1.3.3 --dry-run
-./scripts/release.sh v1.3.3
+./scripts/release.sh v1.5.0 --dry-run
+./scripts/release.sh v1.5.0
 ~~~
 
 将版本号替换为实际目标版本。需要 Python 3.9+（仅标准库）、Git 和 gh。dry-run 只进行发布前核验；若本地缺少待核验的 Git 对象，先 fetch 分支和标签。
