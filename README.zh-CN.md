@@ -4,19 +4,20 @@
 
 AINotePro 是一款 Anki 插件，可根据笔记字段内容生成 AI 文本或语音，并写入指定字段。可从浏览器（Browse）菜单或笔记编辑器工具栏打开。
 
-**当前版本：1.4.0。** [GitHub 下载安装包](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0) · [更新日志](changelog.zh-CN.md)。窗口从 `manifest.json` 读取版本号，显示 `AINotePro — v1.4.0`。GitHub 发布与 AnkiWeb 上传是独立步骤，核验范围见发布检查表。
+**当前版本：1.5.0。** [GitHub 下载安装包](https://github.com/ernestyu/AINotePro/releases/tag/v1.5.0) · [更新日志](changelog.zh-CN.md)。窗口从 `manifest.json` 读取版本号，显示 `AINotePro — v1.5.0`。GitHub 发布与 AnkiWeb 上传是独立步骤，核验范围见发布检查表。
 
 ## 功能
 
 - **Text Easy**：从一个来源字段生成文本，写入一个目标字段；支持已保存的提示词和可选图像识别。Image Recognition 不再受 Provider 名称白名单限制；用户可针对实际支持视觉输入的模型与自定义接口主动勾选。如果模型或接口明确拒绝图像输入，插件弹窗提示并停止后续 OCR 笔记请求；Advanced 仍不支持图像识别。
 - **Text Advanced**：支持带复选框的来源/目标字段多选；Batch Size 1–99，多个笔记通过 JSONL 或 Schema 约束的 JSON 记录独立验证，生成前对全部选中笔记统一预检。
 - 保存、加载和删除提示词，支持受保护的 Default；Import/Export 一次处理 Easy、Advanced 提示词和全部 Audio Profile 的统一 JSON。
-- GitHub 手动 Save/Load 可同步完整 Library；通过 HTTPS API 工作，Token 保存在系统凭据库，不需要 Git、gh 或 SSH。
-- 13 个内置文本 Provider：OpenAI、Anthropic、DeepSeek、OpenRouter、DashScope/Qwen、Moonshot/Kimi、Zhipu GLM、SiliconFlow、Groq、Gemini、llama.cpp、vLLM 和 Ollama。
+- GitHub 手动 Save 将当前完整 Library 快照写入远端；Load 会先说明覆盖后果并默认取消，确认后替换本地 Library。通过 HTTPS API 工作，Token 保存在系统凭据库，不需要 Git、gh 或 SSH。
+- 13 个内置文本 Provider：OpenAI、Anthropic、DeepSeek、OpenRouter、DashScope/Qwen、Moonshot/Kimi、Zhipu GLM、SiliconFlow、Groq、Gemini、llama.cpp、vLLM 和 Ollama；另可保存不限数量的 OpenAI-compatible 或原生 Anthropic-compatible Custom Endpoint。
 - 支持模型列表 Refresh（服务端需提供模型枚举接口）、手动输入模型名称，以及按 Provider 保存模型和配置。
 - **Reasoning 对全部 13 个 Provider 开放**，按模型保存 Off、Low、Medium、High 或 Model Default。
-- Audio：支持 Edge TTS、[UtterFolio Lite（Kokoro MLX）](https://github.com/ernestyu/utterfolio-lite) 和 [UtterFolio Studio（Breeze TTS）](https://github.com/ernestyu/utterfolio-studio)。支持本地多语言音色、Studio 已保存音色、四个独立 Voice 区块、Audio Profile、试听、每条笔记随机选择已启用 Voice、后台合成与受控媒体写入。
-- v1.4.0 优化 Audio 和 Text 批处理：本地 TTS 仅下载一次 MP3，Edge 仅在实际请求之间等待，Refresh Models 与 Check 后台执行，OCR 按需读取图片。
+- Audio：支持 Edge TTS、[UtterFolio Lite（Kokoro MLX）](https://github.com/ernestyu/utterfolio-lite) 和 [UtterFolio Studio（Breeze TTS）](https://github.com/ernestyu/utterfolio-studio)。支持本地多语言音色、Studio 已保存音色、四个独立 Voice 区块、Audio Profile、试听、每条笔记随机选择已启用 Voice、后台合成与受控媒体写入。Lite 和 Studio 默认使用 Compact 48 kbps 小 MP3；取消 Compact 可请求标准输出。
+- v1.5.0 优化 Audio 和 Text 批处理：本地 TTS 仅下载一次 MP3，Edge 仅在实际请求之间等待，Refresh Models 与 Check 后台执行，OCR 按需读取图片。
+- 新增 **Resource** 顶层页面：优先显示本地公共目录缓存，只有点击 Refresh 才联网；Recipe 增量导入到对应提示词列表，Demo Deck 下载后交由 Anki 原生导入。
 - 浏览器可选择一条或多条笔记处理。Advanced **没有固定的每批 100 条上限**，但仍对全部选中笔记执行预检。
 
 ## 环境要求
@@ -29,9 +30,9 @@ AINotePro 是一款 Anki 插件，可根据笔记字段内容生成 AI 文本或
 
 ## 安装
 
-**AnkiWeb：** Anki → `Tools > Add-ons > Get Add-ons` → 输入插件代码 → 重启 Anki。如果 AnkiWeb 尚未提供 v1.4.0，请使用 GitHub 安装包。
+**AnkiWeb：** Anki → `Tools > Add-ons > Get Add-ons` → 输入插件代码 → 重启 Anki。如果 AnkiWeb 尚未提供 v1.5.0，请使用 GitHub 安装包。
 
-**本地文件：** 先备份 `user_files`，从 [GitHub Release](https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0) 下载 `AINotePro-v1.4.0.ankiaddon`，双击安装或通过 `Tools > Add-ons > Install from file` 安装，然后重启 Anki。升级前请阅读下方升级说明。
+**本地文件：** 先备份 `user_files`，从 [GitHub Release](https://github.com/ernestyu/AINotePro/releases/tag/v1.5.0) 下载 `AINotePro-v1.5.0.ankiaddon`，双击安装或通过 `Tools > Add-ons > Install from file` 安装，然后重启 Anki。升级前请阅读下方升级说明。
 
 ## Text 使用方法
 
@@ -89,9 +90,21 @@ Advanced 不进行 OCR；Easy 和 Advanced 的提示词分别保存。Prompt 中
 
 Text Easy 和 Audio 会在生成前检查本批选中的所有笔记：必须属于同一个 **Note Type（笔记类型）**，且所选 Source/Destination 字段存在。存在不同笔记类型时会警告并停止整批生成，不调用模型，也不写入笔记。同一笔记类型的不同 Card Template（卡片模板）仍可一起处理；Text Advanced 已有独立整批预检。
 
+## 公共 Resource
+
+打开 **Resource** 页面可浏览官方公开 Recipe 和 Demo Deck。首次打开不请求网络；有有效缓存时立即显示，没有缓存时提示点击 **Refresh**。Refresh 解析官方公开提交并将目录、提示词、预览和 Deck 固定到同一提交。
+
+选择 Recipe 后先查看内容，再将一个兼容的 Easy 或 Advanced Prompt **增量添加**到本地提示词；不会覆盖已有提示词。Demo Deck 只有在确认后才下载；插件校验声明路径、字节数与 SHA-256，再调用 Anki 原生 package importer。Resource 是公开内容浏览器，不是私人 Library。
+
+## Custom Text Endpoint
+
+在 **Text → Provider** 中选择 **Custom Endpoint…**，在独立窗口中添加、编辑或删除端点。选择 OpenAI-compatible 或 Anthropic-compatible，填写 Base URL 与可选 API Key，点击 **Refresh Models**，从返回列表中选择模型后才可保存；不能手工输入模型名。
+
+明文 HTTP 仅允许 localhost、loopback、私网或 link-local IP；远端和域名必须使用 HTTPS，且请求不自动跟随重定向。Anthropic-compatible 使用原生 Messages API，禁用 AINotePro 的 Reasoning override，也不支持 OpenAI JSON Schema。Custom Endpoint 仅本地保存，不进入 Library、GitHub 同步、公共 Resource 或 Audio 配置。
+
 ## 提示词库导入、导出与 GitHub
 
-**Import / Export** 现在一次处理完整的 AINotePro Library（`format: AINotePro.library`，`version: 2`），单个 UTF-8 JSON 同时保存 Easy、Advanced 提示词和完整 Audio Profiles（Edge/Kokoro/Breeze、四个 Voice、源/目标字段等）。新版可读取统一 Library v1/v2；新导出和 GitHub Save 一律写 v2。旧版无法读取 v2，共用 Library 的设备应先全部升级；不支持旧的单 Prompt JSON。不导出未保存的草稿、Text Provider 设置、API Key 或当前机器的 Audio Profile ID。若本地导出文件已存在，自动追加 `(1)`、`(2)`。导入遇到同名不同内容则重命名，内容完全相同则跳过；新的 Audio Profile 分配新 UUID，已有 Profile ID 与当前选中项不变。Easy Default 不被覆盖，Advanced 动态 Default 不导出。全部数据先校验，再一次性写入本地配置。
+**Import / Export** 现在一次处理完整的 AINotePro Library（`format: AINotePro.library`，`version: 2`），单个 UTF-8 JSON 同时保存 Easy、Advanced 提示词和完整 Audio Profiles（Edge/Kokoro/Breeze、四个 Voice、源/目标字段等）。新版可读取统一 Library v1/v2；新导出和 GitHub Save 一律写 v2。旧版无法读取 v2，共用 Library 的设备应先全部升级；不支持旧的单 Prompt JSON。**本地 Import 仍为增量合并；GitHub Save/Load 在 v1.5.0 改为快照语义：Save 覆盖同一路径的远端当前 Library，Load 经默认取消的覆盖确认后原子替换本地 Easy/Advanced Prompt 与 Audio Profile。** Custom Endpoint、Text Provider 设置、API Key、GitHub Token 和 Resource cache 均不属于 Library。不导出未保存的草稿、Text Provider 设置、API Key 或当前机器的 Audio Profile ID。若本地导出文件已存在，自动追加 `(1)`、`(2)`。导入遇到同名不同内容则重命名，内容完全相同则跳过；新的 Audio Profile 分配新 UUID，已有 Profile ID 与当前选中项不变。Easy Default 不被覆盖，Advanced 动态 Default 不导出。全部数据先校验，再一次性写入本地配置。
 
 ### GitHub 同步：从零开始配置（推荐 Private 仓库）
 
@@ -179,11 +192,11 @@ Lite 支持英语（美式/英式）、中文（普通话）、日语、西班�
 
 两个本地适配器共用标准库 HTTP 传输，合成与下载总时限 420 秒、发现时限 10 秒、文本上限 6000 字符、MP3 上限 20 MiB；只下载和验证 API 第一项 MP3。Studio 使用固定的 instruction/seed/CFG 默认值。Edge 仅在实际请求之间保留至少 500ms 冷却，跳过项和末尾收尾不增加等待。Anki 媒体同步完成后，移动端播放无需连接原 TTS 服务。
 
-## 升级到 v1.4.0
+## 升级到 v1.5.0
 
 安装前备份 `user_files`。原有 Audio Profile 保留；已有磁盘配置确实需要 Studio 迁移时，程序在迁移前保留原始完整配置 `user_files/user_config.json.pre-studio-audio.bak`。备份可能含 API Key，应私下保存，不要上传。迁移失败时先解决问题，不要覆盖原配置。
 
-**Library 兼容性：** v1.4.0 读取统一 Library v1/v2，但新导出和 GitHub Save 一律写 v2。v1.3.0 等旧版不能读取 v2。共用同一个 GitHub Library 的设备应先全部升级，再从 v1.4.0 保存；如需回退，保留旧格式备份。旧的单 Prompt JSON 不受支持。详见[更新日志](changelog.zh-CN.md)。
+**Library 兼容性与行为变化：** v1.5.0 仍读取统一 Library v1/v2，新导出和 GitHub Save 仍写 v2；旧客户端不能读取 v2。升级前备份 `user_files`。本地 Import 保持增量合并，但 GitHub Save 覆盖远端当前快照，GitHub Load 在确认后覆盖本地 Library；如需恢复旧版本，使用 GitHub Commit History。详见[更新日志](changelog.zh-CN.md)。
 
 ## 隐私
 
