@@ -10,6 +10,9 @@ AINotePro 为 Anki 浏览器和笔记编辑器提供 AI 文本与语音生成工
 - **Text Advanced：** 支持通过复选框选择多个来源及目标字段，通过 `{OUT:字段名}` 定义输出。Batch Size 可编辑下拉框（预设 1–10，默认 1，最大可输入 99）允许一次请求处理多条笔记，按 Note ID 独立验证 JSONL（Schema Off）或结构化 JSON 记录（Schema On），保留有效结果、仅重试缺失项；Batch Size 1 仍使用原单笔记 JSON 协议。生成前统一预检全部笔记；不存在固定的 100 条选择上限。
 - 保存、复用提示词；内置 Default 提示词受到保护。
 - **统一 Library 导入/导出：** 读取 v1/v2，新导出及 GitHub Save 使用 v2，包含 Edge/Lite/Studio Audio Profile。导入保留本地已有数据；旧客户端不能读取 v2，共用 Library 的设备应先升级。
+- **GitHub Library 快照：** Save 将当前完整 Library 快照写入 GitHub；Load 默认取消，确认后只替换 Library 域。Token 仍保存在操作系统凭据库，同步从不自动进行。
+- **公共 Resource：** 缓存优先的 Resource 页面浏览官方公开 Recipe 和 Demo Deck。打开页面不联网，Refresh 由用户主动触发；Recipe 增量添加，确认后的 Demo Deck 通过 Anki 原生 package importer 导入，并校验路径、大小和 SHA-256。
+- **Custom Text Endpoint：** 在独立窗口管理不限数量的 OpenAI-compatible 或原生 Anthropic-compatible 端点。模型仅来自 Refresh Models；请求不跟随重定向，远端或域名必须 HTTPS，端点凭据不进入 Library 或公共 Resource。
 - **GitHub 手动同步：** 通过 Save/Load 旁的 **Settings** 设置按钮管理配置，可通过 GitHub Contents API Save/Load 完整 Library，支持仓库子目录；Fine-grained Token 保存在操作系统凭据库中，不需要 Git、gh 或 SSH，也不启用自动同步。
 - 支持 13 个内置 Text Provider：OpenAI、Anthropic、DeepSeek、OpenRouter、DashScope/Qwen、Moonshot/Kimi、Zhipu GLM、SiliconFlow、Groq、Gemini、llama.cpp、vLLM 和 Ollama。云端 Chat Endpoint 或本地 Server Address 可编辑。
 - 全部 13 个预设均可设置 **Temperature** 与按模型保存的 **Reasoning**（Off、Low、Medium、High、Model Default）。Model Default 不发送推理覆盖参数；其他档位是否有效取决于服务端接口。原生 Ollama 只保证 Think 开关，不保证三级推理强度。
@@ -17,6 +20,7 @@ AINotePro 为 Anki 浏览器和笔记编辑器提供 AI 文本与语音生成工
 - **Text 流式生成与取消：** 支持 SSE 和原生 Ollama NDJSON；Cancel 停止新请求并保留在途请求的合法结果。Easy/OCR 逐张写入并使用原生撤销，Advanced 保留整批撤销。附加组件 → AINotePro → 配置中可主动开启本地 Debug Logging，默认关闭。
 - 支持模型列表 Refresh 或手动输入模型；Models Endpoint 保留为内部设置，界面不提供单独的地址编辑框。
 - **Audio：** 支持 Edge TTS、[UtterFolio Lite（Kokoro MLX）](https://github.com/ernestyu/utterfolio-lite) 和 [UtterFolio Studio（Breeze TTS）](https://github.com/ernestyu/utterfolio-studio)。Lite 支持八种语言分类；Studio 发现已保存的英语、中文和参考音色。最多四个 Voice 区块、试听、具名 Profile、后台合成及受控音频替换。实际可用音色取决于独立运行的服务。
+- **紧凑本地音频：** Lite 和 Studio Profile 默认输出 Compact 48 kbps MP3，也可切回标准输出。
 - **v1.4.0 批处理改进：** 本地 TTS 单次 MP3 下载，Edge 仅在实际请求间冷却，OCR 按需读图，减少 Text 解析与 Prompt 重复处理，Refresh Models 与 Check 后台执行。
 - **批量安全检查：** Text Easy 与 Audio 在生成前检查所选笔记属于同一 Note Type，且来源及目标字段有效；不符合条件时整批停止。
 - 支持一条或多条笔记处理，并保留保守的笔记与媒体写入规则。
@@ -29,7 +33,7 @@ AINotePro 为 Anki 浏览器和笔记编辑器提供 AI 文本与语音生成工
 
 ## 升级说明
 
-安装前备份 user_files。配置确需迁移时会创建私有的 Studio 升级前备份。旧客户端无法读取新的 Library v2。下载：https://github.com/ernestyu/AINotePro/releases/tag/v1.4.0 。
+安装前备份 user_files。配置确需迁移时会创建私有的 Studio 升级前备份。旧客户端无法读取新的 Library v2。下载：https://github.com/ernestyu/AINotePro/releases/tag/v1.5.0 。
 
 ## 隐私
 
