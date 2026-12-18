@@ -1,6 +1,6 @@
 # AINotePro — 当前架构参考
 
-当前发布基线：[v1.4.0 / 104af901](https://github.com/ernestyu/AINotePro/commit/104af9016a64512d476985d27f738f3d35d2d609)，功能实现固定提交 [a41af96](https://github.com/ernestyu/AINotePro/commit/a41af96f16d1f8d872c63f399271db80dcd7339a)。用户已于 2026-12-10 手动合并 main 并完成 GitHub v1.4.0 发布；原开发/SPEC 分支已清理。当前实现包含 [Studio 接入](specs/2026-12-08-utterfolio-studio-audio-integration-SPEC.md) 与 [Issue #7 批处理优化](specs/2026-12-09-batch-performance-and-simplification-SPEC.md)。历史 Issue #4 的 v1.3.0 验收证据见 [实施记录](reports/2026-12-03-issue-4-implementation-record.md)，仅限该范围。本轮独立审核及实机核验状态以原有证据为准；GitHub 发布不自动关闭未验证项目，也不等同于 AnkiWeb 上传。
+当前 v1.5.0 发布候选为 `main` 的 [ed2b93c](https://github.com/ernestyu/AINotePro/commit/ed2b93c0326f1aeba658b9350ffb4abc74f51667)，在已发布 v1.4.0 / `104af901` 之上增加 Compact Audio Output、Public Resource Browser、GitHub Library snapshot sync 和 Custom Text Endpoints。用户已完成本轮实机测试并将实现合并至 main；GitHub Release 和 AnkiWeb 上传仍是独立的后续操作。实现和验证范围见 [v1.5.0 实施记录](reports/2026-12-18-v1.5.0-implementation-record.md)。
 
 ## 插件入口与 UI
 
@@ -13,6 +13,16 @@
 `_diagnostics.py` 记录请求摘要；ConfigManager 的 `text.debug_logging` 是唯一 Debug 权威，默认 Off；由 Easy/OCR、Advanced、Check 与 Schema probe 在操作或批次开始时读取一次最新磁盘值并通过内部键 `_debug_logging` 冻结至该批次结束（运行中修改设置自下一批次起生效），直接调用 Provider（未传入 `_debug_logging`）仍读取最新磁盘值并忽略旧内存快照。On 输出实际请求体、推理、回答、错误、ID、时间及可用 usage；不输出认证头、URL 认证信息或图像 Base64；仅在当前日志片段替换完整已知凭据，不承诺跨片段或编码形式识别。诊断失败不得改变业务请求、结果或结算。
 
 Easy OCR 在主线程准备阶段仅冻结媒体根目录路径与提取 `<img src=...>` 静态引用，不预读或 Base64 编码全部本地图片；后台 `GenerationWorker` 在每项发送前按需通过标准库路径检查（POSIX 含 `O_NONBLOCK`/`O_NOFOLLOW`/`fstat` 防 FIFO 阻塞与符号链接逃逸，Windows 使用标准 Python 文件接口，按用户批准 D06 接受同用户并发进程主动路径替换的残余 TOCTOU 风险）读取并编码当前图片，结束后立即释放句柄与图像数据。
+
+## v1.5.0：Resource、Custom Endpoint 与 Library
+
+`ainotepro_gui.py` 的顶层顺序为 Text、Audio、Resource。`ui/resource_tab.py` 与 `services/public_resources.py` 只读取官方公开 catalogue：首次打开不联网，有效 `user_files/public_resources/catalog-v1.json` cache 立即显示；用户点击 Refresh 后才解析官方 GitHub commit，再从该 commit 读取 catalogue 和选择文件。Recipe 仅通过既有本地 Prompt 合并规则添加一个 Easy/Advanced Prompt。Demo Deck 必须经用户确认、路径/大小/SHA-256 校验，并由 Anki 的原生 `CollectionOp` package import 处理；关闭时取消尚未启动的下载，但不取消已经启动的原生导入。
+
+`ConfigManager` 在 `text.custom_endpoints` 中本地保存 UUID 标识的 Custom Endpoint。`endpoint_urls.py` 统一规范化 Base URL，并让 Refresh Models 与生成从同一保存身份导出路由。仅 `custom_endpoint:<uuid>` 使用新路由：OpenAI-compatible 复用 `OpenAITextProvider`；Anthropic-compatible 使用原生 `AnthropicTextProvider` 与 Messages SSE。内置 `anthropic` Provider 的既有路由不变。端点请求禁用自动重定向；HTTP 只允许 localhost、loopback、私网和 link-local IP，其他目标必须 HTTPS。Anthropic-compatible 不发送 Reasoning/thinking/beta 参数，也不支持 OpenAI JSON Schema。端点删除或活动端点畸形时仅使 Text Provider 回退 `openai`。
+
+私人 GitHub Library 仍只含 Easy/Advanced prompts 与 Audio Profiles。Save 以本地完整快照覆盖配置的远端文件并使用远端 SHA 处理并发；Load 默认取消，确认后原子替换这三个 Library 域。Custom Endpoint、Provider/API key、GitHub credentials、Resource cache 和 UI 设置都不在 Library 内。Public Recipe Import 继续是增量添加，不受 GitHub snapshot Load 影响。
+
+Audio Profile 的 Lite 与 Studio 配置增加布尔 `compact`，默认 `True`；对应 adapter 调用服务端 `synthesize_compact`，关闭时调用既有 `synthesize`。旧配置缺少该字段时按默认 Compact 处理；该字段随 Audio Profile 的本地 Library 导入/导出保存。
 
 ## JSON Schema 与 Advanced
 
