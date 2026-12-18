@@ -59,18 +59,28 @@ Built-in `"anthropic"` in `PROVIDER_PRESETS` and `OPENAI_COMPATIBLE_TEXT_PROVIDE
 
 `OpenAI-compatible` and `Anthropic-compatible` differ beyond Base URL suffixes:
 
-- **Request Paths**: OpenAI-compatible uses `<normalized_base>/chat/completions` and `<normalized_base>/models` (where `<normalized_base>` ends in `/v1` when given a root URL, or preserves a user-supplied prefix such as `/v1beta/openai`); Anthropic-compatible uses `<normalized_base>/v1/messages` and `<normalized_base>/v1/models`.
+- **Request Paths**: OpenAI-compatible uses `<saved_base>/chat/completions` and `<saved_base>/models` (normalized from user input per Section 6.1); Anthropic-compatible uses `<saved_base>/v1/messages` and `<saved_base>/v1/models`.
 - **Auth & Version Headers**:
   - OpenAI-compatible: `Authorization: Bearer <api_key>` (omitted when empty) and `Content-Type: application/json`.
   - Anthropic-compatible: `x-api-key: <api_key>` (omitted when empty), `anthropic-version: 2023-06-01`, and `Content-Type: application/json`.
 - **Request Body**:
-  - OpenAI-compatible: `model`, `temperature`, `messages`, `stream`, optional `reasoning_effort`, optional `response_format` (`json_schema`).
-  - Anthropic-compatible: `model`, `max_tokens` (required integer; fixed safe default `4096`), `temperature`, `messages`, `stream: true`. For OCR (`generate_image_response`), `data:<media_type>;base64,<b64>` images map to Anthropic content blocks (`{"type": "image", "source": {"type": "base64", "media_type": ..., "data": ...}}`).
+  - OpenAI-compatible: `model`, `temperature`, `messages`, `stream`, optional `reasoning_effort` (mapped from `reasoning_by_model`), optional `response_format` (`json_schema`).
+  - Anthropic-compatible: `model`, `max_tokens` (required integer; fixed safe default `4096`), `temperature`, `messages`, `stream`. Must **not** send any undefined `thinking`, `beta`, `reasoning`, or `reasoning_effort` override parameters. For OCR (`generate_image_response`), `data:<media_type>;base64,<b64>` images map to Anthropic content blocks (`{"type": "image", "source": {"type": "base64", "media_type": ..., "data": ...}}`).
 - **Model List Response**:
   - Both formats parse `{"data": [{"id": "<model_id>", ...}, ...]}` sorted ascending; empty or malformed responses raise explicit errors without corrupting saved state.
-- **SSE Events & Finish Mapping**:
+- **SSE Events, Completion, & Finish Mapping**:
   - `parse_anthropic_sse()` handles `message_start`, `content_block_start`, `content_block_delta` (`delta.type == "text_delta"` -> `content`; `delta.type == "thinking_delta"` -> `reasoning`), `message_delta` (`delta.stop_reason`, `usage`), `message_stop`, `ping`, and `error` (`StreamServiceError`).
+  - **Protocol completion marker**: Streaming success for `Anthropic-compatible` **must** require the native `message_stop` event (`protocol_complete=True`). Connection close/EOF, `ping`, `message_delta`, or receiving text blocks alone must leave `protocol_complete=False` and fail as an incomplete protocol error.
   - `_finish()` maps Anthropic `stop_reason` `"end_turn"` / `"stop_sequence"` -> `"normal"`, `"max_tokens"` -> `"output_limit"`, `"refusal"` -> `"other"`, and unknown values -> `"unknown"`.
+- **Non-Streaming Fallback (`Anthropic-compatible`)**:
+  - When streaming fails with `category == "stream-unsupported"`, the fallback request **must** send `"stream": false` (and remember the compatibility key in memory for the current batch only, matching `OpenAITextProvider`).
+  - Non-streaming responses **must** be parsed from native Anthropic Messages JSON (never OpenAI `choices[0].message`):
+    1. Verify top-level JSON is a valid message `dict` (`type == "message"`, not `type == "error"`, and no non-null `"error"`).
+    2. Verify `content` is a `list` of block `dict`s; concatenate every `type == "text"` block’s string `"text"` field in order (and optionally collect `type == "thinking"` string `"thinking"` fields for diagnostic reasoning); reject missing, non-list, or malformed `content`, or missing/non-string block text, and fail if no valid text block is present (unless `finish == "other"`).
+    3. Verify `stop_reason` is a present non-empty `str` and map it via `_finish(stop_reason)`.
+    4. Read `usage` when present as a `dict` (`input_tokens`, `output_tokens`).
+    5. Construct `TextResponse(..., protocol_complete=True, ...)`.
+    6. Missing or malformed `content`, missing or invalid `stop_reason`, or error response objects must fail and never report success.
 - **JSON Schema on Anthropic-compatible**:
   - Anthropic `/v1/messages` does not accept OpenAI `response_format: {"type": "json_schema", ...}`. When `config.get("json_schema")` is present on `AnthropicTextProvider`, it fails closed by raising `ProviderRequestError("schema-unsupported", None, "schema_unsupported", "Anthropic-compatible endpoints do not support OpenAI JSON Schema output.")` before dispatch, keeping the live Schema probe Off safely while Easy/OCR/Advanced Schema-Off/JSONL continue working normally.
 - **Shared Cross-Cutting Infrastructure**:
@@ -101,7 +111,7 @@ Each entry under `text.custom_endpoints[<uuid4>]` has:
 | `api_key` | String (`""` allowed for unauthenticated local services), max `4096` chars; stored in `user_files/user_config.json` (D02). |
 | `model` | Non-empty string selected from Refresh Models output, max `256` chars. |
 | `temperature` | Finite float clamped to `[0.0, 2.0]`, default `0.5`. |
-| `reasoning_by_model` | Dict `{model_id: mode}` (`off` / `low` / `medium` / `high` / `default`), default `{}`. |
+| `reasoning_by_model` | Dict `{model_id: mode}` (`off` / `low` / `medium` / `high` / `default`), default `{}`. Retained in the Endpoint record for uniform config structure; mapped to `reasoning_effort` for `openai_compatible` and unused/never sent for `anthropic_compatible`. |
 
 There is **no** count cap on `text.custom_endpoints`. To prevent malformed or corrupted writes without capping endpoint count, `ConfigManager` enforces the per-field bounds above and refuses writes whose serialized `user_config.json` exceeds a defensive 2 MiB integrity ceiling.
 
@@ -140,6 +150,9 @@ There is **no** count cap on `text.custom_endpoints`. To prevent malformed or co
   - Selecting `Custom Endpoint…` immediately opens `CustomEndpointsDialog` and restores the previous valid selection if the manager closes without activating/creating an endpoint (or falls back to `OpenAI` if the previous active endpoint was deleted). `"__manage_custom_endpoints__"` is never saved to `text.provider`, and `Refresh`, `Check`, `JSON Schema`, and `Generate` refuse execution if no runnable provider is active.
 - **Main Form Display for Active Custom Endpoint**:
   - Immediately displays saved `Base URL` (read-only), masked `API Key` (read-only with existing `🔒` reveal toggle), `Model` (non-editable `model_combo.setEditable(False)` showing the saved `model` immediately without startup Refresh), `Temperature`, `Reasoning`, and `JSON Schema`.
+  - **Reasoning control (`reasoning_combo`) by `api_format`**:
+    - `OpenAI-compatible`: remains enabled and continues using the existing `reasoning_by_model` -> `reasoning_effort` mapping.
+    - `Anthropic-compatible`: `reasoning_combo` **must** be disabled, display `Model Default`, and show a tooltip explicitly explaining that `Anthropic-compatible` endpoints do not provide an AINotePro Reasoning override in this release.
   - `Restore Default LLM Parameters` (`restore_llm_button`) is disabled when a Custom Endpoint is selected.
   - Clicking main `Refresh` runs `list_models` asynchronously for the active Custom Endpoint’s `api_format`; on success it populates `model_combo` and keeps/selects a valid model; on failure it shows a safe warning and keeps the saved model intact.
   - `Check` and `Generate` (Easy, OCR, Advanced, Batch) route through `create_provider("text", "custom_endpoint:<id>", cfg)` using the saved endpoint’s `api_format`, `base_url`, `api_key`, and `model`.
@@ -162,7 +175,7 @@ No groups, tags, manual sort-order editor, import/export, GitHub sync, endpoint 
    |---|---|
    | Only `Name` | Kept; Save allowed without Refresh |
    | Only `API Key` | Kept; Save allowed without Refresh |
-   | Only `Temperature` or `Reasoning` (in main `TextTab`) | Kept |
+   | Only `Temperature` or `Reasoning` (in main `TextTab`; `Reasoning` applies to `OpenAI-compatible` only) | Kept |
    | `Base URL` changed (even if reverted text differs after normalization) | Model list & selection cleared; Save blocked until `Refresh Models` succeeds |
    | `API format` changed | Model list & selection cleared; Save blocked until `Refresh Models` succeeds |
 3. **Empty Model List**: Saving is blocked whenever the model list is empty or no model is selected.
@@ -186,11 +199,16 @@ No groups, tags, manual sort-order editor, import/export, GitHub sync, endpoint 
 - **Rejected Inputs**:
   - Missing/unsupported scheme (anything other than `http` or `https`), missing hostname, invalid port syntax, whitespace/control characters, embedded userinfo (`user:pass@host`), query strings (`?...`), and fragments (`#...`). Rejecting query/fragment/userinfo eliminates credential-in-URL risks and guarantees unambiguous derivation of both models and generation URLs.
 - **Deterministic Normalization by `api_format`**:
-  - **`openai_compatible`**: Strip trailing `/`; if path ends with `/chat/completions` or `/models`, strip that suffix; if remaining path is empty, append `/v1`. Derived URLs: `<base>/chat/completions` and `<base>/models`.
-    - `http://127.0.0.1:8080` -> `http://127.0.0.1:8080/v1`
-    - `http://127.0.0.1:8080/v1` -> `http://127.0.0.1:8080/v1`
-    - `https://proxy.example/custom/v1/chat/completions` -> `https://proxy.example/custom/v1`
-    - `https://api.deepseek.com/chat/completions` -> `https://api.deepseek.com` (uses `<base>/chat/completions` and `<base>/models`)
+  - **`openai_compatible`**: Normalize user input cleanly by input form when accepting/saving `base_url`:
+
+    | User Input Form | Saved Normalized `base_url` | Derived Routes |
+    |---|---|---|
+    | Root URL (empty path after stripping trailing `/`, e.g. `http://127.0.0.1:8080`) | Append `/v1` (`http://127.0.0.1:8080/v1`) | `<base>/chat/completions` & `<base>/models` |
+    | Existing `/v1` or valid non-empty prefix (e.g. `http://127.0.0.1:8080/v1`, `https://proxy.example/v1beta/openai`) | Keep as-is (strip trailing `/` only) | `<base>/chat/completions` & `<base>/models` |
+    | Full `/chat/completions` URL (e.g. `https://api.deepseek.com/chat/completions`, `https://proxy.example/custom/v1/chat/completions`) | Strip **only** terminal `/chat/completions`, preserve remaining path, do **not** append `/v1` (`https://api.deepseek.com`, `https://proxy.example/custom/v1`) | `<base>/chat/completions` & `<base>/models` |
+    | Full `/models` URL (e.g. `https://api.deepseek.com/models`, `https://proxy.example/custom/v1/models`) | Strip **only** terminal `/models`, preserve remaining path, do **not** append `/v1` (`https://api.deepseek.com`, `https://proxy.example/custom/v1`) | `<base>/chat/completions` & `<base>/models` |
+
+    Once normalized and saved, route derivation **always** appends `/chat/completions` and `/models` directly to the saved `base_url` without re-applying the root-URL `/v1` rule (so `https://api.deepseek.com/chat/completions` saves as `https://api.deepseek.com` and derives `https://api.deepseek.com/chat/completions` and `https://api.deepseek.com/models`).
   - **`anthropic_compatible`**: Strip trailing `/`; strip terminal `/v1/messages`, `/v1/models`, `/messages`, `/models`, or `/v1`. Derived URLs: `<base>/v1/messages` and `<base>/v1/models`.
     - `https://api.anthropic.com` -> `https://api.anthropic.com`
     - `https://proxy.example/anthropic/v1` -> `https://proxy.example/anthropic`
@@ -231,7 +249,7 @@ No groups, tags, manual sort-order editor, import/export, GitHub sync, endpoint 
 | `ainotepro/services/text/openai_text.py` | Honor `allow_redirects=False` and normalized base URL routing when invoked for a Custom Endpoint (`custom_endpoint:<id>`). |
 | `ainotepro/services/provider_factory.py` | Route `custom_endpoint:<id>` by `api_format` (`openai_compatible` -> `OpenAITextProvider`, `anthropic_compatible` -> `AnthropicTextProvider`). |
 | `ainotepro/ui/custom_endpoints_dialog.py` *(new)* | Modal management dialog (`Add`/`Edit`/`Delete`/`Save`/`Cancel`, `Name`, `API format`, `Base URL`, masked `API Key`, non-editable `Model`, async `Refresh Models`). |
-| `ainotepro/ui/text_tab.py` | `Custom · <Name>` & `Custom Endpoint…` combo entries, read-only URL/masked key display, non-editable model combo for Custom Endpoints, fallback handling, and disabled `Restore Default LLM Parameters`. |
+| `ainotepro/ui/text_tab.py` | `Custom · <Name>` & `Custom Endpoint…` combo entries, read-only URL/masked key display, non-editable model combo for Custom Endpoints, disabling `reasoning_combo` (`Model Default` + tooltip) for `anthropic_compatible`, fallback handling, and disabled `Restore Default LLM Parameters`. |
 | `tests/test_custom_text_endpoints_*.py` *(new)* | Offline unit, fake-HTTP, config, isolation, and isolated-Qt tests matching Section 9. |
 
 ---
@@ -246,9 +264,9 @@ Real local services, real remote services, and real Anki desktop runs are **not*
 |---|---|
 | `C01` | Config CRUD & no artificial count limit: create, rename (stable UUIDv4 preserved), edit, and delete >5 `openai_compatible` and `anthropic_compatible` endpoints in isolated `user_config.json`; enforce case/NFC name uniqueness, defensive field/size bounds, and non-collision with legacy `custom_providers` / `custom:*` pruning. |
 | `C02` | Active deletion & dangling fallback: deleting active `custom_endpoint:<id>` atomically resets `text.provider` to `"openai"` and invalidates only that endpoint’s `schema_models`; loading a config pointing to a missing ID safely falls back to `"openai"`; Prompts, Audio Profiles, and GitHub settings remain intact. |
-| `C03` | URL normalization & security boundaries: verify HTTP/HTTPS handling, rejection of non-HTTP(S)/userinfo/query/fragment/invalid ports, deterministic normalization for root/`/v1`/prefixed/full API URLs in both formats, single URL identity between Refresh and Generate, and rejection of 3xx redirects (`allow_redirects=False`) for both protocols. |
-| `C04` | Protocol routing & wire conformance (Fake HTTP): `OpenAI-compatible` routes to `OpenAITextProvider` (`/models`, `/chat/completions`, `Bearer`, OpenAI SSE); `Anthropic-compatible` routes to `AnthropicTextProvider` (`/v1/models`, `/v1/messages`, `x-api-key`, `anthropic-version`, `max_tokens`, Anthropic SSE `text_delta`/`thinking_delta`/`message_delta`/`message_stop`/`error`, `stream-unsupported` fallback, fail-closed JSON Schema probe); built-in `"anthropic"` stays unchanged. |
-| `C05` | Edit model-retention rules & Refresh protection (Qt/UI): changing only `Name`, `API Key`, `Temperature`, or `Reasoning` retains saved model; changing `Base URL` or `API format` clears model list and blocks Save until `Refresh Models` succeeds; empty model list blocks Save; Refresh failure leaves prior saved config intact; saved model displays and works on reopen without startup Refresh. |
+| `C03` | URL normalization & security boundaries: verify HTTP/HTTPS handling, rejection of non-HTTP(S)/userinfo/query/fragment/invalid ports; verify all four `openai_compatible` input forms (root URL appends `/v1`, existing `/v1` or valid prefix preserved, full `/chat/completions` strips only that suffix without appending `/v1`, full `/models` strips only that suffix without appending `/v1`) and direct route derivation from saved `base_url` without re-appending `/v1`; verify `anthropic_compatible` normalization, single URL identity between Refresh and Generate, and rejection of 3xx redirects (`allow_redirects=False`) for both protocols. |
+| `C04` | Protocol routing & wire conformance (Fake HTTP): `OpenAI-compatible` routes to `OpenAITextProvider` (`/models`, `/chat/completions`, `Bearer`, OpenAI SSE, `reasoning_effort` mapping); `Anthropic-compatible` routes to `AnthropicTextProvider` (`/v1/models`, `/v1/messages`, `x-api-key`, `anthropic-version`, `max_tokens`, no `thinking`/`beta`/`reasoning`/`reasoning_effort` override fields, Anthropic SSE `text_delta`/`thinking_delta`/`message_delta`/`message_stop`/`error`, streaming EOF without `message_stop` failing as incomplete protocol error, `stream-unsupported` fallback sending `stream: false` and succeeding on valid native Anthropic message JSON, malformed non-streaming JSON failing on missing/invalid `content`/`stop_reason` or error response, fail-closed JSON Schema probe); built-in `"anthropic"` stays unchanged. |
+| `C05` | Edit model-retention, Reasoning control & Refresh protection (Qt/UI): changing only `Name`, `API Key`, `Temperature`, or `Reasoning` retains saved model; changing `Base URL` or `API format` clears model list and blocks Save until `Refresh Models` succeeds; empty model list blocks Save; Refresh failure leaves prior saved config intact; saved model displays and works on reopen without startup Refresh; main `TextTab` disables `reasoning_combo` with `Model Default` and explanatory tooltip when `anthropic_compatible` is active (re-enabling for `openai_compatible` and built-in providers). |
 | `C06` | Async lifecycle & stale callback protection: closing `CustomEndpointsDialog`, clicking Cancel, switching endpoints, or switching `API format`/`Base URL` while `Refresh Models` is in flight prevents stale `AsyncTask` callbacks from mutating UI or disk config; controls stay disabled while busy; `Custom Endpoint…` never persists or generates. |
 | `C07` | Credential & log redaction: `api_key` never appears in stdout debug logs, `safe_url`, `ProviderRequestError` summaries, UI warnings, Private Library exports, or Public Resource paths; empty `api_key` works without emitting auth headers; `github_credentials.py` is untouched. |
 | `C08` | Library & Public Resource isolation: `library_snapshot()`, `merge_library()`, `replace_library_snapshot()`, local JSON export/import, and `add_public_recipe_prompt()` neither export nor overwrite `text.custom_endpoints` or `text.provider`. |
