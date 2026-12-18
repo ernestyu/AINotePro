@@ -89,7 +89,7 @@ All public requests use a dedicated service with no user-configurable host, no G
 1. Commit resolution may request only the fixed HTTPS GitHub API endpoint for `ernestyu/ainotepro-recipes` main.
 2. Catalogue, prompt, preview, and package requests may request only the fixed HTTPS raw origin `https://raw.githubusercontent.com/ernestyu/ainotepro-recipes/<resolved-40-lowercase-sha>/<declared-path>`.
 3. Every request disables redirect following. A 3xx response is a failure, including catalogue and previews.
-4. The dedicated client respects the user's normal system network configuration while constructing every logical request from the fixed origins, resolved SHA, and already validated relative path. It does not use a proxy result as a new logical resource URL.
+4. The dedicated client respects the user's normal system network configuration while constructing every request URL from the fixed origins, resolved SHA, and already validated relative path.
 5. The catalogue cannot declare a download URL. The only non-raw URL is `use_case_url`, which is opened by the system browser only after validating the fixed `https://ainotepro.org/` origin; it is never fetched as resource data.
 
 Refresh is user initiated and single-flight:
