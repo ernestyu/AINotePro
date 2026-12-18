@@ -69,7 +69,7 @@ recipes/<category>/<stable-id>/
 
 Recipe `meta.json` must not duplicate either field. The maintained catalogue contains exactly one entry per published recipe directory and its identity equals this directory-derived identity.
 
-For a demo deck, stable `id` and `category` come from published deck metadata. A category directory for decks is only a maintainer layout; moving a deck file or its sidecar does not alter its catalogue identity. The generator checks that every deck entry’s `id` equals its metadata `id`.
+For a demo deck, stable `id` and `category` come from published deck metadata. A category directory for decks is only a maintainer layout; moving a deck file or its sidecar does not alter its catalogue identity. Public catalogue maintenance must ensure that every deck entry’s `id` equals its metadata `id`.
 
 This directory derivation belongs to public catalogue maintenance. The plugin consumes entry fields from `resources.json` only and has no directory-layout dependency.
 
