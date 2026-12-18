@@ -2,6 +2,35 @@
 
 [English](changelog.md) | [简体中文](changelog.zh-CN.md)
 
+## v1.5.0 — 公共资源、自定义端点与紧凑音频（2026-12-18）
+
+### 公共 Resource
+
+- 新增顶层 **Resource** 页面，用于浏览官方公开的 Recipe 和 Demo Deck。它优先显示本地缓存；打开页面不会联网，只有点击 Refresh 才会请求官方目录。
+- Refresh 先解析官方仓库提交，再读取目录；选择的提示词、预览和 Deck package 均绑定该提交。使用前校验路径、字节数和 SHA-256。
+- Recipe 只向对应 Easy 或 Advanced 提示词列表增量添加一个条目，不覆盖本地内容。Demo Deck 必须确认后才下载，并交由 Anki 原生 package importer 导入。
+
+### Custom Text Endpoint
+
+- 新增独立的 **Custom Endpoint…** 管理窗口，可保存不限数量的端点；每项保存名称、协议、Base URL、可选 API Key、已选模型、Temperature 和适用的 Reasoning 设置。
+- 仅支持 OpenAI-compatible Chat Completions 与原生 Anthropic-compatible Messages 两种固定协议。Anthropic-compatible 使用 x-api-key 和 anthropic-version，禁用 Reasoning override，并对 OpenAI JSON Schema 失败关闭。
+- 模型必须由用户主动 Refresh Models 后选择。端点请求不跟随重定向；明文 HTTP 仅允许 localhost、loopback、私网和 link-local IP，远端或域名必须使用 HTTPS。
+- Custom Endpoint 及凭据只留在本地，不进入 Library、GitHub 同步、公共 Resource 或 Audio Profile。删除或发现畸形活动端点时只回退到内置 OpenAI。
+
+### Library 与 Audio
+
+- GitHub Library **Save** 改为把当前完整本地快照写入远端文件。**Load** 默认取消；确认后原子替换本地 Library。旧快照通过 GitHub Commit History 恢复。本地 JSON Import 与公共 Recipe Import 仍分别保持增量合并/添加语义。
+- UtterFolio Lite 与 Studio Audio Profile 新增 **Compact** 开关，默认开启并请求本地服务的 48 kbps compact MP3；关闭后使用标准输出。
+
+### 升级说明
+
+- 安装前备份 `user_files`。Library wire format 仍为 v2，但 GitHub Save/Load 的语义已变更；没有 Compact 字段的旧配置保持默认开启 Compact。
+- 真实 Anki、远端服务和 Profile 的验收记录与离线测试分开；GitHub 发布与 AnkiWeb 上传仍是独立操作。
+
+# 更新日志
+
+[English](changelog.md) | [简体中文](changelog.zh-CN.md)
+
 ## v1.4.0 — 本地 TTS 与批处理性能（2026-12-10）
 
 ### Audio
