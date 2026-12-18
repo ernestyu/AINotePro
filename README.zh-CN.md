@@ -144,15 +144,15 @@ Text Easy 和 Audio 会在生成前检查本批选中的所有笔记：必须属
 **第四步：首次上传（Save to GitHub）。**
 
 1. 先在插件中 **Save** 需要保存的 Text Prompt 和 Audio Profile；**未保存的草稿不会上传**。如果当前草稿有未保存更改，先完成保存或放弃修改。
-2. 点击 **Save to GitHub**。第一次成功时，会在指定的 Branch 与 JSON path 下创建文件；以后 Save 会读取远端 Library，再与本地内容进行**非覆盖合并**，无需手动编辑远端 JSON。
+2. 点击 **Save to GitHub**。第一次成功时，会在指定的 Branch 与 JSON path 下创建文件；以后 Save 使用远端文件 SHA 进行同路径快照覆盖，遇到 409/422 并发冲突会重新读取 SHA 后最多重试三次。无需手动编辑远端 JSON；旧版本通过 GitHub Commit History 保留。
 3. 等待 **AINotePro library saved to GitHub** 或 **GitHub AINotePro library is already up to date** 提示。随后打开 GitHub 仓库，确认在所选 Branch 的目标位置看到 JSON 文件。这一步才证明数据已上传。
 
 **第五步：在另一台电脑导入（Load from GitHub）。**
 
 1. 在另一台电脑安装 AINotePro，打开同一个 **Settings** 设置窗口，填写**完全相同**的 Repository、Branch 与 JSON path。
 2. Private 仓库的 Token 需要在新电脑**另外保存一次**（可使用仍有效、权限正确的同一个 Token）；Token 不随 Library 同步。公开仓库的 Load 可以不填写 Token。
-3. 点击 **Load from GitHub**。插件将远端内容**合并进本机**，不会删除现有 Prompt 或 Audio Profile；同名但不同内容会增加编号副本。完成后在 Prompt Name 与 Audio Profiles 中核对。
-4. 以后在电脑 A 修改后，先 **Save to GitHub**，在电脑 B 再 **Load from GitHub**；B 也有新数据时同理反向操作。这不是自动双向同步。
+3. 点击 **Load from GitHub**。插件会说明该操作将覆盖本机 Library，并默认选择 **Cancel**。确认后，一次原子配置写入替换 Easy Prompt、Advanced Prompt 和 Audio Profile；远端快照没有的本地 Library 条目会被删除。Provider、Endpoint、API Key、GitHub 设置和 Resource cache 不受影响。
+4. 以后在电脑 A 确认当前完整状态后先 **Save to GitHub**，再在电脑 B 执行已确认的 **Load from GitHub**。这不是自动双向同步、冲突合并或版本浏览；恢复旧远端版本请使用 GitHub Commit History。
 
 **常见故障及解决方法。**
 
@@ -164,9 +164,9 @@ Text Easy 和 Audio 会在生成前检查本批选中的所有笔记：必须属
 | `read_file` / HTTP 404 | 如果仓库与分支检查已经通过，**首次 Save 时文件不存在属于正常情况**；Load 则必须先有一次成功的 Save，确认 JSON path 完全一致 |
 | `create_or_update_file` / HTTP 409 / 422 | 检查并发修改、目标分支保护、写入权限、目标 JSON path 是否冲突；然后重试 |
 | 凭据库错误 | macOS 检查 Keychain、Windows 检查 Credential Manager、Linux 检查 Secret Service 会话和 `secret-tool`；不要把 Token 改存为明文 |
-| 同名条目出现 `(1)`、`(2)` | 本地与远端存在同名不同内容的版本；这是非覆盖合并的预期结果 |
+| Load 后发现预期条目消失 | GitHub Load 是确认后的快照替换；请从 GitHub Commit History 恢复先前远端快照，或重新 Save 当前完整状态 |
 
-**V1 冲突合同：** 同步只保证已保存内容的非覆盖合并及同一编号名称系列的重复导入幂等性，**不要求不同电脑的“名称→内容”映射完全一致**。同名不同内容追加数字后缀；不同名称即使提示词文本相同，也允许作为有意保留的别名。Easy/Advanced Prompt 和 Audio Profile 统一使用 Unicode NFC 规范化及大小写无关名称判断。Audio 导出仅包含 V1 允许的 Profile/Provider/Voice 字段；未知字段（包括可能误存的凭据）不会上传或导出。Text Provider 设置和 API Key 不参与同步。
+**快照合同：** GitHub Save 以当前完整本地 Library 覆盖配置的远端文件，并由远端 SHA 保护并发写入；GitHub Load 经确认后完整替换本地 Library 域。本地 JSON Import 与公共 Recipe Import 保持原有增量合并/添加语义。Text Provider 设置、API Key、Custom Endpoint 与 GitHub Token 不参与同步。
 
 **GitHub 同步诊断与安全：** 程序会先检查 Token 是否能访问仓库与分支，确认后才将目标文件 404 解释为尚未创建。出错弹窗会显示失败阶段（`check_repository`、`check_branch`、`read_file`、`create_or_update_file`）、HTTP 状态码和 GitHub Request ID。轮转日志位于 `user_files/logs/github_sync.log`，**请求结果也会同步输出到启动 Anki 的终端**；内容包括阶段、HTTP 状态、GitHub Request ID、仓库/分支/路径和是否提供 Token，绝不记录 Token 本身、Authorization 请求头或 Library 内容。若日志文件写入失败，弹窗将明确显示日志写入失败的原因，不再误报日志路径。Keychain 显示已保存 Token 不代表其已获得私有仓库权限；请检查 Fine-grained Token 的 Resource owner、Selected repositories、Contents 权限和有效期。反馈问题时提供错误阶段及脱敏日志即可，不要提供 Token。
 
