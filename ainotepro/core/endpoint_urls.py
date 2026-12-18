@@ -5,6 +5,7 @@ that derivation ambiguous and must not be copied into a different API request.
 """
 from __future__ import annotations
 
+import ipaddress
 from urllib.parse import urlsplit, urlunsplit
 
 
@@ -90,6 +91,25 @@ def custom_endpoint_provider_key(endpoint_id: str) -> str:
     return f"{CUSTOM_ENDPOINT_PREFIX}{endpoint_id}"
 
 
+def _is_allowed_http_host(host: str) -> bool:
+    """Allow plain HTTP only for localhost and loopback/private/link-local IPs."""
+    if host.lower() == "localhost":
+        return True
+    if "%" in host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return (
+        not addr.is_unspecified
+        and not addr.is_multicast
+        and (addr.is_loopback or addr.is_private or addr.is_link_local)
+    )
+
+
 def validate_custom_base_url(value: object) -> tuple[str, str, str]:
     """Validate a Custom Endpoint URL and return (scheme, authority, path)."""
     if not isinstance(value, str):
@@ -115,6 +135,11 @@ def validate_custom_base_url(value: object) -> tuple[str, str, str]:
     port = parts.port
     if port is not None and not (1 <= port <= 65535):
         raise ValueError("Base URL port is out of range")
+    if scheme == "http" and not _is_allowed_http_host(host):
+        raise ValueError(
+            "HTTP Base URLs are only allowed for localhost or loopback/private/link-local IP addresses; "
+            "use HTTPS for remote or named hosts"
+        )
     authority_host = f"[{host}]" if ":" in host else host
     authority = f"{authority_host}:{port}" if port is not None else authority_host
     return scheme, authority, parts.path.rstrip("/")

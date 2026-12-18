@@ -348,6 +348,43 @@ class CustomTextEndpointsProtocolTests(unittest.TestCase):
         for forbidden in ("thinking", "beta", "reasoning", "reasoning_effort"):
             self.assertNotIn(forbidden, sent_body)
 
+    def test_f02_remote_http_rejected_before_network_dispatch(self):
+        for bad_url in ("http://example.com", "http://public-remote-host.example"):
+            with self.subTest(bad_url=bad_url):
+                oai_cfg = {
+                    "provider_key": "custom_endpoint:11111111-1111-4111-8111-111111111111",
+                    "api_format": OPENAI_COMPATIBLE_FORMAT,
+                    "base_url": bad_url,
+                    "api_key": "sk-secret",
+                    "model": "gpt-test",
+                }
+                anth_cfg = {
+                    "provider_key": "custom_endpoint:22222222-2222-4222-8222-222222222222",
+                    "api_format": ANTHROPIC_COMPATIBLE_FORMAT,
+                    "base_url": bad_url,
+                    "api_key": "sk-secret",
+                    "model": "claude-test",
+                }
+                with patch("ainotepro.services.text.openai_text.requests.get") as oai_get, patch(
+                    "ainotepro.services.text.openai_text.requests.post"
+                ) as oai_post:
+                    with self.assertRaises(ValueError):
+                        OpenAITextProvider(oai_cfg["provider_key"]).list_models(oai_cfg)
+                    with self.assertRaises(ValueError):
+                        OpenAITextProvider(oai_cfg["provider_key"]).generate_response("hi", dict(oai_cfg))
+                    oai_get.assert_not_called()
+                    oai_post.assert_not_called()
+
+                with patch("ainotepro.services.text.anthropic_text.requests.get") as anth_get, patch(
+                    "ainotepro.services.text.anthropic_text.requests.post"
+                ) as anth_post:
+                    with self.assertRaises(ValueError):
+                        AnthropicTextProvider(anth_cfg["provider_key"]).list_models(anth_cfg)
+                    with self.assertRaises(ValueError):
+                        AnthropicTextProvider(anth_cfg["provider_key"]).generate_response("hi", dict(anth_cfg))
+                    anth_get.assert_not_called()
+                    anth_post.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

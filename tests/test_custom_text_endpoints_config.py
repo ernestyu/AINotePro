@@ -323,6 +323,124 @@ class CustomTextEndpointsConfigTests(unittest.TestCase):
             "SUPER_SECRET_ENDPOINT_KEY",
         )
 
+    # F01: Malformed active Custom Endpoint must fall back to openai safely
+    def test_f01_malformed_active_custom_endpoint_falls_back_to_openai(self):
+        cfg = manager.ConfigManager()
+        valid_id, valid_rec = cfg.save_custom_endpoint(
+            {
+                "name": "Valid Sibling",
+                "api_format": OPENAI_COMPATIBLE_FORMAT,
+                "base_url": "https://valid.example.com/v1",
+                "api_key": "sk-valid",
+                "model": "gpt-valid",
+            }
+        )
+        valid_pkey = custom_endpoint_provider_key(valid_id)
+        cfg.set_schema_model_state(valid_pkey, valid_rec, "gpt-valid", enabled=True, verified=True)
+        cfg.set_github_prompt_settings({"repository": "owner/repo", "branch": "main", "path": "lib.json"})
+        _, easy_digest = cfg.prompt_snapshot("easy")
+        cfg.replace_prompts("easy", {"Default": "Translate the following text to English: {Source Field}", "CustomPrompt": "Keep me: {Source Field}"}, easy_digest)
+
+        bad_id = "99999999-9999-4999-8999-999999999999"
+        bad_pkey = custom_endpoint_provider_key(bad_id)
+        malformed_cases = [
+            ("missing_api_format", {"name": "Broken", "base_url": "https://a.example.com/v1", "api_key": "", "model": "m"}),
+            ("invalid_base_url_remote_http", {"name": "Broken", "api_format": OPENAI_COMPATIBLE_FORMAT, "base_url": "http://example.com/v1", "api_key": "", "model": "m"}),
+            ("empty_model", {"name": "Broken", "api_format": OPENAI_COMPATIBLE_FORMAT, "base_url": "https://a.example.com/v1", "api_key": "", "model": "   "}),
+            ("non_string_api_key", {"name": "Broken", "api_format": OPENAI_COMPATIBLE_FORMAT, "base_url": "https://a.example.com/v1", "api_key": 12345, "model": "m"}),
+            ("non_object_record", "corrupted-string"),
+        ]
+        for label, bad_entry in malformed_cases:
+            with self.subTest(case=label):
+                raw = self._raw()
+                raw["text"]["custom_endpoints"][bad_id] = copy.deepcopy(bad_entry)
+                raw["text"]["provider"] = bad_pkey
+                Path(manager.CONFIG_FILE).write_text(json.dumps(raw), encoding="utf-8")
+
+                reloaded = manager.ConfigManager()
+                disk = self._raw()
+                self.assertEqual(reloaded.get_text_setting("provider"), "openai")
+                self.assertEqual(disk["text"]["provider"], "openai")
+                # get_provider_config must return non-runnable empty dict
+                self.assertEqual(reloaded.get_provider_config("text", bad_pkey), {})
+                self.assertEqual(reloaded.get_provider_config("text", bad_pkey, latest=True), {})
+                # set_active_provider must reject selecting the malformed endpoint
+                with self.assertRaises(ValueError):
+                    reloaded.set_active_provider("text", bad_pkey)
+                # Unrelated state and malformed inactive record are preserved
+                self.assertIn(bad_id, disk["text"]["custom_endpoints"])
+                self.assertEqual(reloaded.get_custom_endpoint(valid_id)["model"], "gpt-valid")
+                self.assertIn("CustomPrompt", disk["text"]["prompts"])
+                self.assertTrue(disk["audio"]["profiles"])
+                self.assertEqual(reloaded.github_prompt_settings()["repository"], "owner/repo")
+                state, _ = reloaded.schema_model_state(valid_pkey, valid_rec, "gpt-valid")
+                self.assertTrue(state.get("enabled"))
+
+        # Invalid UUID in active provider also heals to openai
+        raw = self._raw()
+        raw["text"]["provider"] = "custom_endpoint:not-a-uuid"
+        Path(manager.CONFIG_FILE).write_text(json.dumps(raw), encoding="utf-8")
+        self.assertEqual(manager.ConfigManager().get_text_setting("provider"), "openai")
+        self.assertEqual(self._raw()["text"]["provider"], "openai")
+
+    # F02: HTTP restricted strictly to localhost and loopback/private/link-local IPs
+    def test_f02_http_restricted_to_local_and_lan_ips_only(self):
+        accepted = (
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "http://192.168.1.10:8080",
+            "http://10.0.0.5:8080",
+            "http://172.16.1.2:8080",
+            "http://169.254.1.2:8080",
+            "http://[::1]:8080",
+            "http://[fe80::1]:8080",
+            "http://[fd12::1]:8080",
+            "https://api.example.com/v1",
+            "https://public-remote-host.example",
+        )
+        for url in accepted:
+            with self.subTest(accepted=url):
+                validate_custom_base_url(url)
+                normalize_custom_base_url(url, OPENAI_COMPATIBLE_FORMAT)
+                normalize_custom_base_url(url, ANTHROPIC_COMPATIBLE_FORMAT)
+
+        rejected = (
+            "http://example.com",
+            "http://public-remote-host.example",
+            "http://my-server.local:8080",
+            "http://8.8.8.8:8080",
+            "http://0.0.0.0:8080",
+            "http://[::]:8080",
+            "http://[::ffff:8.8.8.8]:8080",
+        )
+        cfg = manager.ConfigManager()
+        for url in rejected:
+            with self.subTest(rejected=url):
+                with self.assertRaises(ValueError):
+                    validate_custom_base_url(url)
+                with self.assertRaises(ValueError):
+                    normalize_custom_base_url(url, OPENAI_COMPATIBLE_FORMAT)
+                with self.assertRaises(ValueError):
+                    normalize_custom_base_url(url, ANTHROPIC_COMPATIBLE_FORMAT)
+                with self.assertRaises(ValueError):
+                    custom_openai_chat_endpoint(url)
+                with self.assertRaises(ValueError):
+                    custom_openai_models_endpoint(url)
+                with self.assertRaises(ValueError):
+                    custom_anthropic_messages_endpoint(url)
+                with self.assertRaises(ValueError):
+                    custom_anthropic_models_endpoint(url)
+                with self.assertRaises(ValueError):
+                    cfg.save_custom_endpoint(
+                        {
+                            "name": "Bad HTTP",
+                            "api_format": OPENAI_COMPATIBLE_FORMAT,
+                            "base_url": url,
+                            "api_key": "sk-secret",
+                            "model": "m",
+                        }
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -472,14 +472,7 @@ class ConfigManager:
                 if isinstance(text, dict):
                     active_provider = text.get("provider")
                     if is_custom_endpoint_provider(active_provider):
-                        eid = custom_endpoint_id_from_provider(active_provider)
-                        endpoints = text.get("custom_endpoints")
-                        if (
-                            not eid
-                            or not CUSTOM_ENDPOINT_ID_RE.fullmatch(eid)
-                            or not isinstance(endpoints, dict)
-                            or not isinstance(endpoints.get(eid), dict)
-                        ):
+                        if self._validated_custom_endpoint_entry(raw, active_provider) is None:
                             text["provider"] = "openai"
                             needs_write = True
                 audio = raw.get("audio", {})
@@ -526,17 +519,31 @@ class ConfigManager:
         return copy.deepcopy(value)
 
     @staticmethod
+    def _validated_custom_endpoint_entry(raw, provider_name) -> Optional[Dict[str, Any]]:
+        if not is_custom_endpoint_provider(provider_name):
+            return None
+        eid = custom_endpoint_id_from_provider(provider_name)
+        if not eid or not CUSTOM_ENDPOINT_ID_RE.fullmatch(eid):
+            return None
+        raw_text = raw.get("text") if isinstance(raw, dict) else None
+        endpoints = raw_text.get("custom_endpoints") if isinstance(raw_text, dict) else None
+        if not isinstance(endpoints, dict):
+            return None
+        entry = endpoints.get(eid)
+        if not isinstance(entry, dict):
+            return None
+        try:
+            return validate_custom_endpoint_record(entry, normalize_url=False)
+        except ValueError:
+            return None
+
+    @staticmethod
     def _raw_provider_entry(raw, service_type, provider_name):
         raw_service = raw.get(service_type, {})
         if not isinstance(raw_service, dict):
             return None
         if service_type == "text" and is_custom_endpoint_provider(provider_name):
-            eid = custom_endpoint_id_from_provider(provider_name)
-            endpoints = raw_service.get("custom_endpoints")
-            if not eid or not isinstance(endpoints, dict):
-                return None
-            entry = endpoints.get(eid)
-            return entry if isinstance(entry, dict) else None
+            return ConfigManager._validated_custom_endpoint_entry(raw, provider_name)
         entry = raw_service.get(provider_name)
         return entry if isinstance(entry, dict) else None
 
@@ -588,7 +595,7 @@ class ConfigManager:
         def update(raw):
             if service_type == "text" and is_custom_endpoint_provider(provider_name):
                 if self._raw_provider_entry(raw, service_type, provider_name) is None:
-                    raise ValueError("Custom endpoint not found")
+                    raise ValueError("Custom endpoint not found or invalid")
             raw.setdefault(service_type, {})["provider"] = provider_name
 
         self._replace_raw(update)
