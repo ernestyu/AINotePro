@@ -1,6 +1,6 @@
 # AINotePro Resource Browser and Import — Development SPEC
 
-**Status:** DRAFT / NOT AUTHORIZED FOR IMPLEMENTATION  
+**Status:** ACCEPTED — implementation merged in `ed2b93c`; release record: [`2026-12-18-v1.5.0-implementation-record.md`](../reports/2026-12-18-v1.5.0-implementation-record.md)  
 **Date:** 2026-12-18  
 **AINotePro documentation baseline:** `6d42a6670aa1fce7e4ab9a37a579c22770d9536c`  
 **AINotePro implementation baseline:** `af0c62bb12d6072922e97116f3eff220e759d4d2`  
