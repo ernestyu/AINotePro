@@ -395,17 +395,25 @@ class CompactConfigAndLibraryTests(unittest.TestCase):
         self.assertEqual(len(writes), 1)
         uploaded = parse_bundle(json.loads(base64.b64decode(writes[0]["content"])))
         by_name = {p["name"]: p for p in uploaded["audio_profiles"]}
-        self.assertIs(by_name["RemoteCompactOff"]["provider_configs"]["breeze_gradio"]["compact"], False)
+        self.assertEqual(list(by_name.keys()), ["Imported Edge TTS"])
         self.assertIs(by_name["Imported Edge TTS"]["provider_configs"]["kokoro_gradio"]["compact"], False)
+        self.assertIs(by_name["Imported Edge TTS"]["provider_configs"]["breeze_gradio"]["compact"], True)
 
-        # Importing back into ConfigManager keeps compact=False.
-        cfg.merge_library(incoming)
-        imported = next(
+        # Replacing or merging back into ConfigManager keeps compact=False.
+        cfg.replace_library_snapshot(incoming)
+        replaced_prof = next(
             p for p in cfg.get_audio()["profiles"].values()
             if p["name"] == "RemoteCompactOff"
         )
-        self.assertIs(imported["provider_configs"]["breeze_gradio"]["compact"], False)
-        self.assertNotIn("compact", imported["provider_configs"]["edge_tts"])
+        self.assertIs(replaced_prof["provider_configs"]["breeze_gradio"]["compact"], False)
+        self.assertNotIn("compact", replaced_prof["provider_configs"]["edge_tts"])
+
+        cfg.merge_library(snap)
+        merged_prof = next(
+            p for p in cfg.get_audio()["profiles"].values()
+            if p["name"] == "Imported Edge TTS"
+        )
+        self.assertIs(merged_prof["provider_configs"]["kokoro_gradio"]["compact"], False)
 
 
 def _load_audio_suite():

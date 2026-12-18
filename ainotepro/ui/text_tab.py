@@ -1635,6 +1635,9 @@ class TextTab(QWidget):
         if audio._running:
             showWarning("Audio generation is running. Finish or cancel it before transferring the AINotePro library.")
             return False
+        if getattr(audio, "_preview_pending", None) is not None:
+            showWarning("An Audio preview is in progress. Wait for it to finish before transferring the AINotePro library.")
+            return False
         if audio._is_dirty():
             showWarning("The Audio tab has unsaved Profile changes. Save or discard "
                         "those changes before transferring the AINotePro library.")
@@ -1865,15 +1868,14 @@ class TextTab(QWidget):
         if self._advanced_closing:
             return
         if not result["changed"]:
-            showInfo("GitHub AINotePro library is already up to date.")
+            showInfo("GitHub AINotePro library snapshot is already up to date.")
         else:
             note = (
                 "\n\nThe remote GitHub library was upgraded to Library v2; "
                 "older AINotePro clients must be updated before reading it."
                 if result.get("upgraded_version") else ""
             )
-            showInfo("AINotePro library saved to GitHub. "
-                     + self._prompt_merge_summary(result["stats"]) + note)
+            showInfo("AINotePro library snapshot saved to GitHub." + note)
 
     def _on_load_from_github(self):
         if self._github_busy:
@@ -1891,7 +1893,68 @@ class TextTab(QWidget):
             lambda: load_from_github(settings, token),
             self._github_loaded)
 
+    def _confirm_github_library_replace(self):
+        message = (
+            "Replace local AINotePro Library?\n\n"
+            "This will replace all saved Easy and Advanced Text prompts and Audio Profiles\n"
+            "with the GitHub Library snapshot.\n\n"
+            "Local Library items that are not in GitHub will be removed.\n"
+            "Save to GitHub first if you want to keep the current local Library.\n\n"
+            "Continue?"
+        )
+        choice = QMessageBox.question(
+            self,
+            "Replace Local Library",
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return choice == QMessageBox.StandardButton.Yes
+
+    def _finish_github_library_replace(self, replaced):
+        """Report the committed snapshot replacement independently of follow-up UI/mirror work."""
+        followup_errors = []
+        try:
+            _write_json_file(PROMPT_FILE, replaced["prompts"]["easy"])
+        except Exception as exc:
+            followup_errors.append(
+                f"Legacy prompt.json mirror was not updated: {exc}"
+            )
+        try:
+            self._load_prompt_list()
+            audio = self._audio_library_tab()
+            if audio is not None and not audio.refresh_after_library_import():
+                followup_errors.append(
+                    "Audio tab could not refresh. Reopen AINotePro to load replaced Profiles."
+                )
+        except Exception as exc:
+            followup_errors.append(
+                f"Open editor could not refresh: {exc}. Reopen AINotePro."
+            )
+        result = "Local AINotePro Library was replaced with the GitHub snapshot."
+        if followup_errors:
+            showWarning(result + "\nThe main configuration is already saved.\n"
+                        + "\n".join(followup_errors))
+        else:
+            showInfo(result)
+
     def _github_loaded(self, library):
+        if self._advanced_closing:
+            return
+        try:
+            snapshot = parse_bundle(library)
+            if not snapshot["audio_profiles"]:
+                raise ValueError("AINotePro library snapshot must contain at least one Audio Profile")
+        except Exception as exc:
+            showWarning(f"Could not replace the local AINotePro Library: {exc}")
+            return
+        if self._prompt_is_dirty():
+            showWarning("The prompt editor has unsaved edits; GitHub Load was not applied.")
+            return
+        if not self._audio_ready_for_library_transfer():
+            return
+        if not self._confirm_github_library_replace():
+            return
         if self._advanced_closing:
             return
         if self._prompt_is_dirty():
@@ -1900,11 +1963,11 @@ class TextTab(QWidget):
         if not self._audio_ready_for_library_transfer():
             return
         try:
-            merged, stats = ConfigManager().merge_library(library)
+            replaced = ConfigManager().replace_library_snapshot(snapshot)
         except Exception as exc:
-            showWarning(f"Could not import the GitHub library: {exc}")
+            showWarning(f"Could not replace the local AINotePro Library: {exc}")
             return
-        self._finish_library_import(merged, stats, "GitHub AINotePro library")
+        self._finish_github_library_replace(replaced)
 
     # Provider config
     def _service_map(self) -> str:

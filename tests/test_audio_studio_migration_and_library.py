@@ -241,16 +241,31 @@ class AudioStudioMigrationAndLibraryTests(unittest.TestCase):
         self.assertFalse(res2["upgraded_version"])
         self.assertEqual(writes, [])
 
-        # Unknown remote version produces zero PUTs.
+        # Unknown remote version is rejected by Load, but overwritten by Save using its SHA.
         bad_remote = dict(local, version=99)
         with patch.object(gh._OPENER, "open", return_value=FakeGitHubResponse({
             "type": "file", "encoding": "base64", "sha": "sha-99",
             "content": base64.b64encode(json.dumps(bad_remote).encode()).decode(),
         })):
             with self.assertRaises(ValueError):
-                gh.save_to_github({"repository": "user/repo", "branch": "main", "path": "lib.json"}, "tok", local)
+                gh.load_from_github({"repository": "user/repo", "branch": "main", "path": "lib.json"}, "tok")
 
-    def test_t05c_github_409_conflict_refetches_and_merges_with_new_sha(self):
+        writes.clear()
+        with patch.object(gh._OPENER, "open", side_effect=lambda req, timeout: (
+            FakeGitHubResponse({
+                "type": "file", "encoding": "base64", "sha": "sha-99",
+                "content": base64.b64encode(json.dumps(bad_remote).encode()).decode(),
+            }) if req.get_method() == "GET" else (
+                writes.append(json.loads(req.data)) or FakeGitHubResponse({"commit": {"sha": "sha-new"}})
+            )
+        )):
+            res3 = gh.save_to_github({"repository": "user/repo", "branch": "main", "path": "lib.json"}, "tok", local)
+        self.assertTrue(res3["changed"])
+        self.assertFalse(res3["upgraded_version"])
+        self.assertEqual(writes[0]["sha"], "sha-99")
+        self.assertEqual(json.loads(base64.b64decode(writes[0]["content"])), local)
+
+    def test_t05c_github_409_conflict_refetches_sha_and_saves_local_snapshot(self):
         local_prof = default_profile("LocalStudio")
         local_prof["provider"] = "breeze_gradio"
         local_prof["provider_configs"]["breeze_gradio"]["voices"][0].update(enabled=True, voice="registered:us_female__Emma")
@@ -301,7 +316,8 @@ class AudioStudioMigrationAndLibraryTests(unittest.TestCase):
         final_uploaded = json.loads(base64.b64decode(puts[1]["content"]))
         self.assertEqual(final_uploaded["version"], 2)
         self.assertEqual([p["name"] for p in final_uploaded["audio_profiles"]],
-                         ["ConcurrentStudio", "Initial", "LocalStudio"])
+                         ["LocalStudio"])
+        self.assertEqual(final_uploaded, local)
 
     def test_t05d_fixed_historical_v1_parser_rejects_v2(self):
         # Verify the fixed pre-D04 v1 parser at SPEC commit 46d5e6a6 rejects v2 payloads.

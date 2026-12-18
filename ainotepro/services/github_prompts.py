@@ -14,7 +14,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..core.prompt_bundle import (
-    MAX_LIBRARY_BYTES, VERSION, make_bundle, merge_bundles, parse_bundle,
+    MAX_LIBRARY_BYTES, VERSION, parse_bundle,
     parse_bundle_with_version, serialize_bundle,
 )
 
@@ -236,23 +236,48 @@ def load_from_github(settings, token):
     return result
 
 
+def _fetch_remote_file_state(settings, token):
+    """Read remote file SHA and best-effort parsed snapshot for Save overwrite."""
+    doc = _request(settings, token)
+    if doc is None:
+        return None, None, None
+    if not isinstance(doc, dict) or doc.get("type") != "file":
+        raise ValueError("GitHub path must reference a file")
+    sha = doc.get("sha")
+    if not isinstance(sha, str) or not sha:
+        raise ValueError("GitHub response has no file revision")
+    if doc.get("encoding") == "base64" and isinstance(doc.get("content"), str):
+        try:
+            raw = json.loads(
+                base64.b64decode(doc["content"], validate=False).decode("utf-8-sig")
+            )
+            bundle, source_version = parse_bundle_with_version(raw)
+            return sha, bundle, source_version
+        except (ValueError, UnicodeError, TypeError):
+            pass
+    return sha, None, None
+
+
 def save_to_github(settings, token, local_bundle):
     if not token:
         raise ValueError("GitHub Save requires a token; enter one in GitHub Settings")
     local = parse_bundle(local_bundle)
+    serialized = serialize_bundle(local, max_bytes=MAX_LIBRARY_BYTES)
+    branch = validate_settings(settings)["branch"]
     for attempt in range(3):
-        current, sha, remote_version = _fetch_remote_with_version(settings, token)
-        if current is None:
-            current = make_bundle({}, {}, [])
-        combined, stats = merge_bundles(current, local, protect_default=False)
-        if sha is not None and remote_version == VERSION and combined == current:
-            return {"changed": False, "stats": stats, "upgraded_version": False}
-        upgraded = sha is not None and remote_version != VERSION
-        payload = {"message": "chore(library): sync AINotePro prompts and Audio Profiles",
-                   "content": base64.b64encode(
-                       serialize_bundle(combined, max_bytes=MAX_LIBRARY_BYTES)
-                   ).decode("ascii"),
-                   "branch": validate_settings(settings)["branch"]}
+        sha, remote_bundle, remote_version = _fetch_remote_file_state(settings, token)
+        if sha is not None and remote_version == VERSION and remote_bundle == local:
+            return {"changed": False, "upgraded_version": False}
+        upgraded = (
+            sha is not None
+            and remote_version is not None
+            and remote_version != VERSION
+        )
+        payload = {
+            "message": "chore(library): save AINotePro library snapshot",
+            "content": base64.b64encode(serialized).decode("ascii"),
+            "branch": branch,
+        }
         if sha is not None:
             payload["sha"] = sha
         try:
@@ -261,5 +286,5 @@ def save_to_github(settings, token, local_bundle):
             if exc.status in (409, 422) and attempt < 2:
                 continue
             raise
-        return {"changed": True, "stats": stats, "upgraded_version": upgraded}
+        return {"changed": True, "upgraded_version": upgraded}
     raise RuntimeError("GitHub file was modified repeatedly; retry later")

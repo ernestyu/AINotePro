@@ -196,5 +196,78 @@ class PromptStoreTests(unittest.TestCase):
         self.assertEqual(after['text']['openai'], before['text']['openai'])
         self.assertEqual(after['audio'], before['audio'])
 
+    def test_replace_library_snapshot_is_atomic_removes_missing_items_and_preserves_other_domains(self):
+        import copy
+        from ainotepro.config.audio_profiles import default_profile
+        from ainotepro.core.prompt_bundle import make_bundle
+
+        # Seed provider, GitHub settings, and isolated public resources cache
+        self.store.set_provider_config(
+            "text", "openai", {"api_key": "sk-keep", "model": "gpt-4o"}
+        )
+        self.store.set_github_prompt_settings(
+            {"repository": "user/private", "branch": "main", "path": "lib.json"}
+        )
+        pub_cache_dir = os.path.join(self.root, "public_resources")
+        os.makedirs(pub_cache_dir, exist_ok=True)
+        pub_cache_file = os.path.join(pub_cache_dir, "catalog-v1.json")
+        with open(pub_cache_file, "w", encoding="utf-8") as stream:
+            stream.write('{"keep": true}\n')
+
+        v1_v4 = make_bundle(
+            {"Default": "Old default", "V1": "old1", "V2": "old2"},
+            {"V3": "adv3", "V4": "adv4"},
+            [default_profile("OldVoice1"), default_profile("OldVoice2")],
+        )
+        self.store.replace_library_snapshot(v1_v4)
+        before_raw = copy.deepcopy(self.store._read_raw())
+        old_profile_ids = set(before_raw["audio"]["profiles"].keys())
+
+        v5 = make_bundle(
+            {"V5": "new5"},
+            {"V5Adv": "new5adv"},
+            [default_profile("V5Voice")],
+        )
+        writes = []
+        original_write = self.store._atomic_write
+
+        def track_write(data):
+            writes.append(copy.deepcopy(data))
+            return original_write(data)
+
+        with patch.object(self.store, "_atomic_write", side_effect=track_write):
+            replaced = self.store.replace_library_snapshot(v5)
+
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(replaced["prompts"]["easy"], {"V5": "new5"})
+        self.assertEqual(replaced["prompts"]["advanced"], {"V5Adv": "new5adv"})
+
+        after_raw = self.store._read_raw()
+        self.assertEqual(after_raw["text"]["prompts"], {"V5": "new5"})
+        self.assertEqual(after_raw["text"]["advanced_prompts"], {"V5Adv": "new5adv"})
+        self.assertEqual(len(after_raw["audio"]["profiles"]), 1)
+        new_pid = next(iter(after_raw["audio"]["profiles"]))
+        self.assertNotIn(new_pid, old_profile_ids)
+        self.assertEqual(after_raw["audio"]["profiles"][new_pid]["name"], "V5Voice")
+        self.assertEqual(after_raw["audio"]["last_profile_id"], new_pid)
+
+        # Unrelated domains & public resource cache preserved
+        self.assertEqual(after_raw["text"]["openai"], before_raw["text"]["openai"])
+        self.assertEqual(
+            after_raw["text"]["github_prompt_sync"],
+            before_raw["text"]["github_prompt_sync"],
+        )
+        self.assertEqual(after_raw["ui"], before_raw["ui"])
+        with open(pub_cache_file, "r", encoding="utf-8") as stream:
+            self.assertEqual(stream.read(), '{"keep": true}\n')
+
+        # Invalid or empty-profile snapshot leaves config bytes completely untouched
+        with open(manager.CONFIG_FILE, "rb") as stream:
+            snapshot_bytes = stream.read()
+        with self.assertRaises(ValueError):
+            self.store.replace_library_snapshot(make_bundle({"Bad": "x"}, {}, []))
+        with open(manager.CONFIG_FILE, "rb") as stream:
+            self.assertEqual(stream.read(), snapshot_bytes)
+
 if __name__ == '__main__':
     unittest.main()

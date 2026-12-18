@@ -778,6 +778,42 @@ class ConfigManager:
                 self._replace_raw(update)
             return merged, stats
 
+    def replace_library_snapshot(self, incoming):
+        """Validate all domains, then atomically replace local Library with the snapshot."""
+        snapshot = parse_bundle(incoming)
+        easy = normalize_prompts(snapshot["prompts"]["easy"], "easy")
+        advanced = normalize_prompts(snapshot["prompts"]["advanced"], "advanced")
+        if not snapshot["audio_profiles"]:
+            raise ValueError("AINotePro library snapshot must contain at least one Audio Profile")
+        new_profiles = {
+            new_profile_id(): copy.deepcopy(profile)
+            for profile in snapshot["audio_profiles"]
+        }
+        updated_audio = {
+            "schema_version": 2,
+            "profiles": new_profiles,
+            "last_profile_id": next(iter(new_profiles)),
+            "migration": {"legacy_edge_v1_done": True},
+        }
+        validate_audio(updated_audio)
+
+        with _CONFIG_LOCK:
+            pre = self._read_raw()
+            if pre is None:
+                raise ValueError("Configuration file disappeared")
+            validate_audio(copy.deepcopy(pre.get("audio")))
+            self.prompt_snapshot("easy")
+            self.prompt_snapshot("advanced")
+
+            def update(current):
+                text = current.setdefault("text", {})
+                text["prompts"] = copy.deepcopy(easy)
+                text["advanced_prompts"] = copy.deepcopy(advanced)
+                current["audio"] = copy.deepcopy(updated_audio)
+
+            self._replace_raw(update)
+        return snapshot
+
     def add_public_recipe_prompt(
         self, mode: str, suggested_name: str, content: str
     ) -> PromptImportResult:

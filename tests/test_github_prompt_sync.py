@@ -94,9 +94,13 @@ class GitHubLibraryTests(unittest.TestCase):
             self.assertEqual(gh.load_from_github(settings, ""), library)
         self.assertIn("/contents/anki/ainotepro-library.json?ref=main", calls[2])
 
-    def test_save_merges_three_domains_and_uses_sha(self):
-        remote = bundle(3)
-        local = bundle(7)
+    def test_save_overwrites_remote_with_local_snapshot_and_uses_sha(self):
+        remote = make_bundle(
+            {"V1": "p1", "V2": "p2"},
+            {"V3": "a3", "V4": "a4"},
+            [default_profile("Voice1"), default_profile("Voice2")],
+        )
+        local = bundle(5)
         writes = []
 
         def open_(req, timeout):
@@ -110,15 +114,126 @@ class GitHubLibraryTests(unittest.TestCase):
         self.assertTrue(result["changed"])
         self.assertEqual(writes[0]["sha"], "sha123")
         saved = json.loads(base64.b64decode(writes[0]["content"]))
-        self.assertEqual(saved["format"], "AINotePro.library")
-        self.assertEqual(saved["prompts"]["easy"],
-                         {"A": "prompt 3", "A (1)": "prompt 7"})
-        self.assertEqual(saved["prompts"]["advanced"],
-                         {"X": "advanced 3", "X (1)": "advanced 7"})
-        self.assertEqual([p["name"] for p in saved["audio_profiles"]],
-                         ["English", "English (1)"])
-        self.assertEqual(saved["audio_profiles"][1]
-                         ["provider_configs"]["edge_tts"]["voices"][0]["speed"], 7)
+        self.assertEqual(saved, local)
+        self.assertNotIn("V1", saved["prompts"]["easy"])
+        self.assertNotIn("V3", saved["prompts"]["advanced"])
+        self.assertEqual([p["name"] for p in saved["audio_profiles"]], ["English"])
+
+    def test_save_after_local_deletion_removes_deleted_items_from_remote_and_load(self):
+        initial_prof1 = default_profile("KeepVoice")
+        initial_prof2 = default_profile("DeletedVoice")
+        remote_store = make_bundle(
+            {"Keep": "k", "DeletedPrompt": "gone"},
+            {"KeepAdv": "ak", "DeletedAdv": "agone"},
+            [initial_prof1, initial_prof2],
+        )
+        local_after_delete = make_bundle({"Keep": "k"}, {"KeepAdv": "ak"}, [initial_prof1])
+
+        def open_(req, timeout):
+            nonlocal remote_store
+            if req.get_method() == "GET":
+                return FakeResponse(remote_document(remote_store))
+            payload = json.loads(req.data)
+            remote_store = json.loads(base64.b64decode(payload["content"]))
+            return FakeResponse({"commit": {"sha": "updated"}})
+
+        with patch.object(gh._OPENER, "open", side_effect=open_):
+            res = gh.save_to_github(self.settings, "secret-token", local_after_delete)
+            self.assertTrue(res["changed"])
+            loaded = gh.load_from_github(self.settings, "secret-token")
+
+        self.assertNotIn("DeletedPrompt", loaded["prompts"]["easy"])
+        self.assertNotIn("DeletedAdv", loaded["prompts"]["advanced"])
+        self.assertEqual([p["name"] for p in loaded["audio_profiles"]], ["KeepVoice"])
+
+    def test_save_overwrites_corrupt_non_library_or_unknown_version_remote_using_sha(self):
+        local = bundle(5)
+        for label, remote_doc in (
+            ("invalid_json", {
+                "type": "file", "encoding": "base64", "sha": "sha-bad-json",
+                "content": base64.b64encode(b"{not-valid-json").decode(),
+            }),
+            ("non_library_json", remote_document({"hello": "world"})),
+            ("unknown_version", remote_document({
+                "format": "AINotePro.library", "version": 99,
+                "prompts": {"easy": {}, "advanced": {}}, "audio_profiles": [],
+            })),
+        ):
+            writes = []
+
+            def open_(req, timeout, doc=remote_doc):
+                if req.get_method() == "GET":
+                    return FakeResponse(doc)
+                writes.append(json.loads(req.data))
+                return FakeResponse({"commit": {"sha": "overwritten"}})
+
+            with self.subTest(label=label), patch.object(gh._OPENER, "open", side_effect=open_):
+                res = gh.save_to_github(self.settings, "secret-token", local)
+            self.assertTrue(res["changed"])
+            self.assertFalse(res["upgraded_version"])
+            self.assertEqual(writes[0]["sha"], remote_doc["sha"])
+            self.assertEqual(json.loads(base64.b64decode(writes[0]["content"])), local)
+
+    def test_save_skips_put_when_remote_v2_matches_local_snapshot(self):
+        local = bundle(5)
+        puts = []
+
+        def open_(req, timeout):
+            if req.get_method() == "GET":
+                return FakeResponse(remote_document(local))
+            puts.append(req.data)
+            return FakeResponse({})
+
+        with patch.object(gh._OPENER, "open", side_effect=open_):
+            res = gh.save_to_github(self.settings, "secret-token", local)
+        self.assertEqual(res, {"changed": False, "upgraded_version": False})
+        self.assertEqual(puts, [])
+
+    def test_save_retries_409_conflict_with_fresh_sha_and_local_snapshot_only(self):
+        local = bundle(5)
+        remote_v1 = bundle(1)
+        remote_v2 = bundle(2)
+        contents_gets = 0
+        puts = []
+
+        def open_(req, timeout):
+            nonlocal contents_gets
+            if req.get_method() == "GET" and "/contents/" in req.full_url:
+                contents_gets += 1
+                doc = remote_document(remote_v1 if contents_gets == 1 else remote_v2)
+                doc["sha"] = f"sha-{contents_gets}"
+                return FakeResponse(doc)
+            if req.get_method() == "GET":
+                return FakeResponse({"ok": True})
+            puts.append(json.loads(req.data))
+            if len(puts) == 1:
+                raise HTTPError(req.full_url, 409, "Conflict", {}, None)
+            return FakeResponse({"commit": {"sha": "final"}})
+
+        with patch.object(gh._OPENER, "open", side_effect=open_):
+            res = gh.save_to_github(self.settings, "secret-token", local)
+        self.assertTrue(res["changed"])
+        self.assertEqual([p["sha"] for p in puts], ["sha-1", "sha-2"])
+        self.assertEqual(json.loads(base64.b64decode(puts[1]["content"])), local)
+
+        # Three consecutive conflicts exhaust 3 attempts and raise GitHubAPIError(409)
+        attempts = 0
+
+        def always_conflict(req, timeout):
+            nonlocal attempts
+            if req.get_method() == "GET" and "/contents/" in req.full_url:
+                return FakeResponse(remote_document(remote_v1))
+            if req.get_method() == "GET":
+                return FakeResponse({"ok": True})
+            attempts += 1
+            raise HTTPError(req.full_url, 409, "Conflict", {}, None)
+
+        with patch.object(gh._OPENER, "open", side_effect=always_conflict), \
+             patch.object(gh, "_log"):
+            with self.assertRaises(gh.GitHubAPIError) as err:
+                gh.save_to_github(self.settings, "secret-token", local)
+        self.assertEqual(err.exception.status, 409)
+        self.assertEqual(attempts, 3)
 
     def test_github_put_never_contains_unknown_audio_credential_keys(self):
         local = bundle(7)
@@ -282,7 +397,11 @@ class GitHubLibraryTests(unittest.TestCase):
             "Save to GitHub", "Load from GitHub",
             "GitHubPromptSettingsDialog", "def _on_import_prompt(",
             "def _on_export_prompt(", "library_snapshot()",
-            "merge_library(", "def _audio_ready_for_library_transfer(",
+            "replace_library_snapshot(", "def _confirm_github_library_replace(",
+            "def _finish_github_library_replace(",
+            "AINotePro library snapshot saved to GitHub.",
+            "Local AINotePro Library was replaced with the GitHub snapshot.",
+            "def _audio_ready_for_library_transfer(",
             "def _library_changed(", "_GITHUB_SYNC_WORKERS",
         ):
             self.assertIn(fragment, source)
