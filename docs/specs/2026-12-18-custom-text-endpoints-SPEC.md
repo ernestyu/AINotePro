@@ -1,6 +1,6 @@
 # AINotePro Custom Text Endpoints — Candidate SPEC
 
-**Status:** DRAFT / NOT AUTHORIZED FOR IMPLEMENTATION  
+**Status:** ACCEPTED — implementation merged in `ed2b93c`; release record: [`2026-12-18-v1.5.0-implementation-record.md`](../reports/2026-12-18-v1.5.0-implementation-record.md)  
 **Date:** 2026-12-18  
 **Source investigation baseline:** `ab9977804ab292583a289bf1f044cc8b07c6e060`  
 **Branch:** `spec/custom-text-endpoints`
