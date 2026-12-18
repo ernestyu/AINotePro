@@ -5,7 +5,15 @@ import time
 import uuid
 import requests
 
-from ...core.endpoint_urls import legacy_chat_endpoint, local_chat_endpoint, models_endpoint_from_chat, normalize_local_server_address
+from ...core.endpoint_urls import (
+    custom_openai_chat_endpoint,
+    custom_openai_models_endpoint,
+    is_custom_endpoint_provider,
+    legacy_chat_endpoint,
+    local_chat_endpoint,
+    models_endpoint_from_chat,
+    normalize_local_server_address,
+)
 from ...provider_presets import NO_MODELS_ENDPOINT_PROVIDERS
 from ..base import TextProvider, TextResponse, clean_html_output, remove_think_tags
 from ._diagnostics import ProviderRequestError, SafeStreamLog, diagnostic_call, request_failed, request_finished, request_http_returned, request_started, safe_failure, safe_url, start_gate
@@ -27,7 +35,13 @@ class OpenAITextProvider(TextProvider):
     def _local_server(config: Dict) -> str:
         return normalize_local_server_address((config or {}).get("chat_endpoint") or (config or {}).get("base_url") or "")
 
+    def _is_custom(self, config: Dict) -> bool:
+        key = (config or {}).get("provider_key") or self.name
+        return is_custom_endpoint_provider(key)
+
     def _chat_endpoint(self, config: Dict) -> str:
+        if self._is_custom(config):
+            return custom_openai_chat_endpoint((config or {}).get("base_url", ""))
         if (config or {}).get("provider_key") in {"llama_cpp", "vllm"}:
             return local_chat_endpoint(self._local_server(config))
         if "chat_endpoint" in (config or {}):
@@ -35,6 +49,8 @@ class OpenAITextProvider(TextProvider):
         return legacy_chat_endpoint((config or {}).get("base_url", ""))
 
     def _models_endpoint(self, config: Dict) -> str:
+        if self._is_custom(config):
+            return custom_openai_models_endpoint((config or {}).get("base_url", ""))
         key = (config or {}).get("provider_key") or self.name
         return "" if key in NO_MODELS_ENDPOINT_PROVIDERS else models_endpoint_from_chat(self._chat_endpoint(config))
 
@@ -42,8 +58,16 @@ class OpenAITextProvider(TextProvider):
         url = self._models_endpoint(config)
         if not url:
             raise ValueError("Cannot safely derive Models from this Chat Endpoint; enter the model manually.")
+        is_custom = self._is_custom(config)
         try:
-            response = requests.get(url, headers=self._headers(config), timeout=12)
+            get_kwargs = {"headers": self._headers(config), "timeout": 12}
+            if is_custom:
+                get_kwargs["allow_redirects"] = False
+            response = requests.get(url, **get_kwargs)
+            if is_custom:
+                status = getattr(response, "status_code", None)
+                if type(status) is int and 300 <= status < 400:
+                    raise ValueError("HTTP redirects are not allowed for Custom Endpoints")
             response.raise_for_status()
             data = response.json()
         except Exception as exc:
@@ -68,11 +92,23 @@ class OpenAITextProvider(TextProvider):
         config["_request_id"] = uuid.uuid4().hex
         started, debug = diagnostic_call(request_started, self.name, model, "POST", url, config, body, default=(time.perf_counter(), False))
         log = diagnostic_call(SafeStreamLog, config.get("_request_id", ""), config.get("_log_secrets", ()), started, streaming=stream) if debug else None
+        is_custom = self._is_custom(config)
         response = None
         try:
-            response = requests.post(url, json=body, headers=self._headers(config), stream=stream,
-                                     timeout=(15, 300 if stream else 900))
+            post_kwargs = {
+                "json": body,
+                "headers": self._headers(config),
+                "stream": stream,
+                "timeout": (15, 300 if stream else 900),
+            }
+            if is_custom:
+                post_kwargs["allow_redirects"] = False
+            response = requests.post(url, **post_kwargs)
             elapsed = diagnostic_call(request_http_returned, started, response, debug, config.get("_request_id", "N/A"), default=time.perf_counter() - started)
+            if is_custom:
+                status = getattr(response, "status_code", None)
+                if type(status) is int and 300 <= status < 400:
+                    raise ValueError("HTTP redirects are not allowed for Custom Endpoints")
             response.raise_for_status()
             if stream and hasattr(response, "iter_content"):
                 result = parse_sse(response.iter_content(chunk_size=1), str((config or {}).get("_request_id", "")), log.feed if log else None, log.event if log else None)

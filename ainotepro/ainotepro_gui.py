@@ -84,6 +84,9 @@ class AiNoteProConfigDialog(QDialog):
             self.generate_button.setVisible(True)
             self.generate_button.setEnabled(True)
             self.restore_llm_button.setVisible(True)
+            apply_caps = getattr(self.tabs["Text"], "_apply_provider_capabilities", None)
+            if callable(apply_caps):
+                apply_caps()
 
     def _restore_default_llm(self):
         if self.tab_widget.currentWidget() is self.tabs["Text"]:

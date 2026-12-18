@@ -29,13 +29,13 @@ def _log_error(value, on_fragment):
 
 
 def _finish(value: Any) -> str:
-    if value in ("stop", "end", "complete", "completed"):
+    if value in ("stop", "end", "complete", "completed", "end_turn", "stop_sequence"):
         return "normal"
     if value in ("length", "max_tokens", "max_token", "output_limit"):
         return "output_limit"
     # Only explicitly abnormal server reasons are terminal ``other``; a new
     # provider-specific value is not evidence of failure.
-    if value in ("content_filter", "safety", "refusal", "error", "cancelled", "tool_calls", "function_call"):
+    if value in ("content_filter", "safety", "refusal", "error", "cancelled", "tool_calls", "function_call", "tool_use"):
         return "other"
     return "unknown"
 
@@ -143,6 +143,140 @@ def parse_sse(chunks: Iterable[Any], request_id: str = "", on_fragment=None, on_
             if raw_reason is not None:
                 finish_reason = raw_reason if isinstance(raw_reason, str) else None
                 finish = _finish(raw_reason)
+
+    try:
+        for line in _iter_lines(chunks, decoder, remainder):
+            line = line[:-1] if line.endswith("\r") else line
+            if not line:
+                consume()
+                if done:
+                    return TextResponse("".join(content), True, finish, usage, request_id, "".join(reasoning), finish_reason)
+            elif line.startswith(":"):
+                continue
+            else:
+                name, sep, value = line.partition(":")
+                if sep and value.startswith(" "):
+                    value = value[1:]
+                if name == "data":
+                    data_lines.append(value)
+                elif name == "event":
+                    event_type = value
+        if remainder or data_lines:
+            raise ValueError("Incomplete SSE event")
+    except UnicodeDecodeError:
+        raise ValueError("Invalid streaming UTF-8") from None
+    return TextResponse("".join(content), done, finish, usage, request_id, "".join(reasoning), finish_reason)
+
+
+def parse_anthropic_sse(chunks: Iterable[Any], request_id: str = "", on_fragment=None, on_event=None) -> TextResponse:
+    """Decode Anthropic Messages SSE; message_stop is the sole completion marker."""
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    remainder: list[str] = []
+    data_lines: list[str] = []
+    event_type = ""
+    content: list[str] = []
+    reasoning: list[str] = []
+    usage = None
+    finish = "unknown"
+    finish_reason = None
+    done = False
+
+    def consume() -> None:
+        nonlocal usage, finish, finish_reason, done, event_type
+        if not data_lines:
+            if event_type == "error":
+                raise ValueError("SSE service error")
+            event_type = ""
+            return
+        data = "\n".join(data_lines)
+        data_lines.clear()
+        event = event_type
+        event_type = ""
+        if on_event:
+            on_event()
+        if event == "error":
+            try:
+                error = json.loads(data)
+            except (TypeError, ValueError):
+                error = data
+            _log_error(error, on_fragment)
+            raise StreamServiceError(error)
+        try:
+            obj = json.loads(data)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid SSE event") from None
+        if not isinstance(obj, dict):
+            raise ValueError("Invalid SSE event")
+        if obj.get("type") == "error" or ("error" in obj and obj["error"] is not None):
+            err = obj.get("error", obj)
+            _log_error(err, on_fragment)
+            raise StreamServiceError(err)
+
+        kind = event or str(obj.get("type") or "")
+        if kind == "ping":
+            return
+        if kind == "message_start":
+            msg = obj.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                usage = dict(msg["usage"])
+            return
+        if kind == "content_block_start":
+            block = obj.get("content_block")
+            if isinstance(block, dict):
+                if block.get("type") == "text":
+                    text = block.get("text")
+                    if text is not None and not isinstance(text, str):
+                        raise ValueError("Invalid Anthropic SSE text block")
+                    if isinstance(text, str) and text:
+                        content.append(text)
+                        if on_fragment:
+                            on_fragment("answer", text)
+                elif block.get("type") == "thinking":
+                    thinking = block.get("thinking")
+                    if thinking is not None and not isinstance(thinking, str):
+                        raise ValueError("Invalid Anthropic SSE thinking block")
+                    if isinstance(thinking, str) and thinking:
+                        reasoning.append(thinking)
+                        if on_fragment:
+                            on_fragment("reasoning", thinking)
+            return
+        if kind == "content_block_delta":
+            delta = obj.get("delta")
+            if delta is not None and not isinstance(delta, dict):
+                raise ValueError("Invalid Anthropic SSE delta")
+            delta = delta or {}
+            delta_type = delta.get("type")
+            if delta_type == "text_delta":
+                text = delta.get("text")
+                if text is not None and not isinstance(text, str):
+                    raise ValueError("Invalid Anthropic SSE text fragment")
+                if isinstance(text, str):
+                    content.append(text)
+                    if on_fragment:
+                        on_fragment("answer", text)
+            elif delta_type == "thinking_delta":
+                thinking = delta.get("thinking")
+                if thinking is not None and not isinstance(thinking, str):
+                    raise ValueError("Invalid Anthropic SSE thinking fragment")
+                if isinstance(thinking, str):
+                    reasoning.append(thinking)
+                    if on_fragment:
+                        on_fragment("reasoning", thinking)
+            return
+        if kind == "message_delta":
+            delta = obj.get("delta")
+            if delta is not None and not isinstance(delta, dict):
+                raise ValueError("Invalid Anthropic SSE message_delta")
+            if isinstance(delta, dict) and "stop_reason" in delta:
+                raw_reason = delta.get("stop_reason")
+                if raw_reason is not None:
+                    finish_reason = raw_reason if isinstance(raw_reason, str) else None
+                    finish = _finish(raw_reason)
+            if isinstance(obj.get("usage"), dict):
+                usage = dict(obj["usage"]) if usage is None else {**usage, **obj["usage"]}
+            return
+        if kind == "message_stop":
+            done = True
 
     try:
         for line in _iter_lines(chunks, decoder, remainder):

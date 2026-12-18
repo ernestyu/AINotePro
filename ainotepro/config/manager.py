@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
 import stat
 import tempfile
 import threading
+import uuid
 from dataclasses import dataclass
 import hashlib
 import copy
@@ -29,15 +31,128 @@ from ..core.prompt_bundle import (
 )
 from ..services.github_prompts import validate_settings
 from ..provider_presets import PROVIDER_PRESETS, default_provider_config
-from ..core.endpoint_urls import normalize_local_server_address, legacy_chat_endpoint
+from ..core.endpoint_urls import (
+    CUSTOM_API_FORMATS,
+    MAX_CUSTOM_BASE_URL_LEN,
+    custom_endpoint_id_from_provider,
+    custom_endpoint_provider_key,
+    is_custom_endpoint_provider,
+    legacy_chat_endpoint,
+    normalize_custom_base_url,
+    normalize_local_server_address,
+    validate_custom_base_url,
+)
 
 _CONFIG_LOCK = threading.RLock()
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 ADDON_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 USER_FILES_DIR = os.path.join(ADDON_ROOT, "user_files")
 LEGACY_USER_DATA_DIR = os.path.join(ADDON_ROOT, "user_data")
 CONFIG_FILE = os.path.join(USER_FILES_DIR, "user_config.json")
+CUSTOM_ENDPOINT_ID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+)
+MANAGE_CUSTOM_ENDPOINTS_KEY = "__manage_custom_endpoints__"
+MAX_CONFIG_BYTES = 2 * 1024 * 1024
+MAX_CUSTOM_ENDPOINT_NAME_LEN = 100
+MAX_CUSTOM_API_KEY_LEN = 4096
+MAX_CUSTOM_MODEL_LEN = 256
+_VALID_REASONING_MODES = frozenset({"off", "low", "medium", "high", "default"})
+
+
+def validate_custom_endpoint_record(
+    record: Dict[str, Any], *, normalize_url: bool = True
+) -> Dict[str, Any]:
+    """Validate and canonicalize one Custom Endpoint configuration record."""
+    if not isinstance(record, dict):
+        raise ValueError("Custom Endpoint configuration must be an object")
+    raw_name = record.get("name")
+    if not isinstance(raw_name, str):
+        raise ValueError("Endpoint Name is required")
+    name = raw_name.strip()
+    if (
+        not name
+        or len(name) > MAX_CUSTOM_ENDPOINT_NAME_LEN
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+    ):
+        raise ValueError(
+            f"Endpoint Name must be 1-{MAX_CUSTOM_ENDPOINT_NAME_LEN} single-line characters"
+        )
+
+    api_format = record.get("api_format")
+    if api_format not in CUSTOM_API_FORMATS:
+        raise ValueError("API format must be OpenAI-compatible or Anthropic-compatible")
+
+    if normalize_url:
+        base_url = normalize_custom_base_url(record.get("base_url"), api_format)
+    else:
+        scheme, authority, path = validate_custom_base_url(record.get("base_url"))
+        base_url = urlunsplit((scheme, authority, path, "", ""))
+    if len(base_url) > MAX_CUSTOM_BASE_URL_LEN:
+        raise ValueError(f"Base URL must be at most {MAX_CUSTOM_BASE_URL_LEN} characters")
+
+    raw_key = record.get("api_key", "")
+    if not isinstance(raw_key, str):
+        raise ValueError("API Key must be text")
+    api_key = raw_key.strip()
+    if (
+        len(api_key) > MAX_CUSTOM_API_KEY_LEN
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key)
+    ):
+        raise ValueError(
+            f"API Key must be single-line text of at most {MAX_CUSTOM_API_KEY_LEN} characters"
+        )
+
+    raw_model = record.get("model")
+    if not isinstance(raw_model, str):
+        raise ValueError("Selected Model is required")
+    model = raw_model.strip()
+    if (
+        not model
+        or len(model) > MAX_CUSTOM_MODEL_LEN
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in model)
+    ):
+        raise ValueError(
+            f"Selected Model must be 1-{MAX_CUSTOM_MODEL_LEN} single-line characters"
+        )
+
+    raw_temp = record.get("temperature", 0.5)
+    if type(raw_temp) is bool:
+        raise ValueError("Temperature must be a finite number")
+    try:
+        temperature = float(raw_temp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Temperature must be a finite number") from exc
+    if not math.isfinite(temperature):
+        raise ValueError("Temperature must be a finite number")
+    temperature = max(0.0, min(temperature, 2.0))
+
+    raw_reasoning = record.get("reasoning_by_model", {})
+    if raw_reasoning is None:
+        raw_reasoning = {}
+    if not isinstance(raw_reasoning, dict):
+        raise ValueError("reasoning_by_model must be an object")
+    reasoning_by_model: Dict[str, str] = {}
+    for m_name, mode in raw_reasoning.items():
+        if (
+            not isinstance(m_name, str)
+            or not m_name.strip()
+            or len(m_name) > MAX_CUSTOM_MODEL_LEN
+            or mode not in _VALID_REASONING_MODES
+        ):
+            raise ValueError("Invalid reasoning_by_model entry")
+        reasoning_by_model[m_name] = mode
+
+    return {
+        "name": name,
+        "api_format": api_format,
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": model,
+        "temperature": temperature,
+        "reasoning_by_model": reasoning_by_model,
+    }
 
 
 def _copy_missing_tree(src: str, dst: str) -> None:
@@ -108,6 +223,7 @@ def _get_default_config() -> Dict[str, Any]:
             "field_mode": "easy",
             "advanced_batch_size": 1,
             "schema_models": {},
+            "custom_endpoints": {},
         },
         "audio": {
             "provider": "edge_tts",
@@ -170,11 +286,14 @@ class ConfigManager:
 
     @staticmethod
     def _atomic_write(data):
+        encoded = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        if len(encoded) > MAX_CONFIG_BYTES:
+            raise ValueError("AINotePro configuration exceeds 2 MiB safety limit")
         os.makedirs(USER_FILES_DIR, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".ainotepro-", suffix=".json", dir=USER_FILES_DIR)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(data, stream, ensure_ascii=False, indent=2)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(encoded)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp, CONFIG_FILE)
@@ -350,6 +469,19 @@ class ConfigManager:
                 if invalidated:
                     text["schema_generation"] = int(text.get("schema_generation", 0)) + 1
                     needs_write = True
+                if isinstance(text, dict):
+                    active_provider = text.get("provider")
+                    if is_custom_endpoint_provider(active_provider):
+                        eid = custom_endpoint_id_from_provider(active_provider)
+                        endpoints = text.get("custom_endpoints")
+                        if (
+                            not eid
+                            or not CUSTOM_ENDPOINT_ID_RE.fullmatch(eid)
+                            or not isinstance(endpoints, dict)
+                            or not isinstance(endpoints.get(eid), dict)
+                        ):
+                            text["provider"] = "openai"
+                            needs_write = True
                 audio = raw.get("audio", {})
                 if not isinstance(audio, dict):
                     raise ValueError("Invalid Audio configuration; original file retained")
@@ -375,6 +507,8 @@ class ConfigManager:
                     self._atomic_write(raw)
             merged = _deep_merge_dicts(_get_default_config(), copy.deepcopy(raw))
             merged["audio"] = copy.deepcopy(raw["audio"])
+            if isinstance(raw.get("text"), dict) and isinstance(raw["text"].get("custom_endpoints"), dict):
+                merged["text"]["custom_endpoints"] = copy.deepcopy(raw["text"]["custom_endpoints"])
             self._raw_config = copy.deepcopy(raw)
             return merged
 
@@ -391,6 +525,21 @@ class ConfigManager:
             return value
         return copy.deepcopy(value)
 
+    @staticmethod
+    def _raw_provider_entry(raw, service_type, provider_name):
+        raw_service = raw.get(service_type, {})
+        if not isinstance(raw_service, dict):
+            return None
+        if service_type == "text" and is_custom_endpoint_provider(provider_name):
+            eid = custom_endpoint_id_from_provider(provider_name)
+            endpoints = raw_service.get("custom_endpoints")
+            if not eid or not isinstance(endpoints, dict):
+                return None
+            entry = endpoints.get(eid)
+            return entry if isinstance(entry, dict) else None
+        entry = raw_service.get(provider_name)
+        return entry if isinstance(entry, dict) else None
+
     def get_provider_config(self, service_type, provider_name, *, latest=False):
         # An existing provider object is legacy when it has no explicit
         # endpoint.  Do not let the in-memory defaults turn displayed URLs into
@@ -402,6 +551,19 @@ class ConfigManager:
                 raise ValueError("Configuration file disappeared")
         else:
             raw = self._raw_config
+        if service_type == "text" and is_custom_endpoint_provider(provider_name):
+            raw_value = self._raw_provider_entry(raw, service_type, provider_name)
+            if not isinstance(raw_value, dict):
+                return {}
+            result = copy.deepcopy(raw_value)
+            result.setdefault("temperature", 0.5)
+            if not isinstance(result.get("reasoning_by_model"), dict):
+                result["reasoning_by_model"] = {}
+            result["provider_key"] = str(provider_name)
+            result["endpoint_id"] = custom_endpoint_id_from_provider(provider_name)
+            result["is_custom_endpoint"] = True
+            result["debug_logging"] = bool(raw.get("text", {}).get("debug_logging", False))
+            return result
         raw_service = raw.get(service_type, {})
         raw_value = raw_service.get(provider_name) if isinstance(raw_service, dict) else None
         if isinstance(raw_value, dict):
@@ -420,8 +582,15 @@ class ConfigManager:
 
     def set_active_provider(self, service_type, provider_name):
         """Persist a selection without rewriting that provider's settings."""
+        if provider_name == MANAGE_CUSTOM_ENDPOINTS_KEY:
+            raise ValueError("Management entry cannot be selected as an active provider")
+
         def update(raw):
+            if service_type == "text" and is_custom_endpoint_provider(provider_name):
+                if self._raw_provider_entry(raw, service_type, provider_name) is None:
+                    raise ValueError("Custom endpoint not found")
             raw.setdefault(service_type, {})["provider"] = provider_name
+
         self._replace_raw(update)
 
     def _replace_raw(self, mutator, expected_revision=None, expected_audio_revision=None):
@@ -448,6 +617,8 @@ class ConfigManager:
             self._atomic_write(updated)
             self.config = _deep_merge_dicts(_get_default_config(), copy.deepcopy(updated))
             self.config["audio"] = copy.deepcopy(updated["audio"])
+            if isinstance(updated.get("text"), dict) and isinstance(updated["text"].get("custom_endpoints"), dict):
+                self.config["text"]["custom_endpoints"] = copy.deepcopy(updated["text"]["custom_endpoints"])
             self._baseline = copy.deepcopy(self.config)
             self._raw_config = copy.deepcopy(updated)
             return self._revision()
@@ -486,10 +657,36 @@ class ConfigManager:
         return self._audio_digest(audio)
 
     def set_provider_config(self, service_type, provider_name, provider_cfg):
+        if provider_name == MANAGE_CUSTOM_ENDPOINTS_KEY:
+            raise ValueError("Management entry cannot be persisted as a provider")
         changed = False
         def update(raw):
             nonlocal changed
             service = raw.setdefault(service_type, {})
+            if service_type == "text" and is_custom_endpoint_provider(provider_name):
+                eid = custom_endpoint_id_from_provider(provider_name)
+                endpoints = service.setdefault("custom_endpoints", {})
+                if not isinstance(endpoints, dict) or not eid or not isinstance(endpoints.get(eid), dict):
+                    raise ValueError("Custom endpoint not found")
+                existing = endpoints[eid]
+                previous_identity = self._schema_endpoint_identity(provider_name, existing)
+                saved_cfg = copy.deepcopy(provider_cfg)
+                for internal_key in ("debug_logging", "models_endpoint", "provider_key",
+                                     "endpoint_id", "is_custom_endpoint"):
+                    saved_cfg.pop(internal_key, None)
+                merged = copy.deepcopy(existing)
+                merged.update(saved_cfg)
+                validated = validate_custom_endpoint_record(merged, normalize_url=False)
+                changed = validated != existing or service.get("provider") != provider_name
+                endpoints[eid] = validated
+                if previous_identity != self._schema_endpoint_identity(provider_name, validated):
+                    service["schema_generation"] = int(service.get("schema_generation", 0)) + 1
+                    for value in service.setdefault("schema_models", {}).values():
+                        if isinstance(value, dict) and value.get("provider") == provider_name:
+                            value["enabled"] = False
+                            value["verified"] = False
+                service["provider"] = provider_name
+                return
             existing = service.setdefault(provider_name, {})
             previous_identity = self._schema_endpoint_identity(provider_name, existing)
             saved_cfg = copy.deepcopy(provider_cfg)
@@ -518,6 +715,15 @@ class ConfigManager:
     @staticmethod
     def _schema_endpoint_identity(provider_name, cfg):
         cfg = cfg or {}
+        if is_custom_endpoint_provider(str(provider_name or "")):
+            api_format = str(cfg.get("api_format") or "").strip()
+            raw_url = str(cfg.get("base_url") or "").strip()
+            try:
+                scheme, authority, path = validate_custom_base_url(raw_url)
+                canonical = urlunsplit((scheme, authority, path, "", ""))
+            except ValueError:
+                canonical = raw_url
+            return hashlib.sha256(f"{api_format}\0{canonical}".encode("utf-8")).hexdigest()
         # Ollama routes through base_url even if a legacy chat_endpoint is
         # still present in the persisted provider configuration.
         raw = str((cfg.get("base_url") if provider_name == "ollama" else
@@ -597,7 +803,9 @@ class ConfigManager:
             text = raw.setdefault("text", {})
             if int(text.get("schema_generation", 0)) != expected_generation:
                 raise RuntimeError("Schema capability check is stale")
-            current = text.get(provider_name, {})
+            current = self._raw_provider_entry(raw, "text", provider_name) or {}
+            if is_custom_endpoint_provider(provider_name) and not current:
+                raise RuntimeError("Schema capability check is stale")
             if self._schema_endpoint_identity(provider_name, current) != expected_identity:
                 raise RuntimeError("Schema capability check is stale")
             key = hashlib.sha256((str(provider_name) + "\0" + expected_identity + "\0" + str(model)).encode()).hexdigest()
@@ -657,6 +865,118 @@ class ConfigManager:
             text["provider"] = provider_name
 
         self._replace_raw(update)
+
+    def list_custom_endpoints(self, *, latest: bool = False) -> Dict[str, Dict[str, Any]]:
+        """Return saved Custom Endpoints keyed by stable UUIDv4 ID."""
+        if latest:
+            with _CONFIG_LOCK:
+                raw = self._read_raw()
+            if raw is None:
+                raise ValueError("Configuration file disappeared")
+        else:
+            raw = self._raw_config
+        text = raw.get("text", {}) if isinstance(raw, dict) else {}
+        endpoints = text.get("custom_endpoints", {}) if isinstance(text, dict) else {}
+        if not isinstance(endpoints, dict):
+            return {}
+        return {
+            str(eid): copy.deepcopy(entry)
+            for eid, entry in endpoints.items()
+            if isinstance(eid, str) and isinstance(entry, dict)
+        }
+
+    def get_custom_endpoint(self, endpoint_id: str, *, latest: bool = False) -> Optional[Dict[str, Any]]:
+        """Return one saved Custom Endpoint by ID, or None if missing."""
+        if not isinstance(endpoint_id, str) or not endpoint_id:
+            return None
+        return self.list_custom_endpoints(latest=latest).get(endpoint_id)
+
+    def save_custom_endpoint(
+        self,
+        endpoint_data: Dict[str, Any],
+        *,
+        endpoint_id: Optional[str] = None,
+        normalize_url: bool = True,
+    ) -> tuple[str, Dict[str, Any]]:
+        """Create or update a Custom Endpoint, enforcing NFC/case name uniqueness."""
+        if endpoint_id is not None and (
+            not isinstance(endpoint_id, str) or not CUSTOM_ENDPOINT_ID_RE.fullmatch(endpoint_id)
+        ):
+            raise ValueError("Invalid Custom Endpoint ID")
+        target_id = endpoint_id or str(uuid.uuid4())
+        saved_record: Dict[str, Any] = {}
+
+        def update(raw):
+            nonlocal saved_record
+            text = raw.setdefault("text", {})
+            endpoints = text.setdefault("custom_endpoints", {})
+            if not isinstance(endpoints, dict):
+                raise ValueError("Invalid Custom Endpoints configuration")
+            if endpoint_id is not None:
+                if endpoint_id not in endpoints or not isinstance(endpoints[endpoint_id], dict):
+                    raise ValueError("Custom Endpoint no longer exists")
+                existing = endpoints[endpoint_id]
+            else:
+                existing = {}
+
+            candidate = copy.deepcopy(endpoint_data) if isinstance(endpoint_data, dict) else {}
+            if existing:
+                candidate.setdefault("temperature", existing.get("temperature", 0.5))
+                if "reasoning_by_model" not in candidate:
+                    candidate["reasoning_by_model"] = copy.deepcopy(
+                        existing.get("reasoning_by_model", {})
+                    )
+            clean = validate_custom_endpoint_record(candidate, normalize_url=normalize_url)
+            target_name_key = profile_name_key(clean["name"])
+            for other_id, other_entry in endpoints.items():
+                if other_id == target_id or not isinstance(other_entry, dict):
+                    continue
+                other_name = other_entry.get("name", "")
+                if isinstance(other_name, str) and profile_name_key(other_name) == target_name_key:
+                    raise ValueError("A Custom Endpoint with this name already exists")
+
+            provider_key = custom_endpoint_provider_key(target_id)
+            if existing:
+                prev_identity = self._schema_endpoint_identity(provider_key, existing)
+                new_identity = self._schema_endpoint_identity(provider_key, clean)
+                if prev_identity != new_identity:
+                    text["schema_generation"] = int(text.get("schema_generation", 0)) + 1
+                    for value in text.setdefault("schema_models", {}).values():
+                        if isinstance(value, dict) and value.get("provider") == provider_key:
+                            value["enabled"] = False
+                            value["verified"] = False
+
+            endpoints[target_id] = copy.deepcopy(clean)
+            saved_record = copy.deepcopy(clean)
+
+        self._replace_raw(update)
+        return target_id, saved_record
+
+    def delete_custom_endpoint(self, endpoint_id: str) -> bool:
+        """Delete one Custom Endpoint; reset active provider to openai if needed."""
+        if not isinstance(endpoint_id, str) or not CUSTOM_ENDPOINT_ID_RE.fullmatch(endpoint_id):
+            raise ValueError("Invalid Custom Endpoint ID")
+        fell_back = False
+
+        def update(raw):
+            nonlocal fell_back
+            text = raw.setdefault("text", {})
+            endpoints = text.get("custom_endpoints")
+            if not isinstance(endpoints, dict) or endpoint_id not in endpoints:
+                raise ValueError("Custom Endpoint no longer exists")
+            endpoints.pop(endpoint_id)
+            provider_key = custom_endpoint_provider_key(endpoint_id)
+            for value in text.setdefault("schema_models", {}).values():
+                if isinstance(value, dict) and value.get("provider") == provider_key:
+                    value["enabled"] = False
+                    value["verified"] = False
+            text["schema_generation"] = int(text.get("schema_generation", 0)) + 1
+            if text.get("provider") == provider_key:
+                text["provider"] = "openai"
+                fell_back = True
+
+        self._replace_raw(update)
+        return fell_back
 
     def prompt_snapshot(self, mode):
         """Migrate the legacy mirror once, then return the authoritative mapping and CAS token."""

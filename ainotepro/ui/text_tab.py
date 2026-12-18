@@ -19,14 +19,27 @@ from aqt.qt import (
 )
 from aqt.utils import showInfo, showWarning
 
-from ..config.manager import ConfigManager, CONFIG_FILE, USER_FILES_DIR, migrate_legacy_user_data
+from ..config.manager import (
+    ConfigManager,
+    CONFIG_FILE,
+    MANAGE_CUSTOM_ENDPOINTS_KEY,
+    USER_FILES_DIR,
+    migrate_legacy_user_data,
+)
 from ..services.provider_factory import create_provider
 from ..services.text._diagnostics import ProviderRequestError, diagnostic_call
 from ..services.base import clean_html_output, remove_think_tags
 from ..provider_presets import PROVIDER_PRESETS, NO_MODELS_ENDPOINT_PROVIDERS
 from ..core.endpoint_urls import (
-    legacy_chat_endpoint, local_chat_endpoint, models_endpoint_from_chat,
+    ANTHROPIC_COMPATIBLE_FORMAT,
+    custom_endpoint_id_from_provider,
+    custom_endpoint_provider_key,
+    is_custom_endpoint_provider,
+    legacy_chat_endpoint,
+    local_chat_endpoint,
+    models_endpoint_from_chat,
     normalize_local_server_address,
+    validate_custom_base_url,
 )
 from ..core.utils import update_field_content
 from ..core.batch_note_types import validate_batch_note_types
@@ -40,6 +53,7 @@ from ..services.github_settings_transaction import (
     apply_github_settings, GitHubSettingsTransactionError,
 )
 from .github_prompt_dialog import GitHubPromptSettingsDialog
+from .custom_endpoints_dialog import CustomEndpointsDialog
 from .website_link import website_link
 from ..core.advanced_text import (
     AdvancedRequest, compile_prompt, default_prompt, parse_response,
@@ -779,24 +793,8 @@ class TextTab(QWidget):
         # Row 0: Provider + complete chat endpoint (or Ollama server address).
         grid.addWidget(QLabel("<b>Provider:</b>"), 0, 0)
         self.service_combo = QComboBox()
-        for group, group_label in (("cloud", "Cloud"), ("local", "Local")):
-            if self.service_combo.count():
-                self.service_combo.insertSeparator(self.service_combo.count())
-            header_index = self.service_combo.count()
-            self.service_combo.addItem(group_label, "")
-            header = self.service_combo.model().item(header_index)
-            if header is not None: header.setEnabled(False)
-            for key, (label, preset_group, *_rest) in sorted(
-                PROVIDER_PRESETS.items(), key=lambda item: item[1][0].casefold()
-            ):
-                if preset_group == group:
-                    self.service_combo.addItem(label, key)
-        saved_provider = self.cfg.get_text_setting("provider", "openai")
-        saved_idx = self.service_combo.findData(str(saved_provider))
-        if saved_idx < 0:
-            saved_idx = self.service_combo.findData("openai")
-        if saved_idx >= 0:
-            self.service_combo.setCurrentIndex(saved_idx)
+        saved_provider = str(self.cfg.get_text_setting("provider", "openai") or "openai")
+        self._populate_service_combo(preferred_provider=saved_provider)
         self.service_combo.currentIndexChanged.connect(self._populate_provider_cfg)
         grid.addWidget(self.service_combo, 0, 1)
         self.endpoint_label = QLabel("<b>Chat Endpoint:</b>")
@@ -1969,6 +1967,54 @@ class TextTab(QWidget):
             return
         self._finish_github_library_replace(replaced)
 
+    def _populate_service_combo(self, preferred_provider: Optional[str] = None) -> None:
+        self._provider_switching = True
+        try:
+            self.service_combo.clear()
+            for group, group_label in (("cloud", "Cloud"), ("local", "Local")):
+                if self.service_combo.count():
+                    self.service_combo.insertSeparator(self.service_combo.count())
+                header_index = self.service_combo.count()
+                self.service_combo.addItem(group_label, "")
+                header = self.service_combo.model().item(header_index)
+                if header is not None:
+                    header.setEnabled(False)
+                for key, (label, preset_group, *_rest) in sorted(
+                    PROVIDER_PRESETS.items(), key=lambda item: item[1][0].casefold()
+                ):
+                    if preset_group == group:
+                        self.service_combo.addItem(label, key)
+
+            self.service_combo.insertSeparator(self.service_combo.count())
+            custom_header_idx = self.service_combo.count()
+            self.service_combo.addItem("Custom", "")
+            custom_header = self.service_combo.model().item(custom_header_idx)
+            if custom_header is not None:
+                custom_header.setEnabled(False)
+
+            try:
+                endpoints = self.cfg.list_custom_endpoints(latest=True)
+            except Exception:
+                endpoints = self.cfg.list_custom_endpoints(latest=False)
+            for eid, entry in sorted(
+                endpoints.items(),
+                key=lambda item: (str(item[1].get("name", "")).casefold(), item[0]),
+            ):
+                label = f"Custom · {entry.get('name', '')}"
+                self.service_combo.addItem(label, custom_endpoint_provider_key(eid))
+            self.service_combo.addItem("Custom Endpoint…", MANAGE_CUSTOM_ENDPOINTS_KEY)
+
+            target = str(preferred_provider or "openai")
+            if target == MANAGE_CUSTOM_ENDPOINTS_KEY:
+                target = "openai"
+            idx = self.service_combo.findData(target)
+            if idx < 0:
+                idx = self.service_combo.findData("openai")
+            if idx >= 0:
+                self.service_combo.setCurrentIndex(idx)
+        finally:
+            self._provider_switching = False
+
     # Provider config
     def _service_map(self) -> str:
         value = self.service_combo.currentData()
@@ -1982,12 +2028,30 @@ class TextTab(QWidget):
 
     def _form_provider_config(self, provider_key: Optional[str] = None) -> Dict[str, Any]:
         model = self.model_combo.currentText().strip()
+        key = provider_key if provider_key is not None else self._service_map()
+        if isinstance(key, str) and key.startswith("custom_endpoint:"):
+            saved = self.cfg.get_provider_config("text", key)
+            api_format = str(saved.get("api_format", ""))
+            if model and api_format != "anthropic_compatible":
+                self._reasoning_by_model[model] = self.reasoning_combo.currentData() or "default"
+            endpoint_id = key[len("custom_endpoint:"):] or None
+            return {
+                "name": str(saved.get("name", "")),
+                "api_format": api_format,
+                "base_url": str(saved.get("base_url", "")),
+                "api_key": str(saved.get("api_key", "")),
+                "model": model or str(saved.get("model", "")),
+                "temperature": self._temperature_value(),
+                "reasoning_by_model": dict(self._reasoning_by_model),
+                "provider_key": key,
+                "endpoint_id": endpoint_id,
+                "is_custom_endpoint": True,
+            }
         if model:
             self._reasoning_by_model[model] = self.reasoning_combo.currentData() or "default"
         # During a combo change the widget already exposes the new ID while
         # its editors still hold the previous provider's values.  Callers that
         # save or compare that previous form must pass its stable ID.
-        key = provider_key if provider_key is not None else self._service_map()
         displayed_chat = self.base_url_edit.text().strip()
         config = {
             # Keep historical routing unless the user actually changed the
@@ -2024,11 +2088,21 @@ class TextTab(QWidget):
 
     def _save_current_provider_config(self, provider_key: Optional[str] = None) -> bool:
         pv = provider_key or self._active_provider or self._service_map()
-        if not pv:
+        if not pv or pv == "__manage_custom_endpoints__":
             return True
         try:
-            config = self._form_provider_config(provider_key=pv)
-            config.pop("provider_key", None)
+            if isinstance(pv, str) and pv.startswith("custom_endpoint:"):
+                if not self.cfg.get_provider_config("text", pv):
+                    return True
+                form_cfg = self._form_provider_config(provider_key=pv)
+                config = {
+                    "model": form_cfg.get("model", ""),
+                    "temperature": form_cfg.get("temperature", 0.5),
+                    "reasoning_by_model": form_cfg.get("reasoning_by_model", {}),
+                }
+            else:
+                config = self._form_provider_config(provider_key=pv)
+                config.pop("provider_key", None)
             if self.cfg.set_provider_config("text", pv, config):
                 diagnostic_call(print, f"[AINotePro] Saved settings for Text/{pv}")
             return True
@@ -2137,7 +2211,7 @@ class TextTab(QWidget):
         schema = {"type": "object", "properties": {"value": {"type": "string", "enum": [token]}}, "required": ["value"], "additionalProperties": False}
         def check():
             try:
-                response = create_provider("text", provider_key, {}).generate_response('Return {"value":"hello"}.', {**cfg, "json_schema": schema, "_request_gate": probe_gate})
+                response = create_provider("text", provider_key, dict(cfg)).generate_response('Return {"value":"hello"}.', {**cfg, "json_schema": schema, "_request_gate": probe_gate})
             except ProviderRequestError as exc:
                 return exc.category
             except Exception:
@@ -2205,6 +2279,29 @@ class TextTab(QWidget):
             self._set_provider_controls_busy(False)
             showWarning("The JSON Schema check could not start; it remains Off.")
 
+    def _open_custom_endpoints_dialog(self, previous_provider: Optional[str]) -> None:
+        if previous_provider and previous_provider != MANAGE_CUSTOM_ENDPOINTS_KEY:
+            if not is_custom_endpoint_provider(previous_provider) or self.cfg.get_provider_config("text", previous_provider):
+                self._save_current_provider_config(provider_key=previous_provider)
+        active_eid = custom_endpoint_id_from_provider(previous_provider)
+        dialog = CustomEndpointsDialog(self.cfg, active_endpoint_id=active_eid, parent=self)
+        dialog.exec()
+
+        target = "openai"
+        if dialog.saved_endpoint_id and self.cfg.get_custom_endpoint(dialog.saved_endpoint_id, latest=True):
+            target = custom_endpoint_provider_key(dialog.saved_endpoint_id)
+        elif previous_provider and previous_provider != MANAGE_CUSTOM_ENDPOINTS_KEY:
+            if not is_custom_endpoint_provider(previous_provider):
+                target = previous_provider
+            else:
+                prev_eid = custom_endpoint_id_from_provider(previous_provider)
+                if prev_eid and self.cfg.get_custom_endpoint(prev_eid, latest=True):
+                    target = previous_provider
+
+        self._active_provider = None
+        self._populate_service_combo(preferred_provider=target)
+        self._populate_provider_cfg()
+
     def _populate_provider_cfg(self, *_):
         if self._provider_switching:
             return
@@ -2218,6 +2315,9 @@ class TextTab(QWidget):
             if was_schema_active:
                 self._set_provider_controls_busy(False)
             self._invalidate_provider_action()
+        if pv == MANAGE_CUSTOM_ENDPOINTS_KEY:
+            self._open_custom_endpoints_dialog(previous)
+            return
         if not pv:
             showWarning("The selected provider no longer exists.")
             return
@@ -2227,39 +2327,92 @@ class TextTab(QWidget):
                 return
         self._loading_provider = True
         try:
-            cfg = self.cfg.get_provider_config("text", pv)
-            self._legacy_base_url = str(cfg.get("base_url", ""))
-            self._stored_chat_endpoint = str(cfg.get("chat_endpoint", ""))
-            if pv in {"llama_cpp", "vllm", "ollama"}:
-                shown_chat = self._local_server_address(self._stored_chat_endpoint or self._legacy_base_url)
+            if is_custom_endpoint_provider(pv):
+                cfg = self.cfg.get_provider_config("text", pv, latest=True)
+                if not cfg:
+                    self._loading_provider = False
+                    self._active_provider = None
+                    self._populate_service_combo(preferred_provider="openai")
+                    self._populate_provider_cfg()
+                    return
+                self._legacy_base_url = str(cfg.get("base_url", ""))
+                self._stored_chat_endpoint = ""
+                self._shown_chat_endpoint = self._legacy_base_url
+                self.endpoint_label.setText("<b>Base URL:</b>")
+                self.base_url_edit.setText(self._legacy_base_url)
+                self.base_url_edit.setPlaceholderText("https://api.example.com")
+                self.base_url_edit.setReadOnly(True)
+                self.api_key_edit.setText(cfg.get("api_key", ""))
+                self.api_key_edit.setReadOnly(True)
+                self.model_combo.setEditable(False)
+                self.model_combo.clear()
+                saved_model = str(cfg.get("model", ""))
+                if saved_model:
+                    self.model_combo.addItem(saved_model)
+                    self.model_combo.setCurrentIndex(0)
+                temp = cfg.get("temperature", 0.5)
+                try:
+                    temp = float(temp)
+                except Exception:
+                    temp = 0.5
+                self.temperature_edit.setText(f"{temp:.2f}")
+                stored = cfg.get("reasoning_by_model", {})
+                self._reasoning_by_model = dict(stored) if isinstance(stored, dict) else {}
+                self._active_model = saved_model.strip()
+                if cfg.get("api_format") == ANTHROPIC_COMPATIBLE_FORMAT:
+                    self.reasoning_combo.setCurrentIndex(self.reasoning_combo.findData("default"))
+                else:
+                    mode = self._reasoning_by_model.get(self._active_model, "default")
+                    index = self.reasoning_combo.findData(mode)
+                    self.reasoning_combo.setCurrentIndex(index if index >= 0 else self.reasoning_combo.findData("default"))
+                schema_cfg = self._form_provider_config(pv)
+                state, _key = self.cfg.schema_model_state(pv, schema_cfg, self._active_model)
+                self.json_schema_checkbox.blockSignals(True)
+                self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
+                self.json_schema_checkbox.blockSignals(False)
+                self._apply_provider_capabilities(pv)
+                self._active_provider = pv
             else:
-                shown_chat = self._stored_chat_endpoint or self._legacy_chat_endpoint(self._legacy_base_url)
-            self._shown_chat_endpoint = shown_chat
-            self.base_url_edit.setText(shown_chat)
-            local = pv in {"llama_cpp", "vllm", "ollama"}
-            self.endpoint_label.setText("<b>Server Address:</b>" if local else "<b>Chat Endpoint:</b>")
-            self.base_url_edit.setPlaceholderText("http://server:port" if local else "https://api.example.com/v1/chat/completions")
-            self.api_key_edit.setText(cfg.get("api_key", ""))
-            self.model_combo.setEditText(cfg.get("model", ""))
-            temp = cfg.get("temperature", 0.5)
-            try:
-                temp = float(temp)
-            except Exception:
-                temp = 0.5
-            self.temperature_edit.setText(f"{temp:.2f}")
-            stored = cfg.get("reasoning_by_model", {})
-            self._reasoning_by_model = dict(stored) if isinstance(stored, dict) else {}
-            self._active_model = self.model_combo.currentText().strip()
-            mode = self._reasoning_by_model.get(self._active_model, "default")
-            index = self.reasoning_combo.findData(mode)
-            self.reasoning_combo.setCurrentIndex(index if index >= 0 else self.reasoning_combo.findData("default"))
-            schema_cfg = self._form_provider_config(pv)
-            state, _key = self.cfg.schema_model_state(pv, schema_cfg, self._active_model)
-            self.json_schema_checkbox.blockSignals(True)
-            self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
-            self.json_schema_checkbox.blockSignals(False)
-            self._apply_provider_capabilities(pv)
-            self._active_provider = pv
+                cfg = self.cfg.get_provider_config("text", pv)
+                self._legacy_base_url = str(cfg.get("base_url", ""))
+                self._stored_chat_endpoint = str(cfg.get("chat_endpoint", ""))
+                if pv in {"llama_cpp", "vllm", "ollama"}:
+                    shown_chat = self._local_server_address(self._stored_chat_endpoint or self._legacy_base_url)
+                else:
+                    shown_chat = self._stored_chat_endpoint or self._legacy_chat_endpoint(self._legacy_base_url)
+                self._shown_chat_endpoint = shown_chat
+                self.base_url_edit.setReadOnly(False)
+                self.base_url_edit.setText(shown_chat)
+                local = pv in {"llama_cpp", "vllm", "ollama"}
+                self.endpoint_label.setText("<b>Server Address:</b>" if local else "<b>Chat Endpoint:</b>")
+                self.base_url_edit.setPlaceholderText("http://server:port" if local else "https://api.example.com/v1/chat/completions")
+                self.api_key_edit.setReadOnly(False)
+                self.api_key_edit.setText(cfg.get("api_key", ""))
+                if not self.model_combo.isEditable():
+                    self.model_combo.setEditable(True)
+                    line_edit = self.model_combo.lineEdit()
+                    if line_edit is not None:
+                        line_edit.editingFinished.connect(self._model_selection_changed)
+                self.model_combo.setEditText(cfg.get("model", ""))
+                temp = cfg.get("temperature", 0.5)
+                try:
+                    temp = float(temp)
+                except Exception:
+                    temp = 0.5
+                self.temperature_edit.setText(f"{temp:.2f}")
+                stored = cfg.get("reasoning_by_model", {})
+                self._reasoning_by_model = dict(stored) if isinstance(stored, dict) else {}
+                self._active_model = self.model_combo.currentText().strip()
+                mode = self._reasoning_by_model.get(self._active_model, "default")
+                index = self.reasoning_combo.findData(mode)
+                self.reasoning_combo.setCurrentIndex(index if index >= 0 else self.reasoning_combo.findData("default"))
+                schema_cfg = self._form_provider_config(pv)
+                state, _key = self.cfg.schema_model_state(pv, schema_cfg, self._active_model)
+                self.json_schema_checkbox.blockSignals(True)
+                self.json_schema_checkbox.setChecked(bool(state.get("enabled") and state.get("verified")))
+                self.json_schema_checkbox.blockSignals(False)
+                self._apply_provider_capabilities(pv)
+                self._active_provider = pv
         finally:
             self._loading_provider = False
         if previous is not None and previous != pv:
@@ -2307,6 +2460,9 @@ class TextTab(QWidget):
         return True
 
     def _endpoint_edited(self) -> None:
+        pv = self._service_map()
+        if is_custom_endpoint_provider(pv) or pv == MANAGE_CUSTOM_ENDPOINTS_KEY:
+            return
         if not self._loading_provider:
             self._stop_schema_probe()
             was_schema_active = self._schema_probe_active
@@ -2342,8 +2498,12 @@ class TextTab(QWidget):
         """Restore per-provider UI restrictions after load or a batch finishes."""
         pv = provider_key or self._active_provider or self._service_map()
         provider_cfg = self.cfg.get_provider_config("text", pv) if pv else {}
+        is_custom = isinstance(pv, str) and pv.startswith("custom_endpoint:")
+        is_anthropic_custom = is_custom and provider_cfg.get("api_format") == "anthropic_compatible"
         endpoint = provider_cfg.get("chat_endpoint") or provider_cfg.get("base_url") or ""
-        if pv == "ollama":
+        if is_custom:
+            models_ready = bool(str(provider_cfg.get("base_url", "")).strip())
+        elif pv == "ollama":
             models_ready = bool(endpoint.strip())
         elif pv in NO_MODELS_ENDPOINT_PROVIDERS:
             models_ready = False
@@ -2362,9 +2522,22 @@ class TextTab(QWidget):
             or self._schema_probe_active
             or self._provider_action_active
         )
+        if is_anthropic_custom:
+            self.reasoning_combo.setToolTip(
+                "Anthropic-compatible endpoints do not provide an AINotePro Reasoning override in this release."
+            )
+        else:
+            self.reasoning_combo.setToolTip(
+                "Per-model reasoning preference. Model Default sends no override. "
+                "Unsupported server parameters are reported as request failures."
+            )
         if not controls_busy:
-            self.reasoning_combo.setEnabled(True)
+            self.reasoning_combo.setEnabled(not is_anthropic_custom)
             self.refresh_button.setEnabled(models_ready)
+        win = self.window() if hasattr(self, "window") else None
+        restore = getattr(win, "restore_llm_button", None)
+        if restore is not None:
+            restore.setEnabled((not controls_busy) and (not is_custom) and bool(pv) and pv != "__manage_custom_endpoints__")
         self.refresh_button.setToolTip(
             "Model list is unavailable or its URL is ambiguous; enter a model manually."
             if not models_ready else ""
@@ -2399,7 +2572,7 @@ class TextTab(QWidget):
             return
         st = "text"; pv = self._service_map()
         cfg = dict(self._form_provider_config())
-        if not pv:
+        if not pv or pv == "__manage_custom_endpoints__":
             showWarning("Select a provider before refreshing models."); return
         diagnostic_call(print, f"[AINotePro] Refresh models clicked. service={pv}")
         if pv in NO_MODELS_ENDPOINT_PROVIDERS:
@@ -2441,6 +2614,8 @@ class TextTab(QWidget):
                         i = self.model_combo.findText(cur)
                         if i >= 0:
                             self.model_combo.setCurrentIndex(i)
+                        elif isinstance(pv, str) and pv.startswith("custom_endpoint:"):
+                            self.model_combo.setCurrentIndex(0)
                         else:
                             self.model_combo.setEditText(cur)
                 finally:
@@ -2489,7 +2664,7 @@ class TextTab(QWidget):
         if not self._model_selection_changed():
             return
         cfg = dict(self._form_provider_config())
-        if not self._service_map():
+        if not self._service_map() or self._service_map() == "__manage_custom_endpoints__":
             showWarning("Select a provider before checking."); return
         model = cfg["model"]
         st = "text"; pv = self._service_map()
@@ -2608,9 +2783,17 @@ class TextTab(QWidget):
             prompt_tpl += "\nReturn only a JSON object with exactly one string field named content."
         request_cfg["_debug_logging"] = bool(self.cfg.read_debug_logging())
         pv = self._service_map()
-        if not pv or not self._valid_endpoint(request_cfg.get("chat_endpoint") or request_cfg.get("base_url", ""), required=True) or not model:
+        endpoint_val = request_cfg.get("chat_endpoint") or request_cfg.get("base_url", "")
+        if not pv or pv == MANAGE_CUSTOM_ENDPOINTS_KEY or not model:
             showWarning("Provider Chat Endpoint and Model are required."); return
-        st = "text"; provider = create_provider(st, pv, {})
+        if is_custom_endpoint_provider(pv):
+            try:
+                validate_custom_base_url(endpoint_val)
+            except ValueError:
+                showWarning("Provider Chat Endpoint and Model are required."); return
+        elif not self._valid_endpoint(endpoint_val, required=True):
+            showWarning("Provider Chat Endpoint and Model are required."); return
+        st = "text"; provider = create_provider(st, pv, dict(request_cfg))
         batch_started = time.perf_counter()
         preparation_failures = []
         generation_mode = "text"
@@ -2822,9 +3005,18 @@ class TextTab(QWidget):
         self.json_schema_checkbox.blockSignals(True)
         self.json_schema_checkbox.setChecked(bool(request_cfg.get("json_schema_enabled")))
         self.json_schema_checkbox.blockSignals(False)
-        if (not self._service_map()
-                or not self._valid_endpoint(request_cfg.get("chat_endpoint") or request_cfg.get("base_url", ""), required=True)
-                or not request_cfg["model"]):
+        pv = self._service_map()
+        endpoint_val = request_cfg.get("chat_endpoint") or request_cfg.get("base_url", "")
+        if not pv or pv == MANAGE_CUSTOM_ENDPOINTS_KEY or not request_cfg["model"]:
+            showWarning("Provider Chat Endpoint and Model are required.")
+            return
+        if is_custom_endpoint_provider(pv):
+            try:
+                validate_custom_base_url(endpoint_val)
+            except ValueError:
+                showWarning("Provider Chat Endpoint and Model are required.")
+                return
+        elif not self._valid_endpoint(endpoint_val, required=True):
             showWarning("Provider Chat Endpoint and Model are required.")
             return
         request_cfg["preserve_output"] = True
@@ -2856,7 +3048,7 @@ class TextTab(QWidget):
         self._advanced_thread = QThread()
         self._advanced_worker = AdvancedGenerationWorker(
             run_id, [AdvancedRequest(snapshot, prompt) for snapshot in snapshots], parsed,
-            create_provider("text", self._service_map(), {}), dict(request_cfg), self._advanced_cancel,
+            create_provider("text", self._service_map(), dict(request_cfg)), dict(request_cfg), self._advanced_cancel,
             batch_size)
         self._advanced_worker.moveToThread(self._advanced_thread)
         self._advanced_thread.started.connect(self._advanced_worker.run)
