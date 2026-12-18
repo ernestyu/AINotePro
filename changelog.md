@@ -2,6 +2,35 @@
 
 [English](changelog.md) | [简体中文](changelog.zh-CN.md)
 
+## v1.5.0 — Resources, Custom Endpoints and Compact Audio (2026-12-18)
+
+### Public Resource browser
+
+- Added the top-level **Resource** tab for the official public catalogue of Recipes and Demo Decks. It is cache-first: opening it does not request the network, and Refresh is explicit.
+- A refresh resolves the official repository commit first; the catalogue and every selected prompt, preview or package remain bound to that commit. Paths, byte sizes and SHA-256 values are verified before use.
+- Recipe import adds one compatible Easy or Advanced prompt without replacing the local prompt collection. Demo Deck download is explicitly confirmed and then handed to Anki's native package importer.
+
+### Custom Text Endpoints
+
+- Added a separate **Custom Endpoint…** manager for any number of saved endpoints. Each has a name, API format, Base URL, optional API key, selected model, Temperature and, where supported, Reasoning preference.
+- Added two fixed protocols only: OpenAI-compatible Chat Completions and native Anthropic-compatible Messages. Anthropic-compatible endpoints use x-api-key and anthropic-version, disable Reasoning override, and fail closed for OpenAI JSON Schema output.
+- Models must be selected from an explicit Refresh Models result. Custom requests reject redirects; plain HTTP is limited to localhost, loopback, private and link-local IP addresses, while remote and named hosts require HTTPS.
+- Custom Endpoint configuration and credentials remain local. They are excluded from Library files, GitHub synchronization, public Resources and Audio Profiles. Deleting or detecting a malformed active endpoint falls back only to built-in OpenAI.
+
+### Library and Audio
+
+- GitHub Library **Save** now writes the current complete local snapshot to the configured remote file. **Load** defaults to Cancel and, after confirmation, atomically replaces the local Library domains. GitHub commit history is the recovery mechanism for earlier snapshots. Local JSON Import and public Recipe Import keep their non-destructive merge/add behavior.
+- Added a **Compact** switch for UtterFolio Lite and Studio Audio Profiles. It is enabled by default and requests the local service's 48 kbps compact MP3 endpoint; uncheck it for the standard endpoint.
+
+### Upgrade notes
+
+- Back up `user_files` before upgrading. The Library wire format remains v2, but GitHub Save/Load semantics changed as described above. Existing configurations without the Compact field retain Compact enabled.
+- Real Anki, remote service and profile outcomes are recorded separately from offline tests; GitHub publication and AnkiWeb upload remain separate actions.
+
+# Changelog
+
+[English](changelog.md) | [简体中文](changelog.zh-CN.md)
+
 ## v1.4.0 — Local TTS and batch performance (2026-12-10)
 
 ### Audio
